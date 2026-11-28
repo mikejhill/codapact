@@ -65,7 +65,7 @@ from urllib.parse import urljoin, urlsplit
 
 from codapact.core.errors import ConfigError
 
-PASSWORD_TYPED = "flow: typed the password"  # noqa: S105 (a trace line)
+FLOW_TYPED_NOTE = "flow: typed the password"
 """Traced when a flow step typed the saved password (renewal pauses it if the sign-in fails)."""
 
 PASSWORD_ENTRY = ("auto", "person")
@@ -494,7 +494,7 @@ class FlowRun:
                 raise FlowFailed("the form would send it to an untrusted page or in its URL")
         if password:  # from here on the page may have it: renewal will not retry it
             self.typed_password = True
-            self.note(PASSWORD_TYPED)
+            self.note(FLOW_TYPED_NOTE)
         box.fill(value, timeout=_ms(timeout))
         if str(self.page.url) != href:
             raise FlowFailed("the page changed while it was filled")
@@ -622,7 +622,7 @@ __all__ = [
     "FlowRun",
     "NeedsPerson",
     "PASSWORD_ENTRY",
-    "PASSWORD_TYPED",
+    "FLOW_TYPED_NOTE",
     "Step",
     "parse_flow",
     "parse_password_entry",

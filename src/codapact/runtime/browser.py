@@ -55,7 +55,7 @@ from codapact.runtime.abstractions import HttpRequest, HttpResponse
 from codapact.runtime.auth import with_headers
 from codapact.runtime.errors import AuthError
 from codapact.runtime.signin_flow import (
-    PASSWORD_TYPED,
+    FLOW_TYPED_NOTE,
     FlowRun,
     Step,
     parse_flow,
@@ -1257,7 +1257,7 @@ class BrowserSession:
 
 def _password_went(seen: list[str]) -> bool:
     """Whether a traced sign-in typed the saved password (into a form or a flow step)."""
-    return OUTCOMES["password"] in seen or PASSWORD_TYPED in seen
+    return OUTCOMES["password"] in seen or FLOW_TYPED_NOTE in seen
 
 
 def forget_profile(directory: Path, root: Path) -> bool:

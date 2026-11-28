@@ -13,7 +13,7 @@ from codapact.core.errors import ConfigError
 from codapact.runtime.browser import BrowserLogin
 from codapact.runtime.signin_flow import (
     ACTIONS,
-    PASSWORD_TYPED,
+    FLOW_TYPED_NOTE,
     FlowRun,
     parse_action,
     parse_flow,
@@ -538,7 +538,7 @@ def test_the_password_is_typed_only_into_a_password_box() -> None:
     page.fields["#p"] = {"type": "password", "dest": "/session", "method": "post"}
     assert flow.poll() == "owned"
     assert page.done == [("fill", "#p", "s3cret")]
-    assert flow.typed_password and PASSWORD_TYPED in told
+    assert flow.typed_password and FLOW_TYPED_NOTE in told
     assert "flow step 1: fill #p with the password" in told
     flow, page, told = run(steps)
     page.fields["#p"] = {"type": "text", "dest": "", "method": ""}

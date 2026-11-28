@@ -17,7 +17,7 @@ import pytest
 
 from codapact.runtime.browser import BrowserLogin, playwright_capture
 from codapact.runtime.errors import AuthError
-from codapact.runtime.signin_flow import PASSWORD_TYPED, parse_flow
+from codapact.runtime.signin_flow import FLOW_TYPED_NOTE, parse_flow
 
 pytest.importorskip("playwright.sync_api")
 
@@ -121,7 +121,7 @@ def test_a_flow_passes_a_portal_an_sso_hop_and_a_browser_check(tmp_path: Path) -
             pytest.skip("no browser")
         assert [c["name"] for c in found] == ["sid"]
         assert site.posts == [("/idp/session", "p=s3cret+pw")]
-        assert PASSWORD_TYPED in told
+        assert FLOW_TYPED_NOTE in told
         assert f"flow password: on 127.0.0.1:{site.server_port}/idp/pw" in told
         assert "flow verify: wait 5 s for the page" in told
     finally:
@@ -163,7 +163,7 @@ def test_password_entry_person_never_types_the_password(tmp_path: Path) -> None:
             pytest.skip("no browser")
         assert found == []
         assert site.posts == []
-        assert PASSWORD_TYPED not in told
+        assert FLOW_TYPED_NOTE not in told
         assert told[-1].startswith("stopped: flow password needs the person (no saved password")
     finally:
         site.shutdown()

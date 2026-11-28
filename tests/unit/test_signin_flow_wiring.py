@@ -17,10 +17,9 @@ from codapact.runtime.browser import (
     BrowserLogin,
     playwright_capture,
 )
-from codapact.runtime.signin_flow import PASSWORD_TYPED
+from codapact.runtime.signin_flow import FLOW_TYPED_NOTE
 from codapact.targets.python.cli import _browser_settings
 from tests.unit.test_browser_capture import LOGIN, fake_playwright
-from tests.unit.test_extensions import LOGIN as LOGIN_ARGS
 from tests.unit.test_extensions import (
     SESSION,
     SETTINGS,
@@ -29,6 +28,10 @@ from tests.unit.test_extensions import (
     FakeBrowser,
     _commands,
     jar,
+)
+
+LOGIN_NS = argparse.Namespace(
+    auth_action="login", scheme="session", with_token=False, username=None, flow=None, field=[]
 )
 
 FLOW = [{"page": "id.example.com", "name": "push", "do": [{"person": {"say": "Approve"}}]}]
@@ -162,7 +165,7 @@ def test_renewal_pauses_a_password_a_flow_step_typed(tmp_path: Path) -> None:
         if len(calls) == 1:
             return jar(tenant_session_token="abc")
         assert login.trace is not None
-        login.trace(PASSWORD_TYPED)
+        login.trace(FLOW_TYPED_NOTE)
         return []
 
     auth = BrowserAuth(
@@ -179,8 +182,8 @@ def test_renewal_pauses_a_password_a_flow_step_typed(tmp_path: Path) -> None:
     assert session is not None
     session.sign_in()
     session.save_password("pw")
-    assert session.renew() == f"failed: {PASSWORD_TYPED}"
-    assert session.paused() == PASSWORD_TYPED
+    assert session.renew() == f"failed: {FLOW_TYPED_NOTE}"
+    assert session.paused() == FLOW_TYPED_NOTE
 
 
 def test_the_window_passes_questions_and_messages_through(tmp_path: Path) -> None:
@@ -232,7 +235,7 @@ def test_auth_login_asks_and_tells_the_person(tmp_path: Path, monkeypatch: Any) 
     from codapact.runtime.browser import BrowserSession
 
     monkeypatch.setattr(BrowserSession, "sign_in", sign_in)
-    result = commands.run(LOGIN_ARGS)
+    result = commands.run(LOGIN_NS)
     assert seen["password"] == ""  # never asked for, never saved
     assert result["password"] == "not saved"
     assert isinstance(commands.err, io.StringIO)
@@ -247,6 +250,6 @@ def test_auth_login_asks_and_tells_the_person(tmp_path: Path, monkeypatch: Any) 
         return jar(tenant_session_token="abc")
 
     monkeypatch.setattr(BrowserSession, "sign_in", quiet)
-    commands.run(argparse.Namespace(**{**vars(LOGIN_ARGS), "username": "amy"}))
+    commands.run(argparse.Namespace(**{**vars(LOGIN_NS), "username": "amy"}))
     assert seen["ask"] is None
     assert "shown by the trace instead" not in commands.err.getvalue()
