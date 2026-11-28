@@ -77,8 +77,6 @@ MAX_WAIT = 60.0
 MAX_REPEAT = 5
 POLL = 0.25
 
-PLACEHOLDERS = ("{username}", "{password}", "{base_url}", "{login_url}")
-
 
 class FlowFailed(Exception):
     """An action could not run (shown in the trace; the reason never holds a secret)."""
@@ -347,19 +345,28 @@ class FlowRun:
     context: Any = None
     error: type[Exception] = Exception
     window: bool = False
-    note: Callable[[str], Any] = lambda _text: None
+    trace: Callable[[str], Any] | None = None
     """Each step and action, never a value typed."""
     tell: Callable[[str], Any] | None = None
     """Messages for the person (``person``'s ``say``); the trace when unset."""
     ask: Callable[[str, bool], str] | None = None
     """``(prompt, secret) -> answer`` in the terminal; ``None`` when there is no terminal."""
-    signed_in: Callable[[], bool] = lambda: False
+    session: Callable[[], bool] | None = None
     """Whether the session cookies are there (ends a wait for the person early)."""
     deadline: float = float("inf")
     clock: Callable[[], float] = time.monotonic
     runs: dict[str, int] = field(default_factory=dict)
     answers: dict[str, str] = field(default_factory=dict, repr=False)
     typed_password: bool = False
+
+    def note(self, text: str) -> None:
+        """Tell the trace (``trace``) a step or action."""
+        if self.trace is not None:
+            self.trace(text)
+
+    def signed_in(self) -> bool:
+        """Whether the session cookies are there (``session``)."""
+        return self.session is not None and self.session()
 
     def poll(self) -> str | None:
         """Run the step that owns the page; ``None`` when no step owns it.

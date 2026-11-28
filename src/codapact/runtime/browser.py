@@ -422,10 +422,10 @@ def _flow_run(
         context,
         error,
         window=steps.window,
-        note=steps.note,
+        trace=steps.note,
         tell=login.tell if steps.window else None,
         ask=login.ask if steps.window else None,
-        signed_in=lambda: (
+        session=lambda: (
             bool(session_cookies(context.cookies(), login)) and _on_host(page.url, login.domain)
         ),
         deadline=deadline,

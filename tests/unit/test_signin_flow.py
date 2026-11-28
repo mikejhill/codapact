@@ -128,7 +128,7 @@ def run(
         Context(),
         FakeError,
         window=window,
-        note=told.append,
+        trace=told.append,
         clock=lambda: page.now,
         **options,
     )
@@ -349,7 +349,7 @@ def test_goto_stays_on_trusted_pages() -> None:
 
 def test_a_wait_ends_early_once_signed_in_and_at_the_deadline() -> None:
     flow, page, _ = run(
-        [{"page": "id.example.com", "do": [{"wait": 30}]}], signed_in=lambda: page.now >= 2
+        [{"page": "id.example.com", "do": [{"wait": 30}]}], session=lambda: page.now >= 2
     )
     assert flow.poll() == "owned"
     assert page.now == pytest.approx(2.0)
@@ -433,7 +433,7 @@ def test_person_steps_hand_over_in_a_window_and_stop_without_one() -> None:
     flow, page, told = run(
         [{"page": "id.example.com", "do": [{"person": {"say": "Use your passkey"}}]}],
         window=True,
-        signed_in=lambda: page.now >= 1,
+        session=lambda: page.now >= 1,
     )
     assert flow.poll() == "owned"
     assert "waiting: Use your passkey" in told
@@ -616,3 +616,11 @@ def test_actions_get_no_more_time_than_the_sign_in_has_left() -> None:
         flow.resolve("{base_url}|{login_url}")
         == "https://app.example.com|https://app.example.com/start"
     )
+
+
+def test_a_flow_runs_without_a_trace_or_a_session_check() -> None:
+    page = Page("https://id.example.com/")
+    steps = parse_flow([{"page": "id.example.com", "do": [{"wait": 1}]}])
+    flow = FlowRun(steps, LOGIN, page, Context(), FakeError, clock=lambda: page.now)
+    assert flow.poll() == "owned"
+    assert not flow.signed_in()
