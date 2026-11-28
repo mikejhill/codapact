@@ -1,0 +1,618 @@
+"""Declared sign-in steps: settings, and each action against a fake page."""
+
+from __future__ import annotations
+
+import types
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from codapact.core.errors import ConfigError
+from codapact.runtime.browser import BrowserLogin
+from codapact.runtime.signin_flow import (
+    ACTIONS,
+    PASSWORD_TYPED,
+    FlowRun,
+    parse_action,
+    parse_flow,
+    parse_password_entry,
+    register_action,
+    url_matches,
+)
+
+LOGIN = replace(
+    BrowserLogin(
+        "https://app.example.com/start",
+        ("sid",),
+        domain="app.example.com",
+        signin_hosts=("id.example.com", "portal.example.com"),
+        username="amy@corp.test",
+    ),
+    password="s3cret",
+)
+
+
+class FakeError(Exception):
+    pass
+
+
+class Box:
+    def __init__(self, page: Page, selector: str) -> None:
+        self.page = page
+        self.selector = selector
+
+    def _act(self, what: str, *args: Any) -> None:
+        if self.selector in self.page.broken:
+            raise FakeError(self.page.broken[self.selector])
+        self.page.done.append((what, self.selector, *args))
+        then = self.page.after.get((what, self.selector))
+        if then:
+            then()
+
+    def is_visible(self) -> bool:
+        if self.selector == "!boom":
+            raise FakeError("detached")
+        return self.selector in self.page.visible
+
+    def click(self, timeout: int) -> None:
+        assert timeout >= 1
+        self._act("click")
+
+    def fill(self, value: str, timeout: int) -> None:
+        self._act("fill", value)
+
+    def focus(self, timeout: int) -> None:
+        self._act("focus")
+
+    def select_option(self, value: str, timeout: int) -> None:
+        self._act("select", value)
+
+    def press(self, key: str, timeout: int) -> None:
+        self._act("press", key)
+
+    def evaluate(self, script: str, timeout: int) -> Any:
+        assert script.startswith("(el) =>")
+        return self.page.fields.get(self.selector, {"type": "text", "dest": "", "method": ""})
+
+
+class Page:
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.visible: set[str] = set()
+        self.fields: dict[str, Any] = {}
+        self.broken: dict[str, str] = {}
+        self.done: list[tuple[Any, ...]] = []
+        self.after: dict[tuple[str, str], Callable[[], None]] = {}
+        self.now = 0.0
+        self.ticks: list[Callable[[float], None]] = []
+        self.keyboard = types.SimpleNamespace(press=lambda key: self.done.append(("key", key)))
+
+    def locator(self, selector: str) -> Any:
+        return types.SimpleNamespace(first=Box(self, selector))
+
+    def goto(self, url: str, timeout: int) -> None:
+        self.done.append(("goto", url))
+        self.url = url
+
+    def wait_for_timeout(self, ms: int) -> None:
+        assert ms > 0
+        self.now += ms / 1000
+        for tick in self.ticks:
+            tick(self.now)
+
+
+class Context:
+    def __init__(self) -> None:
+        self.jar: list[dict[str, Any]] = []
+
+    def cookies(self) -> list[dict[str, Any]]:
+        return self.jar
+
+
+def run(
+    steps: list[Any],
+    url: str = "https://id.example.com/login",
+    *,
+    window: bool = False,
+    login: BrowserLogin = LOGIN,
+    **options: Any,
+) -> tuple[FlowRun, Page, list[str]]:
+    page = Page(url)
+    told: list[str] = []
+    flow = FlowRun(
+        parse_flow(steps),
+        login,
+        page,
+        Context(),
+        FakeError,
+        window=window,
+        note=told.append,
+        clock=lambda: page.now,
+        **options,
+    )
+    return flow, page, told
+
+
+# settings ----------------------------------------------------------------------------
+
+
+def test_a_flow_reads_steps_and_actions() -> None:
+    steps = parse_flow(
+        [
+            {
+                "page": "ID.example.com/login*",
+                "name": "idp",
+                "when": "#email",
+                "repeat": 2,
+                "do": [
+                    {"fill": {"into": "#email", "value": "{username}"}},
+                    {"click": "#next", "optional": True, "timeout": 30},
+                    {"wait_for": {"url": "id.example.com/password"}},
+                    {"person": {"say": "Approve it", "until": {"cookie": "sid"}}},
+                    {"person": {"say": "Finish"}},
+                    {"wait": 2.5},
+                    {"press": {"key": "Enter"}},
+                    {"goto": "{base_url}/sso"},
+                    {"ask": {"prompt": "PIN", "into": "#pin", "secret": True}},
+                    {"select": {"into": "#tenant", "value": "acme"}},
+                ],
+            }
+        ]
+    )
+    (step,) = steps
+    assert (step.page, step.name, step.when, step.repeat) == (
+        "id.example.com/login*",
+        "idp",
+        "#email",
+        2,
+    )
+    assert step.actions[1].optional and step.actions[1].timeout == 30
+    assert step.actions[3].args == {"say": "Approve it", "until": {"cookie": ["sid"]}}
+    assert step.actions[4].args["until"] == {}
+    assert step.actions[5].args == {"seconds": 2.5}
+    assert parse_flow(None) == ()
+    assert parse_password_entry(None) == "auto"
+    assert parse_password_entry("person") == "person"
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ({}, "must list sign-in steps"),
+        (["x"], r"flow\[0\] must be a mapping"),
+        ([{"page": "a", "do": [{"click": "#a"}], "x": 1}], "allows"),
+        ([{"page": "a"}], "needs do"),
+        ([{"page": "https://a/b", "do": [{"click": "#a"}]}], "without scheme"),
+        ([{"page": "a/b?c", "do": [{"click": "#a"}]}], "without scheme"),
+        ([{"page": " ", "do": [{"click": "#a"}]}], "page must be a non-empty string"),
+        ([{"page": "a", "do": []}], "do must list actions"),
+        ([{"page": "a", "do": [{"click": "#a"}], "repeat": 0}], "repeat"),
+        ([{"page": "a", "do": [{"click": "#a"}], "repeat": True}], "repeat"),
+        ([{"page": "a", "do": ["click"]}], r"must be a mapping such as"),
+        ([{"page": "a", "do": [{"click": "#a", "fill": {}}]}], "exactly one of"),
+        ([{"page": "a", "do": [{"jump": "#a"}]}], "exactly one of"),
+        ([{"page": "a", "do": [{"click": "#a", "optional": "yes"}]}], "optional"),
+        ([{"page": "a", "do": [{"click": "#a", "timeout": 0}]}], "timeout"),
+        ([{"page": "a", "do": [{"click": "#a", "timeout": True}]}], "timeout"),
+        ([{"page": "a", "do": [{"fill": {"into": "#a", "value": 1}}]}], "value must be a string"),
+        ([{"page": "a", "do": [{"fill": {"into": "#a", "value": "x{password}"}}]}], "whole value"),
+        ([{"page": "a", "do": [{"fill": "#a"}]}], "fill must be a mapping"),
+        ([{"page": "a", "do": [{"fill": {"into": "#a"}}]}], "needs value"),
+        ([{"page": "a", "do": [{"wait_for": {}}]}], "exactly one of selector"),
+        ([{"page": "a", "do": [{"wait_for": {"cookie": "s"}}]}], "allows gone"),
+        ([{"page": "a", "do": [{"person": {"say": "x", "until": {"cookie": [1]}}}]}], "cookie"),
+        ([{"page": "a", "do": [{"wait": 0}]}], "seconds from 0 to 60"),
+        ([{"page": "a", "do": [{"wait": 61}]}], "seconds from 0 to 60"),
+        ([{"page": "a", "do": [{"wait": True}]}], "seconds from 0 to 60"),
+        ([{"page": "a", "do": [{"goto": "evil.test"}]}], "must be a URL"),
+        ([{"page": "a", "do": [{"ask": {"prompt": "p", "into": "#a", "secret": 1}}]}], "secret"),
+    ],
+)
+def test_a_flow_rejects_bad_settings(raw: Any, message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        parse_flow(raw)
+
+
+def test_password_entry_is_auto_or_person() -> None:
+    with pytest.raises(ConfigError, match="auto, person"):
+        parse_password_entry("never")
+
+
+def test_actions_can_be_registered_once() -> None:
+    def parse(value: object, where: str) -> dict[str, Any]:
+        return {"code": value}
+
+    def act(flow: FlowRun, args: Any, timeout: float) -> None:
+        flow.page.done.append(("totp", args["code"]))
+
+    register_action("totp_test", parse, act)
+    try:
+        with pytest.raises(ValueError, match="already exists"):
+            register_action("totp_test", parse, act)
+        with pytest.raises(ValueError, match="already exists"):
+            register_action("timeout", parse, act)
+        assert parse_action({"totp_test": "123"}, "x").args == {"code": "123"}
+        flow, page, told = run([{"page": "id.example.com", "do": [{"totp_test": "1"}]}])
+        assert flow.poll() == "owned"
+        assert page.done == [("totp", "1")]
+        assert "flow step 1: totp_test" in told
+    finally:
+        ACTIONS.pop("totp_test")
+
+
+def test_url_globs_match_the_host_and_path() -> None:
+    assert url_matches("id.example.com", "https://ID.example.com/any/path?q=1")
+    assert url_matches("id.example.com/login*", "https://id.example.com/login/x")
+    assert not url_matches("id.example.com/login", "https://id.example.com/other")
+    assert url_matches("127.0.0.1:*/portal", "http://127.0.0.1:8080/portal")
+    assert url_matches("*.example.com", "https://id.example.com")
+
+
+# running -----------------------------------------------------------------------------
+
+
+def test_only_matching_trusted_pages_with_the_when_selector_run_a_step() -> None:
+    flow, page, told = run([{"page": "evil.test", "do": [{"click": "#a"}]}], "https://evil.test/")
+    assert flow.poll() is None
+    assert told == [
+        "flow step 1: evil.test/ is not a trusted sign-in page (add its host to signin_hosts)"
+    ]
+    flow, page, told = run([{"page": "id.example.com", "when": "#a", "do": [{"click": "#a"}]}])
+    assert flow.poll() is None
+    assert flow.poll() is None
+    page.visible.add("#a")
+    assert flow.poll() == "owned"
+    assert flow.poll() == "owned"  # once per page: the page is left alone after
+    assert page.done == [("click", "#a")]
+    flow, page, told = run([{"page": "other.example.com", "do": [{"click": "#a"}]}])
+    assert flow.poll() is None
+    flow, page, told = run([{"page": "id.example.com", "when": "!boom", "do": [{"click": "#a"}]}])
+    assert flow.poll() is None
+
+
+def test_repeat_runs_a_step_again_on_the_same_page() -> None:
+    flow, page, _ = run([{"page": "id.example.com", "repeat": 2, "do": [{"click": "#a"}]}])
+    assert [flow.poll(), flow.poll(), flow.poll()] == ["owned"] * 3
+    assert page.done == [("click", "#a"), ("click", "#a")]
+
+
+def test_a_step_ends_when_the_page_moves_on() -> None:
+    steps = [
+        {
+            "page": "id.example.com/email",
+            "do": [
+                {"fill": {"into": "#e", "value": "{username}"}},
+                {"click": "#next"},
+                {"click": "#x"},
+            ],
+        },
+        {"page": "sso.example.com", "do": [{"click": "#y"}]},
+    ]
+    flow, page, told = run(steps, "https://id.example.com/email")
+
+    def leave() -> None:
+        page.url = "https://sso.example.com/saml"
+
+    page.after[("click", "#next")] = leave
+    assert flow.poll() == "owned"
+    assert page.done == [("fill", "#e", "amy@corp.test"), ("click", "#next")]
+    assert told[-1] == "flow step 1: moved on to sso.example.com/saml"
+    assert flow.poll() is None  # sso.example.com is not trusted: noted, not run
+    assert told[-1].startswith("flow step 2: sso.example.com/saml is not a trusted")
+    assert ("click", "#y") not in page.done
+
+
+def test_actions_click_select_press_goto_and_wait() -> None:
+    steps = [
+        {
+            "page": "portal.example.com",
+            "name": "portal",
+            "do": [
+                {"select": {"into": "#t", "value": "acme"}},
+                {"press": {"key": "Tab", "into": "#t"}},
+                {"press": {"key": "Enter"}},
+                {"wait": 1},
+                {"wait_for": {"selector": "#go"}},
+                {"goto": "{base_url}/sso?from={login_url}"},
+            ],
+        }
+    ]
+    flow, page, told = run(steps, "https://portal.example.com/")
+    page.visible.add("#go")
+    assert flow.poll() == "owned"
+    assert page.done == [
+        ("select", "#t", "acme"),
+        ("press", "#t", "Tab"),
+        ("key", "Enter"),
+        ("goto", "https://app.example.com/sso?from=https://app.example.com/start"),
+    ]
+    assert page.now == pytest.approx(1.0)
+    assert told[1:] == [
+        "flow portal: select an option in #t",
+        "flow portal: press Tab",
+        "flow portal: press Enter",
+        "flow portal: wait 1 s for the page",
+        "flow portal: wait for #go",
+        "flow portal: open {base_url}/sso?from={login_url}",
+    ]
+
+
+def test_goto_stays_on_trusted_pages() -> None:
+    flow, page, told = run([{"page": "id.example.com", "do": [{"goto": "https://evil.test/x"}]}])
+    assert (
+        flow.poll() == "stopped: flow step 1 could not open https://evil.test/x "
+        "(evil.test/x is not a trusted sign-in page)"
+    )
+
+
+def test_a_wait_ends_early_once_signed_in_and_at_the_deadline() -> None:
+    flow, page, _ = run(
+        [{"page": "id.example.com", "do": [{"wait": 30}]}], signed_in=lambda: page.now >= 2
+    )
+    assert flow.poll() == "owned"
+    assert page.now == pytest.approx(2.0)
+    flow, page, _ = run([{"page": "id.example.com", "do": [{"wait": 30}]}], deadline=1.0)
+    assert flow.poll() == "owned"
+    assert page.now == pytest.approx(1.0)
+
+
+def test_waits_for_conditions_and_times_out() -> None:
+    steps = [
+        {
+            "page": "id.example.com",
+            "do": [
+                {"wait_for": {"gone": "#spinner"}},
+                {"wait_for": {"url": "id.example.com/done"}, "timeout": 2},
+            ],
+        }
+    ]
+    flow, page, told = run(steps)
+    page.visible.add("#spinner")
+    page.ticks.append(lambda now: page.visible.discard("#spinner") if now >= 1 else None)
+    assert (
+        flow.poll()
+        == "stopped: flow step 1 could not wait for page id.example.com/done (timed out after 2 s)"
+    )
+    flow, page, told = run(steps, window=True)
+    assert flow.poll() == "owned"
+    assert (
+        told[-1] == "waiting: flow step 1 could not wait for page id.example.com/done "
+        "(timed out after 2 s): finish in the window"
+    )
+
+
+def test_optional_actions_and_page_errors() -> None:
+    steps = [
+        {
+            "page": "id.example.com",
+            "do": [
+                {"click": "#cookie-banner", "optional": True},
+                {"click": "#quiet", "optional": True},
+                {"click": "#next"},
+            ],
+        }
+    ]
+    flow, page, told = run(steps)
+    page.broken["#cookie-banner"] = "Timeout 10000ms exceeded.\ncall log"
+    page.broken["#quiet"] = ""
+    assert flow.poll() == "owned"
+    assert told[2] == "flow step 1: skipped optional action 1 (Timeout 10000ms exceeded.)"
+    assert told[4] == "flow step 1: skipped optional action 2 (FakeError)"
+    assert page.done == [("click", "#next")]
+
+
+def test_person_steps_hand_over_in_a_window_and_stop_without_one() -> None:
+    steps = [
+        {
+            "page": "id.example.com",
+            "name": "push",
+            "do": [
+                {
+                    "person": {"say": "Approve the push on your phone", "until": {"gone": "#push"}},
+                    "timeout": 60,
+                }
+            ],
+        }
+    ]
+    flow, page, told = run(steps)
+    assert (
+        flow.poll() == "stopped: flow push needs the person "
+        "(hand over to the person until no #push); run auth login"
+    )
+    shown: list[str] = []
+    flow, page, told = run(steps, window=True, tell=shown.append)
+    page.visible.add("#push")
+    page.ticks.append(lambda now: page.visible.discard("#push") if now >= 3 else None)
+    assert flow.poll() == "owned"
+    assert shown == ["waiting: Approve the push on your phone"]
+    assert "waiting: Approve the push on your phone" in told
+    assert page.now == pytest.approx(3.0)
+    # without a condition it waits for the session (and a trace-only run still says it)
+    flow, page, told = run(
+        [{"page": "id.example.com", "do": [{"person": {"say": "Use your passkey"}}]}],
+        window=True,
+        signed_in=lambda: page.now >= 1,
+    )
+    assert flow.poll() == "owned"
+    assert "waiting: Use your passkey" in told
+    flow, page, told = run(
+        [
+            {
+                "page": "id.example.com",
+                "do": [{"person": {"say": "Tap", "until": {"cookie": "sid"}}}],
+            }
+        ],
+        window=True,
+    )
+    flow.context.jar = [{"name": "sid"}]
+    assert flow.poll() == "owned"
+    assert "flow step 1: hand over to the person until cookie sid" in told
+
+
+def test_conditions_on_cookies_and_selectors() -> None:
+    flow, page, _ = run([])
+    flow.context.jar = [{"name": "sid"}, {"name": "xsrf"}]
+    assert flow.holds({"cookie": ["sid"]})
+    assert not flow.holds({"cookie": ["sid", "other"]})
+    page.visible.add("#a")
+    assert flow.holds({"selector": "#a"}) and not flow.holds({"gone": "#a"})
+    assert not flow.holds({})
+
+
+def test_ask_fills_the_answer_once_and_needs_a_terminal() -> None:
+    asked: list[tuple[str, bool]] = []
+
+    def ask(prompt: str, secret: bool) -> str:
+        asked.append((prompt, secret))
+        return "4711"
+
+    steps = [
+        {
+            "page": "id.example.com",
+            "repeat": 2,
+            "do": [{"ask": {"prompt": "Badge", "into": "#b"}}],
+        }
+    ]
+    flow, page, told = run(steps, window=True, ask=ask)
+    assert flow.poll() == flow.poll() == "owned"
+    assert asked == [("Badge", False)]  # asked once per sign-in
+    assert page.done == [("fill", "#b", "4711"), ("fill", "#b", "4711")]
+    assert "flow step 1: ask for Badge" in told
+    flow, page, told = run(steps, window=True)
+    assert flow.poll() == "owned"
+    assert told[-1] == "waiting: asks for Badge, and there is no terminal: finish in the window"
+    flow, page, told = run(steps, window=True, ask=lambda p, s: "")
+    assert flow.poll() == "owned"
+    assert (
+        told[-1]
+        == "waiting: flow step 1 could not ask for Badge (no Badge given): finish in the window"
+    )
+    flow, page, told = run(steps)
+    assert flow.poll() == "stopped: flow step 1 needs the person (ask for Badge); run auth login"
+
+
+def test_secret_answers_go_only_to_forms_that_post_to_trusted_https_pages() -> None:
+    steps = [
+        {
+            "page": "*.example.com",
+            "do": [{"ask": {"prompt": "PIN", "into": "#pin", "secret": True}}],
+        }
+    ]
+    cases = [
+        (
+            "https://id.example.com/",
+            {"type": "password", "dest": "/verify", "method": "post"},
+            "owned",
+        ),
+        ("https://id.example.com/", {"type": "password", "dest": "", "method": ""}, "owned"),
+        (
+            "https://id.example.com/",
+            {"type": "password", "dest": "https://evil.test/", "method": "post"},
+            "untrusted page",
+        ),
+        (
+            "https://id.example.com/",
+            {"type": "password", "dest": "/verify", "method": "get"},
+            "untrusted page",
+        ),
+        ("https://id.example.com/", None, "owned"),
+    ]
+    for url, field, expect in cases:
+        flow, page, told = run(steps, url, window=True, ask=lambda p, s: "0000")
+        page.fields["#pin"] = field
+        assert flow.poll() == "owned"
+        assert expect == "owned" and ("fill", "#pin", "0000") in page.done or expect in told[-1]
+    plain = replace(LOGIN, login_url="http://app.example.com/", domain="app.example.com")
+    flow, page, told = run(
+        steps, "http://app.example.com/x", window=True, login=plain, ask=lambda p, s: "0"
+    )
+    assert flow.poll() == "owned"
+    assert "not an HTTPS trusted sign-in page" in told[-1]
+
+
+def test_the_password_is_typed_only_into_a_password_box() -> None:
+    steps = [{"page": "id.example.com", "do": [{"fill": {"into": "#p", "value": "{password}"}}]}]
+    flow, page, told = run(steps)
+    page.fields["#p"] = {"type": "password", "dest": "/session", "method": "post"}
+    assert flow.poll() == "owned"
+    assert page.done == [("fill", "#p", "s3cret")]
+    assert flow.typed_password and PASSWORD_TYPED in told
+    assert "flow step 1: fill #p with the password" in told
+    flow, page, told = run(steps)
+    page.fields["#p"] = {"type": "text", "dest": "", "method": ""}
+    assert (
+        flow.poll() == "stopped: flow step 1 could not fill #p with the password "
+        "(the password goes only into a password box)"
+    )
+    assert not flow.typed_password
+    flow, page, told = run(steps)
+    page.fields["#p"] = "odd"
+    assert str(flow.poll()).startswith("stopped:")
+
+
+def test_without_a_saved_password_the_person_types_it() -> None:
+    steps = [{"page": "id.example.com", "do": [{"fill": {"into": "#p", "value": "{password}"}}]}]
+    nopw = replace(LOGIN, password="")
+    shown: list[str] = []
+    flow, page, told = run(steps, window=True, login=nopw, tell=shown.append)
+    assert flow.poll() == "owned"
+    assert page.done == [("focus", "#p")]
+    assert shown == ["waiting: type the password in the window"]
+    flow, page, told = run(steps, login=nopw)
+    assert (
+        flow.poll()
+        == "stopped: flow step 1 needs the person (no saved password to type); run auth login"
+    )
+
+
+def test_usernames_and_text() -> None:
+    steps = [
+        {
+            "page": "id.example.com",
+            "do": [
+                {"fill": {"into": "#u", "value": "{username}"}},
+                {"fill": {"into": "#t", "value": "{base_url}/x"}},
+            ],
+        }
+    ]
+    flow, page, told = run(steps)
+    assert flow.poll() == "owned"
+    assert page.done == [
+        ("fill", "#u", "amy@corp.test"),
+        ("fill", "#t", "https://app.example.com/x"),
+    ]
+    assert "flow step 1: fill #t with text" in told
+    flow, page, told = run(steps, login=replace(LOGIN, username=""))
+    assert (
+        flow.poll()
+        == "stopped: flow step 1 could not fill #u with the username (no username is set "
+        "(auth login --username))"
+    )
+
+
+def test_a_fill_notices_the_page_changing_under_it() -> None:
+    flow, page, told = run(
+        [{"page": "id.example.com", "do": [{"fill": {"into": "#u", "value": "x"}}]}]
+    )
+
+    def swap() -> None:
+        page.url = "https://id.example.com/other"
+
+    page.after[("fill", "#u")] = swap
+    assert (
+        flow.poll()
+        == "stopped: flow step 1 could not fill #u with text (the page changed while it was filled)"
+    )
+
+
+def test_actions_get_no_more_time_than_the_sign_in_has_left() -> None:
+    flow, page, _ = run([], deadline=5.0)
+    assert flow._timeout(10) == 5.0
+    page.now = 9.0
+    assert flow._timeout(10) == 0.0
+    assert (
+        flow.resolve("{base_url}|{login_url}")
+        == "https://app.example.com|https://app.example.com/start"
+    )

@@ -1,0 +1,631 @@
+"""Declared sign-in steps for browser schemes: SSO hops, portals, prompts, waits, hand-offs.
+
+The built-in sign-in recognises common forms by themselves. Sign-ins it cannot read (an
+identity provider reached only after the email, an internal portal that must be passed
+first, a question only the person can answer, a page that verifies the browser for a few
+seconds, a push, passkey or 2FA approval) are declared as steps under
+``cli.auth.<scheme>.browser.flow``::
+
+    browser:
+      signin_hosts: [portal.corp.example, login.microsoftonline.com]
+      password_entry: person        # codapact never types the password (default: auto)
+      flow:
+        - page: "portal.corp.example/*"         # host and path glob, on a trusted page
+          do:
+            - click: "text=Continue to Jira"
+        - page: "login.microsoftonline.com/*"
+          when: "input[name=loginfmt]"        # only while this is visible
+          do:
+            - fill: {into: "input[name=loginfmt]", value: "{username}"}
+            - click: "#idSIButton9"           # the page may now move to another host
+        - page: "login.microsoftonline.com/*"
+          when: "#idRichContext_DisplaySign"
+          do:
+            - person: {say: "Approve the sign-in on your phone",
+                       until: {gone: "#idRichContext_DisplaySign"}, timeout: 120}
+
+Each step runs on pages whose URL (host and path) matches ``page`` and that are trusted
+sign-in pages (the login host, the cookie domain or ``signin_hosts``): list every portal
+and identity-provider host there. A step runs once per page URL (``repeat`` raises
+that), and ends quietly when the page leaves ``page`` (an SSO redirect after the email),
+so the next step picks the new page up. Pages no step owns get the built-in handling.
+
+Actions (one key each, plus ``optional: true`` and ``timeout: <seconds>``):
+
+====================  ======================================================================
+``goto: URL``         open a trusted URL (``{base_url}``, ``{login_url}``)
+``click: SEL``        click an element
+``fill``              ``{into: SEL, value: TEXT}``; ``{username}`` and ``{password}`` fill
+                      the saved values (the password only alone, into a password box on an
+                      HTTPS trusted page whose form posts to one)
+``select``            ``{into: SEL, value: TEXT}``: choose an option
+``press``             ``{key: KEY, into: SEL}``: press a key (in an element)
+``wait_for``          ``{selector|gone|url: ...}``: until it appears, disappears, or the URL
+                      (host and path glob) matches
+``wait: SECONDS``     let the page's own checks finish (at most 60), such as a "verifying
+                      your browser" countdown
+``ask``               ``{prompt: TEXT, into: SEL, secret: BOOL}``: ask the person in the
+                      terminal and fill the answer (asked once per sign-in)
+``person``            ``{say: TEXT, until: {selector|gone|url|cookie: ...}}``: hand the page
+                      to the person (2FA, push, passkey) until the condition holds
+====================  ======================================================================
+
+``ask`` and ``person`` need the person: a sign-in without a window (renewal) stops there
+and asks for ``auth login``. More actions can be added with ``register_action``.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from codapact.core.errors import ConfigError
+
+PASSWORD_TYPED = "flow: typed the password"  # noqa: S105 (a trace line)
+"""Traced when a flow step typed the saved password (renewal pauses it if the sign-in fails)."""
+
+PASSWORD_ENTRY = ("auto", "person")
+"""``auto``: a saved password may be typed; ``person``: the person always types it."""
+
+DEFAULT_TIMEOUT = 10.0
+MAX_TIMEOUT = 600.0
+MAX_WAIT = 60.0
+MAX_REPEAT = 5
+POLL = 0.25
+
+PLACEHOLDERS = ("{username}", "{password}", "{base_url}", "{login_url}")
+
+
+class FlowFailed(Exception):
+    """An action could not run (shown in the trace; the reason never holds a secret)."""
+
+
+class NeedsPerson(Exception):
+    """An action needs the person, and there is no window or terminal."""
+
+
+@dataclass(frozen=True, slots=True)
+class Action:
+    """One parsed action: its kind, arguments, and modifiers."""
+
+    kind: str
+    args: Mapping[str, Any]
+    optional: bool = False
+    timeout: float = DEFAULT_TIMEOUT
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    """Actions for the pages that match ``page`` (and show ``when``)."""
+
+    page: str
+    actions: tuple[Action, ...]
+    name: str = ""
+    when: str = ""
+    repeat: int = 1
+
+    def label(self, index: int) -> str:
+        """The name traces use (``step <n>`` without one)."""
+        return self.name or f"step {index + 1}"
+
+
+@dataclass(frozen=True, slots=True)
+class ActionSpec:
+    """How to read an action's settings and run it."""
+
+    parse: Callable[[object, str], Mapping[str, Any]]
+    run: Callable[[FlowRun, Mapping[str, Any], float], None]
+    describe: Callable[[Mapping[str, Any]], str]
+    person: bool = False
+    """Needs the person (a window or a terminal); a renewal stops at it."""
+
+
+def _text(value: object, where: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where} must be a non-empty string")
+    return value
+
+
+def _mapping(value: object, where: str, allowed: set[str], required: set[str]) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{where} must be a mapping")
+    keys = {str(k) for k in value}
+    if keys - allowed:
+        raise ConfigError(f"{where} allows {', '.join(sorted(allowed))}")
+    if required - keys:
+        raise ConfigError(f"{where} needs {', '.join(sorted(required - keys))}")
+    return {str(k): v for k, v in value.items()}
+
+
+def _selector(value: object, where: str) -> dict[str, Any]:
+    return {"into": _text(value, where)}
+
+
+def _fill_args(value: object, where: str) -> dict[str, Any]:
+    raw = _mapping(value, where, {"into", "value"}, {"into", "value"})
+    into = _text(raw["into"], f"{where}.into")
+    text = raw["value"]
+    if not isinstance(text, str):
+        raise ConfigError(f"{where}.value must be a string")
+    if "{password}" in text and text != "{password}":
+        raise ConfigError(f"{where}.value: '{{password}}' must be the whole value")
+    return {"into": into, "value": text}
+
+
+def _press_args(value: object, where: str) -> dict[str, Any]:
+    raw = _mapping(value, where, {"key", "into"}, {"key"})
+    args = {"key": _text(raw["key"], f"{where}.key")}
+    if "into" in raw:
+        args["into"] = _text(raw["into"], f"{where}.into")
+    return args
+
+
+CONDITIONS = ("selector", "gone", "url", "cookie")
+
+
+def _condition(value: object, where: str, allowed: Sequence[str] = CONDITIONS) -> dict[str, Any]:
+    raw = _mapping(value, where, set(allowed), set())
+    if len(raw) != 1:
+        raise ConfigError(f"{where} needs exactly one of {', '.join(allowed)}")
+    ((kind, target),) = raw.items()
+    if kind == "cookie":
+        names = [target] if isinstance(target, str) else target
+        if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+            raise ConfigError(f"{where}.cookie must name a cookie or list cookie names")
+        return {"cookie": list(names)}
+    return {kind: _text(target, f"{where}.{kind}")}
+
+
+def _wait_for_args(value: object, where: str) -> dict[str, Any]:
+    return _condition(value, where, ("selector", "gone", "url"))
+
+
+def _wait_args(value: object, where: str) -> dict[str, Any]:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value <= MAX_WAIT:
+        raise ConfigError(f"{where} must be a number of seconds from 0 to {int(MAX_WAIT)}")
+    return {"seconds": float(value)}
+
+
+def _goto_args(value: object, where: str) -> dict[str, Any]:
+    url = _text(value, where)
+    if not url.startswith(("https://", "http://", "{base_url}", "{login_url}", "/")):
+        raise ConfigError(f"{where} must be a URL, a path, or start with {{base_url}}")
+    return {"url": url}
+
+
+def _ask_args(value: object, where: str) -> dict[str, Any]:
+    raw = _mapping(value, where, {"prompt", "into", "secret"}, {"prompt", "into"})
+    secret = raw.get("secret", False)
+    if not isinstance(secret, bool):
+        raise ConfigError(f"{where}.secret must be true or false")
+    return {
+        "prompt": _text(raw["prompt"], f"{where}.prompt"),
+        "into": _text(raw["into"], f"{where}.into"),
+        "secret": secret,
+    }
+
+
+def _person_args(value: object, where: str) -> dict[str, Any]:
+    raw = _mapping(value, where, {"say", "until"}, {"say"})
+    args: dict[str, Any] = {"say": _text(raw["say"], f"{where}.say")}
+    args["until"] = _condition(raw["until"], f"{where}.until") if "until" in raw else {}
+    return args
+
+
+def _condition_text(cond: Mapping[str, Any]) -> str:
+    if not cond:
+        return "the session"
+    ((kind, target),) = cond.items()
+    if kind == "cookie":
+        return "cookie " + ", ".join(target)
+    return {"selector": "", "gone": "no ", "url": "page "}[kind] + str(target)
+
+
+ACTIONS: dict[str, ActionSpec] = {}
+"""The action kinds a step may use (``register_action`` adds more)."""
+
+
+def register_action(
+    name: str,
+    parse: Callable[[object, str], Mapping[str, Any]],
+    run: Callable[[FlowRun, Mapping[str, Any], float], None],
+    describe: Callable[[Mapping[str, Any]], str] | None = None,
+    *,
+    person: bool = False,
+) -> None:
+    """Add an action kind (for example from an auth plugin): parse its settings, run it.
+
+    ``parse(value, where)`` returns its arguments or raises ``ConfigError``;
+    ``run(flow, args, timeout)`` acts on ``flow.page`` and raises ``FlowFailed`` when it
+    cannot. Use ``flow.fill`` for values (it keeps secrets to trusted pages) and
+    ``flow.until`` to wait. ``person`` marks actions that need the person.
+    """
+    if name in ACTIONS or name in MODIFIERS:
+        raise ValueError(f"sign-in action {name!r} already exists")
+    ACTIONS[name] = ActionSpec(parse, run, describe or (lambda _args: name), person)
+
+
+MODIFIERS = frozenset({"optional", "timeout"})
+
+
+def parse_action(raw: object, where: str) -> Action:
+    """Read one action: a mapping with one action key, plus ``optional`` and ``timeout``."""
+    if not isinstance(raw, Mapping):
+        raise ConfigError(f"{where} must be a mapping such as {{click: '#next'}}")
+    kinds = [str(k) for k in raw if str(k) not in MODIFIERS]
+    if len(kinds) != 1 or kinds[0] not in ACTIONS:
+        raise ConfigError(f"{where} needs exactly one of {', '.join(sorted(ACTIONS))}")
+    kind = kinds[0]
+    optional = raw.get("optional", False)
+    if not isinstance(optional, bool):
+        raise ConfigError(f"{where}.optional must be true or false")
+    timeout = raw.get("timeout", DEFAULT_TIMEOUT)
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int | float)
+        or not 0 < timeout <= MAX_TIMEOUT
+    ):
+        raise ConfigError(f"{where}.timeout must be seconds from 0 to {int(MAX_TIMEOUT)}")
+    args = ACTIONS[kind].parse(raw[kind], f"{where}.{kind}")
+    return Action(kind, dict(args), optional, float(timeout))
+
+
+def parse_flow(raw: object, where: str = "flow") -> tuple[Step, ...]:
+    """Read ``browser.flow``: a list of steps (``page``, ``do``, ``when``, ``name``, ``repeat``)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(f"{where} must list sign-in steps")
+    steps = []
+    for index, item in enumerate(raw):
+        at = f"{where}[{index}]"
+        step = _mapping(item, at, {"page", "do", "when", "name", "repeat"}, {"page", "do"})
+        glob = _text(step["page"], f"{at}.page")
+        if "://" in glob or "?" in glob:
+            raise ConfigError(f"{at}.page is a host and path glob, without scheme or query")
+        actions = step["do"]
+        if not isinstance(actions, list) or not actions:
+            raise ConfigError(f"{at}.do must list actions")
+        repeat = step.get("repeat", 1)
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or not 1 <= repeat <= MAX_REPEAT:
+            raise ConfigError(f"{at}.repeat must be a whole number from 1 to {MAX_REPEAT}")
+        when = _text(step["when"], f"{at}.when") if "when" in step else ""
+        name = _text(step["name"], f"{at}.name") if "name" in step else ""
+        parsed = tuple(parse_action(a, f"{at}.do[{n}]") for n, a in enumerate(actions))
+        steps.append(Step(glob.lower(), parsed, name, when, repeat))
+    return tuple(steps)
+
+
+def parse_password_entry(raw: object, where: str = "password_entry") -> str:
+    """Read ``browser.password_entry`` (``auto`` or ``person``)."""
+    value = "auto" if raw is None else raw
+    if value not in PASSWORD_ENTRY:
+        raise ConfigError(f"{where} must be one of {', '.join(PASSWORD_ENTRY)}")
+    return str(value)
+
+
+def page_path(url: str) -> str:
+    """``url``'s host (lower case, with a port) and path: what ``page`` and ``url`` globs match."""
+    parts = urlsplit(url)
+    port = f":{parts.port}" if parts.port else ""
+    return f"{(parts.hostname or '').lower()}{port}{parts.path or '/'}"
+
+
+def url_matches(pattern: str, url: str) -> bool:
+    """Whether a host-and-path glob matches ``url`` (``host`` alone matches its every path)."""
+    where = page_path(url)
+    pattern = pattern.lower()
+    if "/" not in pattern:
+        pattern += "/*"
+    return fnmatch.fnmatchcase(where, pattern)
+
+
+ASK_FIELD_SCRIPT = """(el) => {
+  const form = el.form;
+  return {
+    tag: el.tagName.toLowerCase(),
+    type: (el.type || "").toLowerCase(),
+    dest: form ? form.action : "",
+    method: form ? (form.getAttribute("method") || "get").toLowerCase() : "",
+  };
+}"""
+"""What a box is and where its form sends it, so a secret goes only where it may."""
+
+
+@dataclass(slots=True)
+class FlowRun:
+    """A sign-in's steps against one browser page; ``poll`` once per page check."""
+
+    steps: Sequence[Step]
+    login: Any
+    """The ``BrowserLogin``: ``trusted_page``, ``password_page``, the username and password."""
+    page: Any = None
+    context: Any = None
+    error: type[Exception] = Exception
+    window: bool = False
+    note: Callable[[str], Any] = lambda _text: None
+    """Each step and action, never a value typed."""
+    tell: Callable[[str], Any] | None = None
+    """Messages for the person (``person``'s ``say``); the trace when unset."""
+    ask: Callable[[str, bool], str] | None = None
+    """``(prompt, secret) -> answer`` in the terminal; ``None`` when there is no terminal."""
+    signed_in: Callable[[], bool] = lambda: False
+    """Whether the session cookies are there (ends a wait for the person early)."""
+    deadline: float = float("inf")
+    clock: Callable[[], float] = time.monotonic
+    runs: dict[str, int] = field(default_factory=dict)
+    answers: dict[str, str] = field(default_factory=dict, repr=False)
+    typed_password: bool = False
+
+    def poll(self) -> str | None:
+        """Run the step that owns the page; ``None`` when no step owns it.
+
+        Return ``"owned"`` when a step owns the page (ran now, or ran before), or
+        ``"stopped: …"`` when the sign-in cannot go on without the person.
+        """
+        href = str(self.page.url)
+        for index, step in enumerate(self.steps):
+            if not url_matches(step.page, href):
+                continue
+            if not self.login.trusted_page(href):
+                self.note(
+                    f"flow {step.label(index)}: {page_path(href)} is not a trusted sign-in page"
+                    " (add its host to signin_hosts)"
+                )
+                continue
+            if step.when and not self._visible(step.when):
+                continue
+            key = f"{index} {href.split('?', 1)[0]}"
+            if self.runs.get(key, 0) >= step.repeat:
+                return "owned"  # done here: the page is the person's or still moving
+            self.runs[key] = self.runs.get(key, 0) + 1
+            return self._run(index, step)
+        return None
+
+    def _run(self, index: int, step: Step) -> str:
+        label = step.label(index)
+        self.note(f"flow {label}: on {page_path(str(self.page.url))}")
+        for number, action in enumerate(step.actions):
+            href = str(self.page.url)
+            if not url_matches(step.page, href) or not self.login.trusted_page(href):
+                self.note(f"flow {label}: moved on to {page_path(href)}")
+                return "owned"
+            spec = ACTIONS[action.kind]
+            what = spec.describe(action.args)
+            if spec.person and not self.window:
+                return f"stopped: flow {label} needs the person ({what}); run auth login"
+            self.note(f"flow {label}: {what}")
+            try:
+                spec.run(self, action.args, self._timeout(action.timeout))
+            except NeedsPerson as reason:
+                if self.window:
+                    self.say(f"waiting: {reason}: finish in the window")
+                    return "owned"
+                return f"stopped: flow {label} needs the person ({reason}); run auth login"
+            except (FlowFailed, self.error) as problem:
+                reason = str(problem).splitlines()[0] if str(problem) else type(problem).__name__
+                if action.optional:
+                    self.note(f"flow {label}: skipped optional action {number + 1} ({reason})")
+                    continue
+                if self.window:
+                    self.note(
+                        f"waiting: flow {label} could not {what} ({reason}): finish in the window"
+                    )
+                    return "owned"
+                return f"stopped: flow {label} could not {what} ({reason})"
+        return "owned"
+
+    def say(self, text: str) -> None:
+        """Tell the person (and the trace)."""
+        self.note(text)
+        if self.tell is not None:
+            self.tell(text)
+
+    def _timeout(self, wanted: float) -> float:
+        return max(0.0, min(wanted, self.deadline - self.clock()))
+
+    def _visible(self, selector: str) -> bool:
+        try:
+            return bool(self.page.locator(selector).first.is_visible())
+        except self.error:
+            return False
+
+    def _gone(self, selector: str) -> bool:
+        return not self._visible(selector)
+
+    def holds(self, cond: Mapping[str, Any]) -> bool:
+        """Whether a ``wait_for``/``person`` condition holds now (empty: signed in)."""
+        if not cond:
+            return self.signed_in()
+        ((kind, target),) = cond.items()
+        if kind == "selector":
+            return self._visible(target)
+        if kind == "gone":
+            return self._gone(target)
+        if kind == "url":
+            return url_matches(target, str(self.page.url))
+        names = {str(c.get("name")) for c in self.context.cookies()}
+        return set(target) <= names
+
+    def until(self, cond: Mapping[str, Any], timeout: float, stop_signed_in: bool = False) -> None:
+        """Wait (polling the page) until ``cond`` holds; ``FlowFailed`` after ``timeout``."""
+        end = self.clock() + timeout
+        while True:
+            if self.holds(cond) or (stop_signed_in and self.signed_in()):
+                return
+            if self.clock() >= end:
+                raise FlowFailed(f"timed out after {int(timeout)} s")
+            self.page.wait_for_timeout(int(POLL * 1000))
+
+    def resolve(self, text: str) -> str:
+        """Fill ``{base_url}`` and ``{login_url}`` (not the username or password)."""
+        login_url = str(self.login.login_url)
+        parts = urlsplit(login_url)
+        base = f"{parts.scheme}://{parts.netloc}"
+        return text.replace("{login_url}", login_url).replace("{base_url}", base)
+
+    def fill(
+        self,
+        selector: str,
+        value: str,
+        timeout: float,
+        *,
+        secret: bool = False,
+        password: bool = False,
+    ) -> None:
+        """Type ``value`` into ``selector`` with the browser's own input.
+
+        ``secret`` values go only into a box on an HTTPS trusted page whose form, if any,
+        posts to one (``password_page``); the request guard checks what is really sent.
+        """
+        href = str(self.page.url)
+        box = self.page.locator(selector).first
+        if secret:
+            if not self.login.password_page(href):
+                raise FlowFailed("not an HTTPS trusted sign-in page")
+            info = box.evaluate(ASK_FIELD_SCRIPT, timeout=_ms(timeout))
+            dest = str(info.get("dest") or "") if isinstance(info, dict) else ""
+            method = str(info.get("method") or "") if isinstance(info, dict) else ""
+            if dest and (method != "post" or not self.login.password_page(urljoin(href, dest))):
+                raise FlowFailed("the form would send it to an untrusted page or in its URL")
+        if password:  # from here on the page may have it: renewal will not retry it
+            self.typed_password = True
+            self.note(PASSWORD_TYPED)
+        box.fill(value, timeout=_ms(timeout))
+        if str(self.page.url) != href:
+            raise FlowFailed("the page changed while it was filled")
+
+
+def _ms(timeout: float) -> int:
+    """Milliseconds for Playwright, never 0 (which would mean no limit at all)."""
+    return max(1, int(timeout * 1000))
+
+
+def _fill(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    value = str(args["value"])
+    if value == "{password}":
+        if not flow.login.password:
+            if not flow.window:
+                raise NeedsPerson("no saved password to type")
+            flow.page.locator(str(args["into"])).first.focus(timeout=_ms(timeout))
+            flow.say("waiting: type the password in the window")
+            return
+        info = flow.page.locator(str(args["into"])).first.evaluate(
+            ASK_FIELD_SCRIPT, timeout=_ms(timeout)
+        )
+        if not isinstance(info, dict) or info.get("type") != "password":
+            raise FlowFailed("the password goes only into a password box")
+        flow.fill(str(args["into"]), flow.login.password, timeout, secret=True, password=True)
+        return
+    if "{username}" in value:
+        if not flow.login.username:
+            raise FlowFailed("no username is set (auth login --username)")
+        value = value.replace("{username}", flow.login.username)
+    flow.fill(str(args["into"]), flow.resolve(value), timeout)
+
+
+def _fill_text(args: Mapping[str, Any]) -> str:
+    value = str(args["value"])
+    shown = (
+        "the password"
+        if value == "{password}"
+        else "the username"
+        if value == "{username}"
+        else "text"
+    )
+    return f"fill {args['into']} with {shown}"
+
+
+def _click(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    flow.page.locator(str(args["into"])).first.click(timeout=_ms(timeout))
+
+
+def _select(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    flow.page.locator(str(args["into"])).first.select_option(
+        flow.resolve(str(args["value"])), timeout=_ms(timeout)
+    )
+
+
+def _press(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    if "into" in args:
+        flow.page.locator(str(args["into"])).first.press(str(args["key"]), timeout=_ms(timeout))
+    else:
+        flow.page.keyboard.press(str(args["key"]))
+
+
+def _goto(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    url = urljoin(str(flow.page.url), flow.resolve(str(args["url"])))
+    if not flow.login.trusted_page(url):
+        raise FlowFailed(f"{page_path(url)} is not a trusted sign-in page")
+    flow.page.goto(url, timeout=_ms(timeout))
+
+
+def _wait_for(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    flow.until(args, timeout)
+
+
+def _wait(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    del timeout
+    end = flow.clock() + flow._timeout(float(args["seconds"]))
+    while not flow.signed_in() and flow.clock() < end:
+        flow.page.wait_for_timeout(int(POLL * 1000))
+
+
+def _ask(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    prompt = str(args["prompt"])
+    secret = bool(args["secret"])
+    if prompt not in flow.answers:
+        if flow.ask is None:
+            raise NeedsPerson(f"asks for {prompt}, and there is no terminal")
+        answer = flow.ask(prompt, secret)
+        if not answer:
+            raise FlowFailed(f"no {prompt} given")
+        flow.answers[prompt] = answer
+    flow.fill(str(args["into"]), flow.answers[prompt], timeout, secret=secret)
+
+
+def _person(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
+    flow.say(f"waiting: {args['say']}")
+    flow.until(args["until"], timeout, stop_signed_in=True)
+
+
+register_action("goto", _goto_args, _goto, lambda a: f"open {a['url']}")
+register_action("click", _selector, _click, lambda a: f"click {a['into']}")
+register_action("fill", _fill_args, _fill, _fill_text)
+register_action(
+    "select",
+    _fill_args,
+    _select,
+    lambda a: f"select an option in {a['into']}",
+)
+register_action("press", _press_args, _press, lambda a: f"press {a['key']}")
+register_action("wait_for", _wait_for_args, _wait_for, lambda a: f"wait for {_condition_text(a)}")
+register_action("wait", _wait_args, _wait, lambda a: f"wait {a['seconds']:g} s for the page")
+register_action("ask", _ask_args, _ask, lambda a: f"ask for {a['prompt']}", person=True)
+register_action(
+    "person",
+    _person_args,
+    _person,
+    lambda a: f"hand over to the person until {_condition_text(a['until'])}",
+    person=True,
+)
+
+
+__all__ = [
+    "ACTIONS",
+    "Action",
+    "FlowFailed",
+    "FlowRun",
+    "NeedsPerson",
+    "PASSWORD_ENTRY",
+    "PASSWORD_TYPED",
+    "Step",
+    "parse_flow",
+    "parse_password_entry",
+    "register_action",
+    "url_matches",
+]

@@ -697,7 +697,11 @@ class AuthCommands:
         browser = self._browser(scheme, username)
         if browser is not None:
             previous = saved.get(key, "")
-            password = self._renewal_password(scheme, args, username or "", previous)
+            password = (
+                ""  # the person types it each time; a saved one is forgotten
+                if browser.login.person_types_password
+                else self._renewal_password(scheme, args, username or "", previous)
+            )
             err = self.err if self.show_steps else None
             seen: list[str] = []
 
@@ -705,6 +709,14 @@ class AuthCommands:
                 seen.append(text)
                 if err is not None:
                     print(f"  {text}", file=err)
+
+            def tell(text: str) -> None:
+                if self.err is not None and err is None:  # a trace prints it already
+                    print(f"  {text}", file=self.err)
+
+            def ask(prompt: str, secret: bool) -> str:
+                reader = self.secret_prompt if secret else self.prompt
+                return reader(f"{prompt}: ").strip()
 
             if self.err is not None:
                 typed = " and password" if password else ""
@@ -718,7 +730,9 @@ class AuthCommands:
             # another account: a clean browser profile, so the old account's cookies are not
             # taken for the new one's session (the old profile comes back if this fails)
             with self._fresh_browser(scheme, bool(previous) and username != previous):
-                cookies = browser.sign_in(password or "", show)
+                cookies = browser.sign_in(
+                    password or "", show, ask=ask if self.interactive else None, tell=tell
+                )
             result = {
                 "scheme": scheme.name,
                 "signed_in": browser.login.domain,

@@ -222,7 +222,16 @@ def _browser_settings(scheme: str, value: object) -> None:
     where = f"cli.auth.{scheme}.browser"
     if not isinstance(value, dict):
         raise PluginError(f"{where} must be a mapping")
-    allowed = {"login_url", "cookies", "headers", "domain", "signin_hosts", "sign_in_attempts"}
+    allowed = {
+        "login_url",
+        "cookies",
+        "headers",
+        "domain",
+        "signin_hosts",
+        "sign_in_attempts",
+        "flow",
+        "password_entry",
+    }
     if set(value) - allowed:
         raise PluginError(f"{where} allows {', '.join(sorted(allowed))}")
     cookies = value.get("cookies")
@@ -239,6 +248,14 @@ def _browser_settings(scheme: str, value: object) -> None:
     attempts = value.get("sign_in_attempts", 3)
     if not isinstance(attempts, int) or isinstance(attempts, bool) or not 1 <= attempts <= 10:
         raise PluginError(f"{where}.sign_in_attempts must be a whole number from 1 to 10")
+    if value.get("password_entry", "auto") not in ("auto", "person"):
+        raise PluginError(f"{where}.password_entry must be auto or person")
+    flow = value.get("flow", [])
+    # the runtime checks each action (codapact.runtime.signin_flow); here only the shape
+    if not isinstance(flow, list) or not all(
+        isinstance(step, dict) and {"page", "do"} <= set(step) for step in flow
+    ):
+        raise PluginError(f"{where}.flow must list steps, each with 'page' and 'do'")
 
 
 def _spelling(name: str) -> str:
