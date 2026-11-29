@@ -23,6 +23,11 @@ Declare it in ``codapact.yaml`` on a ``custom`` scheme::
 own Chromium. ``<PREFIX>_BROWSER`` picks ``chrome``, ``msedge`` or ``chromium``. The browser
 profile lives under ``$XDG_STATE_HOME/<program>/browser/<profile>`` and is removed by
 ``auth logout``.
+
+Sign-ins the built-in form handling cannot read (an SSO hop after the email, an internal
+portal, a question for the person, a browser check, a push or passkey approval) are declared
+as steps under ``browser.flow`` (see ``codapact.runtime.signin_flow``);
+``password_entry: person`` keeps the password with the person.
 """
 
 from __future__ import annotations
@@ -42,11 +47,19 @@ from pathlib import Path
 from typing import Any, override
 from urllib.parse import quote, quote_plus, unquote_plus, urljoin, urlsplit
 
-from codapact.core.errors import ConfigError
+from codapact.core.errors import ConfigError, ContractError
+from codapact.core.structured import parse_data
 from codapact.model.api import AuthScheme
 from codapact.runtime.abstractions import HttpRequest, HttpResponse
 from codapact.runtime.auth import with_headers
 from codapact.runtime.errors import AuthError
+from codapact.runtime.signin_flow import (
+    FLOW_TYPED_NOTE,
+    FlowRun,
+    Step,
+    parse_flow,
+    parse_password_entry,
+)
 
 BROWSERS = ("chrome", "msedge", "chromium")
 INTERACTIVE_TIMEOUT = 300.0
@@ -112,6 +125,16 @@ class BrowserLogin:
     """At most this many form submissions per headless renewal (``sign_in_attempts``)."""
     trace: Callable[[str], Any] | None = field(default=None, repr=False, compare=False)
     """Told each step of a sign-in (pages, submissions, why it stopped); never secrets."""
+    flow: tuple[Step, ...] = ()
+    """Declared steps for pages the built-in handling cannot read (``signin_flow``)."""
+    password_entry: str = "auto"  # noqa: S105 (a mode, not a password)
+    """``person``: the password is never typed for the person, nor saved for renewal."""
+    ask: Callable[[str, bool], str] | None = field(default=None, repr=False, compare=False)
+    """``(prompt, secret) -> answer`` in the terminal, for a flow's ``ask`` (``None``: none)."""
+    tell: Callable[[str], Any] | None = field(default=None, repr=False, compare=False)
+    """Shown to the person while the window is open (a flow's ``person`` messages)."""
+    base_url: str = ""
+    """The API's base URL, for a flow's ``{base_url}`` (default: the login URL's origin)."""
 
     @classmethod
     def from_settings(
@@ -152,7 +175,37 @@ class BrowserLogin:
             domain,
             tuple(hosts),
             sign_in_attempts=attempts,
+            base_url=base_url.rstrip("/"),
+            flow=parse_flow(raw.get("flow"), "auth browser 'flow'"),
+            password_entry=parse_password_entry(
+                raw.get("password_entry"), "auth browser 'password_entry'"
+            ),
         )
+
+    def with_flow(self, extra: Mapping[str, Any], where: str) -> BrowserLogin:
+        """Add a local flow file's steps (first) and sign-in hosts (an IdP or portal).
+
+        ``extra`` may hold ``flow``, ``signin_hosts`` and ``password_entry`` (which can
+        only make the password the person's, never the other way).
+        """
+        allowed = {"flow", "signin_hosts", "password_entry"}
+        if not isinstance(extra, Mapping) or set(extra) - allowed:
+            raise ConfigError(f"{where} allows {', '.join(sorted(allowed))}")
+        hosts = extra.get("signin_hosts") or []
+        if not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
+            raise ConfigError(f"{where}: 'signin_hosts' must list host names or globs")
+        entry = parse_password_entry(extra.get("password_entry"), f"{where}: 'password_entry'")
+        return replace(
+            self,
+            flow=parse_flow(extra.get("flow"), f"{where}: 'flow'") + self.flow,
+            signin_hosts=tuple(dict.fromkeys((*self.signin_hosts, *hosts))),
+            password_entry="person" if "person" in (entry, self.password_entry) else "auto",
+        )
+
+    @property
+    def person_types_password(self) -> bool:
+        """``password_entry: person``: the person always types the password."""
+        return self.password_entry == "person"  # noqa: S105 (a mode, not a password)
 
     def password_page(self, url: str) -> bool:
         """Whether a saved password may be typed into, or sent to, ``url``.
@@ -271,13 +324,16 @@ def playwright_capture(
             "browser sign-in needs Playwright: install codapact[browser] (pip install playwright)"
         ) from None
     directory.mkdir(parents=True, exist_ok=True)
+    if login.person_types_password:
+        login = replace(login, password="")  # never typed for the person
     choices = (browser,) if browser else BROWSERS
     errors: list[str] = []
     playwright_error: type[Exception] = api.Error
     with api.sync_playwright() as playwright:
         for choice in choices:
             options: dict[str, Any] = {"headless": headless}
-            guarded = bool(login.password and login.username)
+            # a flow can type the password or a secret answer even without a username
+            guarded = bool((login.password and login.username) or login.flow)
             if guarded:
                 options["service_workers"] = "block"  # so every request passes the guard
             if choice != "chromium":
@@ -289,12 +345,17 @@ def playwright_capture(
                 continue
             try:
                 steps = Steps(login.trace, window=not headless)
+                secrets: list[str] = []  # a flow's secret answers, guarded like the password
                 if guarded:
-                    guard_password(context, login)
+                    guard_password(context, login, secrets)
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(login.login_url)
                 deadline = time.monotonic() + timeout
                 filled: set[str] = set()  # submitted steps (what sign_in_attempts counts)
+                flow = _flow_run(login, page, context, playwright_error, steps, deadline)
+                if flow is not None:
+                    flow.protect = secrets.append
+                    flow.submitted = filled  # one sign_in_attempts budget for both
                 prefilled: set[str] = set()  # pages whose username box was only filled
                 typing = login  # the password is submitted once; then the page is the person's
                 again = 0  # polls a password box has shown without the submitted password
@@ -305,7 +366,23 @@ def playwright_capture(
                         steps.note("signed in: got the session cookies")
                         return found
                     href = str(page.url)
-                    if login.username and login.trusted_page(href):
+                    owner = None
+                    if flow is not None:
+                        # one password attempt per sign-in, whichever handler typed it
+                        flow.typed_password = flow.typed_password or typing is not login
+                        owner = flow.poll()
+                        if flow.typed_password:
+                            typing = replace(login, password="")
+                    if owner is not None and owner.startswith("stopped:"):
+                        steps.note(owner)
+                        return []
+                    if owner is not None:  # a declared step owns this page
+                        if typing is not login:  # a wrong password asked for again?
+                            shown = _asked_again(page, login, playwright_error)
+                            again = again + 1 if shown else 0
+                            if again == ASKED_AGAIN_POLLS:
+                                steps.note(ASKED_AGAIN)
+                    elif login.username and login.trusted_page(href):
                         if headless and not login.password:
                             pass  # nothing to type without a window but the saved password
                         elif headless or login.password_page(href):
@@ -342,6 +419,34 @@ def playwright_capture(
                 except playwright_error:
                     pass
     raise AuthError("could not start a browser (" + "; ".join(errors) + ")")
+
+
+def _flow_run(
+    login: BrowserLogin,
+    page: Any,
+    context: Any,
+    error: type[Exception],
+    steps: Steps,
+    deadline: float,
+) -> FlowRun | None:
+    """The declared steps of ``login`` against ``page`` (``None`` when there are none)."""
+    if not login.flow:
+        return None
+    return FlowRun(
+        login.flow,
+        login,
+        page,
+        context,
+        error,
+        window=steps.window,
+        trace=steps.note,
+        tell=login.tell if steps.window else None,
+        ask=login.ask if steps.window else None,
+        session=lambda: (
+            bool(session_cookies(context.cookies(), login)) and _on_host(page.url, login.domain)
+        ),
+        deadline=deadline,
+    )
 
 
 def shown_url(url: str) -> str:
@@ -446,21 +551,26 @@ class Steps:
             self.note(text)
 
 
-def guard_password(context: Any, login: BrowserLogin) -> None:
+def guard_password(context: Any, login: BrowserLogin, extra: list[str] | None = None) -> None:
     """Block every request that would carry the saved password where it may not go.
 
     The form checks run in the page, which can still change the request on submit; this
     checks the request the browser really sends. One carrying the password (raw, URL- or
     JSON-encoded) must be a ``POST`` to a password page (``BrowserLogin.password_page``)
     and never has it in its URL; a ``307``/``308`` redirect that would resend it elsewhere
-    is stopped too.
+    is stopped too. ``extra`` holds more secrets (a flow's secret answers), read on each
+    request, so one added later is guarded from then on.
     """
-    secret = login.password
-    forms = {secret, quote_plus(secret), quote(secret, safe=""), json.dumps(secret)[1:-1]}
-    marks = [f.encode() for f in forms if f]
+    secrets = extra if extra is not None else []
+
+    def marks() -> list[bytes]:
+        found: set[str] = set()
+        for secret in (login.password, *secrets):
+            found |= {secret, quote_plus(secret), quote(secret, safe=""), json.dumps(secret)[1:-1]}
+        return [f.encode() for f in found if f]
 
     def carries(data: bytes) -> bool:
-        return any(mark in data for mark in marks)
+        return any(mark in data for mark in marks())
 
     def handle(route: Any) -> None:
         request = route.request
@@ -916,6 +1026,18 @@ def _on_host(url: str, domain: str) -> bool:
     return (urlsplit(url).hostname or "").lower() == domain.lower()
 
 
+def _flow_file(path: str) -> Mapping[str, Any]:
+    """Read a local sign-in flow file (``<PREFIX>_SIGNIN_FLOW``): YAML or JSON."""
+    try:
+        content = Path(path).expanduser().read_bytes()
+    except OSError as error:
+        raise ConfigError(f"cannot read the sign-in flow file {path}: {error.strerror}") from None
+    try:  # the same data-only YAML 1.2 rules as codapact.yaml: `yes` stays a string
+        return parse_data(content, f"the sign-in flow file {path}")
+    except ContractError as error:
+        raise ConfigError(str(error)) from None
+
+
 def _origin(url: str) -> str:
     """Return ``scheme://host[:port]``, leaving out the scheme's default port."""
     parts = urlsplit(url)
@@ -1022,13 +1144,13 @@ class BrowserSession:
         try:
             cookies = self.capture(login, self.directory, True, RENEW_TIMEOUT, self.browser)
         except AuthError as error:
-            if OUTCOMES["password"] in seen:
+            if _password_went(seen):
                 self._pause_password(str(error))  # it went out; the browser then failed
             return f"failed: {error}"
         if not cookies:
             stops = [t for t in seen if t.startswith(("stopped:", "waiting:", "blocked "))]
             reason = stops[-1] if stops else (seen[-1] if seen else "no session cookies")
-            if OUTCOMES["password"] in seen:
+            if _password_went(seen):
                 # A wrong password or a 2FA page: do not retry it on every command (a
                 # lockout or CAPTCHA); the next auth login saves a new one.
                 self._pause_password(reason)
@@ -1066,6 +1188,10 @@ class BrowserSession:
         settings, which another login (another store, say) may have changed since.
         """
         record = self.saved()
+        if self.login.person_types_password:
+            if RENEWAL_PASSWORD in record:
+                self.save_password(None)  # person mode forgets it, whatever renewal does next
+            return ""  # password_entry: person: a saved one is never typed (nor trusted)
         if not self._owns(record):
             return ""  # another username, or the sign-in pages changed since it was approved
         if record.get(RENEWAL_PAUSED):
@@ -1083,7 +1209,7 @@ class BrowserSession:
             return
         for field_name in RENEWAL_FIELDS:
             record.pop(field_name, None)
-        if secret is not None and self.login.username:
+        if secret is not None and self.login.username and not self.login.person_types_password:
             record.update(self._renewal(secret))
         self.store.save(self.key, record)
 
@@ -1096,15 +1222,27 @@ class BrowserSession:
         }
 
     def sign_in(
-        self, password: str = "", trace: Callable[[str], Any] | None = None
+        self,
+        password: str = "",
+        trace: Callable[[str], Any] | None = None,
+        *,
+        ask: Callable[[str, bool], str] | None = None,
+        tell: Callable[[str], Any] | None = None,
     ) -> list[Cookie]:
         """Open a browser window for the person to sign in; save and return the cookies.
 
         The window types the username and submits it, and ``password`` too when given
         (the same checks as renewal); the person does the rest, such as a 2FA code.
-        ``trace`` is told each step.
+        ``trace`` is told each step; a flow's ``ask`` questions go to ``ask`` and its
+        messages for the person to ``tell``.
         """
-        login = replace(self.login, password=password, trace=trace or self.login.trace)
+        login = replace(
+            self.login,
+            password=password,
+            trace=trace or self.login.trace,
+            ask=ask or self.login.ask,
+            tell=tell or self.login.tell,
+        )
         if self.ephemeral:
             with tempfile.TemporaryDirectory(prefix="codapact-browser-") as scratch:
                 cookies = self.capture(
@@ -1132,7 +1270,8 @@ class BrowserSession:
             "saved_at": int(time.time()),
         }
         previous = self.saved()
-        if self._owns(previous):  # paused or not: only auth login replaces or forgets it
+        # paused or not, only auth login replaces or forgets it; in person mode it goes
+        if self._owns(previous) and not self.login.person_types_password:
             record.update({k: v for k, v in previous.items() if k in RENEWAL_FIELDS})
         self.store.save(self.key, record)
 
@@ -1140,6 +1279,11 @@ class BrowserSession:
     def __repr__(self) -> str:
         """Never render cookies."""
         return f"BrowserSession({self.login.domain})"
+
+
+def _password_went(seen: list[str]) -> bool:
+    """Whether a traced sign-in typed the saved password (into a form or a flow step)."""
+    return OUTCOMES["password"] in seen or FLOW_TYPED_NOTE in seen
 
 
 def forget_profile(directory: Path, root: Path) -> bool:
@@ -1200,6 +1344,9 @@ class BrowserAuth:
         login = BrowserLogin.from_settings(self.configured.get(scheme.name), self.base_url)
         if login is None:
             return None
+        flow_file = self.environ.get(f"{self.prefix}_SIGNIN_FLOW")
+        if flow_file:
+            login = login.with_flow(_flow_file(flow_file), flow_file)
         chosen_user = self.usernames.get(scheme.name, "") if username is None else username
         if chosen_user:
             login = replace(login, username=chosen_user)

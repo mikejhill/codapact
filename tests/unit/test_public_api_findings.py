@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from codapact.commands.derive import derive_commands
+from codapact.core import structured
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.errors import ConfigError, ContractError, TransportError
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient, _tunnel, bypass_proxy
@@ -83,11 +84,11 @@ def test_config_accepts_max_bytes_and_rejects_unknown_source_keys(tmp_path: Path
 
 
 def test_yaml_uses_libyaml_and_still_rejects_aliases_and_duplicates() -> None:
-    assert loader._UniqueKeyLoader.__mro__[1].__name__ in {"CSafeLoader", "SafeLoader"}
+    assert structured._UniqueKeyLoader.__mro__[1].__name__ in {"CSafeLoader", "SafeLoader"}
     import yaml
 
     if yaml.__with_libyaml__:
-        assert issubclass(loader._UniqueKeyLoader, getattr(yaml, "CSafeLoader"))  # noqa: B009
+        assert issubclass(structured._UniqueKeyLoader, getattr(yaml, "CSafeLoader"))  # noqa: B009
     doc = SourceDocument("a.yaml", b"a: &x {b: 1}\nc: *x\n")
     with pytest.raises(ContractError, match="anchors and aliases"):
         parse_structured(doc)
@@ -98,7 +99,7 @@ def test_yaml_uses_libyaml_and_still_rejects_aliases_and_duplicates() -> None:
 
 
 def test_node_budget_scales_with_document_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(loader, "MAX_NODES", 10)
+    monkeypatch.setattr("codapact.core.structured.MAX_NODES", 10)  # parsing lives in core
     small = SourceDocument("s.json", json.dumps({"k": list(range(20))}).encode())
     with pytest.raises(ContractError, match="too deep or too large"):
         parse_structured(small)

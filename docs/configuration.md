@@ -473,6 +473,8 @@ cli:
         domain: example.atlassian.net            # cookie host (default: login URL host)
         signin_hosts: ["id.example.com"]         # sign-in hosts a rejected session redirects to
         sign_in_attempts: 3                      # form submissions per renewal with a saved password
+        password_entry: auto                     # person: never type the password (below)
+        flow: []                                 # declared steps for SSO, portals, 2FA (below)
 ```
 
 * `<program> auth login --scheme session` opens a browser window; the person signs in
@@ -679,6 +681,83 @@ username or email box of each sign-in page, never over what you typed, and only 
 pages: the login page's host, the cookie domain, and the scheme's `signin_hosts`, over
 HTTPS (plain HTTP only for the login URL's own origin, for a local app). Nothing else is trusted, so for an external identity provider (Okta, Entra ID…) add
 its host to `signin_hosts` to have the username filled there.
+
+#### Declared sign-in steps (SSO hops, portals, prompts, waits, 2FA)
+
+The built-in handling reads common username and password forms. For sign-ins it cannot read
+on its own, declare the steps under `browser.flow`: an identity provider reached only after
+the email (SSO), an internal portal that must be passed first, a question only the person can
+answer, a page that verifies the browser for a few seconds, or a push, passkey or 2FA approval.
+
+```yaml
+browser:
+  login_url: "{base_url}/"
+  cookies: [session]
+  signin_hosts: [portal.corp.example, login.microsoftonline.com, sso.corp.example]
+  password_entry: person              # never type the password for the person (default: auto)
+  flow:
+    - page: "portal.corp.example/*"   # host and path glob (no scheme or query)
+      do:
+        - click: "text=Continue to the app"
+    - page: login.microsoftonline.com
+      when: "input[name=loginfmt]"    # only while this is visible
+      do:
+        - fill: {into: "input[name=loginfmt]", value: "{username}"}
+        - click: "#idSIButton9"       # the page may now move to another host
+    - page: login.microsoftonline.com
+      when: "#idRichContext_DisplaySign"
+      do:
+        - person: {say: "Approve the sign-in on your phone",
+                   until: {gone: "#idRichContext_DisplaySign"}}
+          timeout: 120
+    - page: "sso.corp.example/verify*"
+      do:
+        - ask: {prompt: "Badge number", into: "#badge"}
+        - wait: 5                     # the page's own "verifying your browser" countdown
+```
+
+* A step runs on pages whose host and path match `page` (a host alone matches all its paths,
+  `host/` only the root; the host is case-blind, the path is not) and that are trusted
+  sign-in pages: list every portal and identity-provider host in
+  `signin_hosts`. A step whose page is not trusted is skipped, and the trace says so.
+* Each run of a step that clicks or presses a key counts toward `sign_in_attempts`, together
+  with the built-in handling's submissions; raise it for a longer flow. The saved password
+  is typed at most once per sign-in, by a step or by the built-in handling.
+* A step runs once per page URL (`repeat: N`, at most 5, runs it again). It ends quietly when
+  the page leaves `page` (a redirect to the identity provider after the email), so the next
+  step picks the new page up. A page a step owns gets no built-in typing; other pages do.
+* Actions (each one key, plus `optional: true` to go on when it fails and `timeout: SECONDS`,
+  default 10 s, 300 s for `ask` and `person`, a `wait`'s own length; never past the
+  sign-in's own limit):
+
+| Action | Does |
+| --- | --- |
+| `goto: URL` | Opens a trusted URL (`{base_url}`, `{login_url}` and relative paths work) |
+| `click: SELECTOR` | Clicks an element (Playwright selectors: CSS, `text=…`, …) |
+| `fill: {into, value}` | Types a value; `{username}` and `{password}` are the saved ones, `{base_url}` too |
+| `select: {into, value}` | Chooses an option |
+| `press: {key, into}` | Presses a key (in an element, or the page) |
+| `wait_for: {selector \| gone \| url}` | Waits until an element shows, goes away, or the URL matches a glob |
+| `wait: SECONDS` | Lets the page's own checks finish (at most 60); ends early once signed in |
+| `ask: {prompt, into, secret}` | Asks in the terminal (once per sign-in) and types the answer |
+| `person: {say, until}` | Shows `say` and leaves the page to the person (2FA, push, passkey) until `until` holds (`selector`, `gone`, `url` or `cookie` on the page's own site; default: signed in) |
+
+* `{password}` must be the whole value and goes only into a password box on an HTTPS trusted
+  page whose form, if it has one, posts to one; a `secret: true` answer follows the same rule.
+  The request guard checks what the browser really sends, as for the built-in handling.
+* `ask` and `person` need the person, and so does `{password}` without a saved password: a
+  renewal (no window) stops there (`stopped: flow NAME needs the person …`) and the command
+  exits 3 asking for `auth login`. In the window, an action that fails hands the page to the
+  person (`waiting: … finish in the window`) instead of ending the sign-in.
+* `password_entry: person` keeps the password with the person: it is never typed, `auth login`
+  does not offer to save it, and a saved one is forgotten. Renewal then relies on the identity
+  provider still knowing the browser. Use it for sites that refuse automated password entry.
+* Traces (`auth renew`, `auth login` steps) name each step and action, never a value typed.
+* `<PREFIX>_SIGNIN_FLOW=path/to/flow.yaml` adds local steps for a company's own portal or
+  identity provider without changing the coda: a YAML mapping with `flow` (run before the
+  coda's steps), `signin_hosts` (added) and `password_entry` (can only turn `person` on).
+* Auth plugins can add actions with `codapact.runtime.signin_flow.register_action` (for
+  example a TOTP code from a secret store).
 
 Libraries take the same objects directly:
 

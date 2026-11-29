@@ -153,6 +153,7 @@ jobs:
           xvfb-run -a uv run pytest -v
           tests/integration/test_browser_auth_flows.py
           tests/integration/test_browser_sign_in_script.py
+          tests/integration/test_browser_signin_flow.py
         env:
           CODAPACT_REQUIRE_BROWSER: '1'
 

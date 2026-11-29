@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import pytest
 
+from codapact.core import structured
 from codapact.core.errors import ConfigError, ContractError, TransportError
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient
 from codapact.model.api import (
@@ -171,7 +172,7 @@ def test_loader_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ContractError, match="exceeds 16 bytes"):
         Fetcher().fetch(str(big))
     deep: Any = "leaf"
-    for _ in range(loader.MAX_DEPTH + 2):
+    for _ in range(structured.MAX_DEPTH + 2):
         deep = {"k": deep}
     with pytest.raises(ContractError, match="too deep"):
         parse_structured(SourceDocument("deep.json", json.dumps(deep).encode()))
