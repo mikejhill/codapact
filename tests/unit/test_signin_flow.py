@@ -82,6 +82,9 @@ class Box:
 class Handle(Box):
     """The element the checks ran on (what ``fill`` types into)."""
 
+    def owner_frame(self) -> Any:
+        return self.page.frames.get(self.selector, self.page.main_frame)
+
     def evaluate(self, script: str) -> Any:
         if script == CONNECTED_SCRIPT:
             return self.selector not in self.page.detached
@@ -96,6 +99,8 @@ class Page:
         self.fields: dict[str, Any] = {}
         self.broken: dict[str, str] = {}
         self.missing: set[str] = set()
+        self.main_frame = types.SimpleNamespace(url=url)
+        self.frames: dict[str, Any] = {}  # selectors inside an embedded page
         self.detached: set[str] = set()
         self.done: list[tuple[Any, ...]] = []
         self.after: dict[tuple[str, str], Callable[[], None]] = {}
@@ -350,7 +355,7 @@ def test_actions_click_select_press_goto_and_wait() -> None:
         "flow portal: press Enter",
         "flow portal: wait 1 s for the page",
         "flow portal: wait for #go",
-        "flow portal: open {base_url}/sso?from={login_url}",
+        "flow portal: open {base_url}/sso",  # never a query (it may carry a token)
     ]
 
 
@@ -473,15 +478,20 @@ def test_person_steps_hand_over_in_a_window_and_stop_without_one() -> None:
         ],
         window=True,
     )
-    flow.context.jar = [{"name": "sid"}]
+    flow.context.jar = [{"name": "sid", "domain": "id.example.com"}]
     assert flow.poll() == "owned"
     assert "flow step 1: hand over to the person until cookie sid" in told
 
 
 def test_conditions_on_cookies_and_selectors() -> None:
     flow, page, _ = run([])
-    flow.context.jar = [{"name": "sid"}, {"name": "xsrf"}]
-    assert flow.holds({"cookie": ["sid"]})
+    flow.context.jar = [
+        {"name": "sid", "domain": ".example.com"},
+        {"name": "xsrf", "domain": "id.example.com"},
+        {"name": "other", "domain": "portal.example.com"},  # another site's cookie
+        {"name": "other", "domain": "notexample.com"},
+    ]
+    assert flow.holds({"cookie": ["sid", "xsrf"]})
     assert not flow.holds({"cookie": ["sid", "other"]})
     page.visible.add("#a")
     assert flow.holds({"selector": "#a"}) and not flow.holds({"gone": "#a"})
@@ -666,11 +676,9 @@ def test_a_fill_notices_the_page_changing_under_it() -> None:
     def swap() -> None:
         page.url = "https://id.example.com/other"
 
-    page.after[("fill", "#u")] = swap
-    assert (
-        flow.poll()
-        == "stopped: flow step 1 could not fill #u with text (the page changed while it was filled)"
-    )
+    page.after[("fill", "#u")] = swap  # the box's own handler moved the page on
+    assert flow.poll() == "owned"
+    assert told[-1] == "flow step 1: moved on to id.example.com/other"
 
 
 def test_actions_get_no_more_time_than_the_sign_in_has_left() -> None:
@@ -776,3 +784,105 @@ def test_the_documented_example_parses_and_its_pages_are_trusted() -> None:
     hosts = set(raw["signin_hosts"])
     assert all(step.page.split("/")[0] in hosts for step in steps)
     assert steps[2].actions[0].timeout == 120
+
+
+def test_a_box_in_an_embedded_page_must_be_trusted_too() -> None:
+    steps = [
+        {
+            "page": "id.example.com",
+            "do": [
+                {"fill": {"into": "#u", "value": "{username}"}},
+                {"fill": {"into": "#p", "value": "{password}"}},
+            ],
+        }
+    ]
+    flow, page, told = run(steps)
+    page.frames["#u"] = types.SimpleNamespace(url="https://id.example.com/frame")
+    page.frames["#p"] = types.SimpleNamespace(url="https://evil.test/frame")
+    page.fields["#p"] = {"type": "password", "dest": "", "method": ""}
+    assert flow.poll() == (
+        "stopped: flow step 1 could not fill #p with the password "
+        "(the box is in an embedded page that is not trusted)"
+    )
+    assert page.done == [("fill", "#u", "amy@corp.test")]
+    flow, page, told = run(steps)
+    page.frames["#u"] = None  # detached from any page
+    assert str(flow.poll()).endswith("(the box is in an embedded page that is not trusted)")
+
+
+def test_answers_belong_to_the_action_and_site_that_asked() -> None:
+    steps = [
+        {"page": "portal.example.com", "do": [{"ask": {"prompt": "Code", "into": "#c"}}]},
+        {
+            "page": "id.example.com",
+            "do": [{"ask": {"prompt": "Code", "into": "#c", "secret": True}}],
+        },
+    ]
+    answers = iter(["portal-code", "idp-code"])
+    asked: list[tuple[str, bool]] = []
+
+    def ask(prompt: str, secret: bool) -> str:
+        asked.append((prompt, secret))
+        return next(answers)
+
+    flow, page, _ = run(steps, "https://portal.example.com/", window=True, ask=ask)
+    assert flow.poll() == "owned"
+    page.url = "https://id.example.com/"
+    assert flow.poll() == "owned"
+    assert asked == [("Code", False), ("Code", True)]
+    assert page.done == [("fill", "#c", "portal-code"), ("fill", "#c", "idp-code")]
+
+
+def test_a_late_answer_is_not_typed() -> None:
+    steps = [
+        {"page": "id.example.com", "do": [{"ask": {"prompt": "Code", "into": "#c"}, "timeout": 5}]}
+    ]
+    flow, page, told = run(steps, window=True)
+
+    def slow(prompt: str, secret: bool) -> str:
+        page.now += 6
+        return "1"
+
+    flow.ask = slow
+    assert flow.poll() == "owned"
+    assert told[-1].endswith("(the answer came after 5 s): finish in the window")
+    assert page.done == []
+
+
+def test_steps_that_submit_share_the_sign_in_attempts_budget() -> None:
+    steps = [{"page": "id.example.com", "repeat": 5, "do": [{"click": "#go"}]}]
+    login = replace(LOGIN, sign_in_attempts=2)
+    flow, page, told = run(steps, login=login)
+    flow.submitted.add("password https://id.example.com/")  # the built-in handling's one
+    assert flow.poll() == "owned"
+    assert flow.poll() == "stopped: reached sign_in_attempts (the most submissions per renewal)"
+    assert page.done == [("click", "#go")]
+    flow, page, told = run(steps, login=login, window=True)
+    flow.submitted.update({"a", "b"})
+    assert flow.poll() == "owned"
+    assert told[-1] == "waiting: reached sign_in_attempts: finish signing in in the window"
+    waits = [{"page": "id.example.com", "do": [{"wait": 1}]}]  # nothing to submit: not counted
+    flow, page, told = run(waits, login=login)
+    flow.submitted.update({"a", "b"})
+    assert flow.poll() == "owned" and not flow.submitted - {"a", "b"}
+
+
+def test_a_root_path_matches_only_the_root() -> None:
+    assert url_matches("portal.example.com/", "https://portal.example.com/")
+    assert not url_matches("portal.example.com/", "https://portal.example.com/login")
+    assert url_matches("portal.example.com", "https://portal.example.com/login")
+
+
+def test_goto_traces_hide_queries_and_user_names() -> None:
+    (step,) = parse_flow(
+        [
+            {
+                "page": "id.example.com",
+                "do": [{"goto": "https://u:p@sso.example.com/a?token=x#f"}, {"goto": "/next?t=1"}],
+            }
+        ]
+    )
+    assert [ACTIONS["goto"].describe(a.args) for a in step.actions] == [
+        "open https://sso.example.com/a",
+        "open /next",
+    ]

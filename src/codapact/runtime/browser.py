@@ -47,9 +47,8 @@ from pathlib import Path
 from typing import Any, override
 from urllib.parse import quote, quote_plus, unquote_plus, urljoin, urlsplit
 
-import yaml
-
-from codapact.core.errors import ConfigError
+from codapact.core.errors import ConfigError, ContractError
+from codapact.core.structured import parse_data
 from codapact.model.api import AuthScheme
 from codapact.runtime.abstractions import HttpRequest, HttpResponse
 from codapact.runtime.auth import with_headers
@@ -352,10 +351,11 @@ def playwright_capture(
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(login.login_url)
                 deadline = time.monotonic() + timeout
+                filled: set[str] = set()  # submitted steps (what sign_in_attempts counts)
                 flow = _flow_run(login, page, context, playwright_error, steps, deadline)
                 if flow is not None:
                     flow.protect = secrets.append
-                filled: set[str] = set()  # submitted steps (what sign_in_attempts counts)
+                    flow.submitted = filled  # one sign_in_attempts budget for both
                 prefilled: set[str] = set()  # pages whose username box was only filled
                 typing = login  # the password is submitted once; then the page is the person's
                 again = 0  # polls a password box has shown without the submitted password
@@ -1029,14 +1029,13 @@ def _on_host(url: str, domain: str) -> bool:
 def _flow_file(path: str) -> Mapping[str, Any]:
     """Read a local sign-in flow file (``<PREFIX>_SIGNIN_FLOW``): YAML or JSON."""
     try:
-        data = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
+        content = Path(path).expanduser().read_bytes()
     except OSError as error:
         raise ConfigError(f"cannot read the sign-in flow file {path}: {error.strerror}") from None
-    except yaml.YAMLError as error:
-        raise ConfigError(f"the sign-in flow file {path} is not valid YAML: {error}") from None
-    if not isinstance(data, Mapping):
-        raise ConfigError(f"the sign-in flow file {path} must be a mapping")
-    return data
+    try:  # the same data-only YAML 1.2 rules as codapact.yaml: `yes` stays a string
+        return parse_data(content, f"the sign-in flow file {path}")
+    except ContractError as error:
+        raise ConfigError(str(error)) from None
 
 
 def _origin(url: str) -> str:
@@ -1208,7 +1207,7 @@ class BrowserSession:
             return
         for field_name in RENEWAL_FIELDS:
             record.pop(field_name, None)
-        if secret is not None and self.login.username:
+        if secret is not None and self.login.username and not self.login.person_types_password:
             record.update(self._renewal(secret))
         self.store.save(self.key, record)
 
@@ -1269,7 +1268,8 @@ class BrowserSession:
             "saved_at": int(time.time()),
         }
         previous = self.saved()
-        if self._owns(previous):  # paused or not: only auth login replaces or forgets it
+        # paused or not, only auth login replaces or forgets it; in person mode it goes
+        if self._owns(previous) and not self.login.person_types_password:
             record.update({k: v for k, v in previous.items() if k in RENEWAL_FIELDS})
         self.store.save(self.key, record)
 

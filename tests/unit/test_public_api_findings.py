@@ -98,7 +98,7 @@ def test_yaml_uses_libyaml_and_still_rejects_aliases_and_duplicates() -> None:
 
 
 def test_node_budget_scales_with_document_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(loader, "MAX_NODES", 10)
+    monkeypatch.setattr("codapact.core.structured.MAX_NODES", 10)  # parsing lives in core
     small = SourceDocument("s.json", json.dumps({"k": list(range(20))}).encode())
     with pytest.raises(ContractError, match="too deep or too large"):
         parse_structured(small)

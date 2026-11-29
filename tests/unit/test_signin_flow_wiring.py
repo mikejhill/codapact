@@ -109,12 +109,18 @@ def test_the_flow_file_comes_from_the_environment(tmp_path: Path) -> None:
         session(str(tmp_path / "missing.yaml"))
     bad = tmp_path / "bad.yaml"
     bad.write_text("flow: [\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="is not valid YAML"):
+    with pytest.raises(ConfigError, match="invalid JSON or YAML at line 2"):
         session(str(bad))
     listed = tmp_path / "list.yaml"
     listed.write_text("- 1\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="must be a mapping"):
+    with pytest.raises(ConfigError, match="document root must be an object"):
         session(str(listed))
+    yes = tmp_path / "yes.yaml"  # YAML 1.2, as in codapact.yaml: `yes` stays a string
+    yes.write_text(
+        "flow:\n  - page: sso.corp.test\n    do: [{select: {into: '#c', value: yes}}]\n",
+        encoding="utf-8",
+    )
+    assert session(str(yes)).login.flow[0].actions[0].args["value"] == "yes"
 
 
 def test_capture_lets_a_step_own_the_page_and_stops_for_the_person(
@@ -224,14 +230,14 @@ def test_auth_login_asks_and_tells_the_person(tmp_path: Path, monkeypatch: Any) 
     commands.show_steps = False
     answers = iter(["amy", "4711"])
     commands.prompt = lambda text: next(answers)
-    commands.secret_prompt = lambda text: "pin"
+    commands.secret_prompt = lambda text: " pin "
     seen: dict[str, Any] = {}
 
     def sign_in(self: Any, password: str = "", trace: Any = None, **hooks: Any) -> Any:
         seen.update(password=password, **hooks)
         hooks["tell"]("waiting: Approve")
         assert hooks["ask"]("Badge", False) == "4711"
-        assert hooks["ask"]("PIN", True) == "pin"
+        assert hooks["ask"]("PIN", True) == " pin "  # a secret is kept as typed
         return jar(tenant_session_token="abc")
 
     from codapact.runtime.browser import BrowserSession
@@ -314,3 +320,29 @@ def test_person_mode_never_hands_out_a_saved_password(tmp_path: Path) -> None:
     session.sign_in()
     session.save_password("pw")  # saved before the coda switched to person mode
     assert session.password() == ""
+
+
+def test_person_mode_drops_a_saved_password_from_the_store(tmp_path: Path) -> None:
+    store = DiskLikeStore()
+
+    def auth(entry: str) -> Any:
+        found = BrowserAuth(
+            _settings(password_entry=entry),
+            store,
+            "acme",
+            "ACME",
+            {"XDG_STATE_HOME": str(tmp_path)},
+            SITE,
+            capture=lambda *a: jar(tenant_session_token="abc"),
+            usernames={"session": "amy"},
+        ).session(SESSION)
+        assert found is not None
+        return found
+
+    auto = auth("auto")
+    auto.sign_in()
+    auto.save_password("pw")
+    person = auth("person")
+    person.save(jar(tenant_session_token="new"))  # a renewal saves new cookies
+    person.save_password("again")  # and never keeps a new one either
+    assert auth("auto").password() == ""  # switching back needs a new auth login

@@ -127,6 +127,8 @@ class ActionSpec:
     describe: Callable[[Mapping[str, Any]], str]
     person: bool = False
     """Needs the person (a window or a terminal); a renewal stops at it."""
+    submits: bool = False
+    """Can submit a form (a click, a key): a step with one counts toward ``sign_in_attempts``."""
 
 
 def _text(value: object, where: str) -> str:
@@ -241,17 +243,19 @@ def register_action(
     describe: Callable[[Mapping[str, Any]], str] | None = None,
     *,
     person: bool = False,
+    submits: bool = False,
 ) -> None:
     """Add an action kind (for example from an auth plugin): parse its settings, run it.
 
     ``parse(value, where)`` returns its arguments or raises ``ConfigError``;
     ``run(flow, args, timeout)`` acts on ``flow.page`` and raises ``FlowFailed`` when it
     cannot. Use ``flow.fill`` for values (it keeps secrets to trusted pages) and
-    ``flow.until`` to wait. ``person`` marks actions that need the person.
+    ``flow.until`` to wait. ``person`` marks actions that need the person, ``submits``
+    those that can submit a form (counted toward ``sign_in_attempts``).
     """
     if name in ACTIONS or name in MODIFIERS:
         raise ValueError(f"sign-in action {name!r} already exists")
-    ACTIONS[name] = ActionSpec(parse, run, describe or (lambda _args: name), person)
+    ACTIONS[name] = ActionSpec(parse, run, describe or (lambda _args: name), person, submits)
 
 
 MODIFIERS = frozenset({"optional", "timeout"})
@@ -334,13 +338,14 @@ def url_matches(pattern: str, url: str) -> bool:
     The host (case-blind, with any port) and the path (case kept) match separately, so a
     host wildcard never reaches into the path.
     """
-    host_glob, _, path_glob = pattern.partition("/")
+    host_glob, slash, path_glob = pattern.partition("/")
     parts = urlsplit(url)
     port = f":{parts.port}" if parts.port else ""
     host = f"{(parts.hostname or '').lower()}{port}"
     path = parts.path or "/"
+    # `host` alone: every path; `host/`: the root only
     return fnmatch.fnmatchcase(host, host_glob.lower()) and fnmatch.fnmatchcase(
-        path, "/" + (path_glob or "*")
+        path, "/" + path_glob if slash else "/*"
     )
 
 
@@ -388,6 +393,10 @@ class FlowRun:
     """The saved password went into a page (here or by the built-in handling): never again."""
     current: str = ""
     """The page glob of the step running now (a wait ends when the page leaves it)."""
+    action: str = ""
+    """Which step and action runs now (an ``ask`` answer belongs to it alone)."""
+    submitted: set[str] = field(default_factory=set)
+    """Shared with the built-in handling: each step run counts toward ``sign_in_attempts``."""
 
     def note(self, text: str) -> None:
         """Tell the trace (``trace``) a step or action."""
@@ -421,7 +430,16 @@ class FlowRun:
             if self.runs.get(key, 0) >= step.repeat:
                 owned = True  # done here; a later step may still have work on this page
                 continue
+            limit = int(getattr(self.login, "sign_in_attempts", 0) or 0)
+            submits = any(ACTIONS[a.kind].submits for a in step.actions)
+            if submits and limit and len(self.submitted) >= limit:
+                if self.window:
+                    self.note("waiting: reached sign_in_attempts: finish signing in in the window")
+                    return "owned"
+                return "stopped: reached sign_in_attempts (the most submissions per renewal)"
             self.runs[key] = self.runs.get(key, 0) + 1
+            if submits:
+                self.submitted.add(f"flow {key} {self.runs[key]}")
             return self._run(index, step)
         return "owned" if owned else None
 
@@ -439,6 +457,7 @@ class FlowRun:
             if spec.person and not self.window:
                 return f"stopped: flow {label} needs the person ({what}); run auth login"
             self.note(f"flow {label}: {what}")
+            self.action = f"{index}.{number} {page_path(href)}"
             try:
                 spec.run(self, action.args, self._timeout(action.timeout))
             except Moved as moved:
@@ -491,7 +510,12 @@ class FlowRun:
             return self._gone(target)
         if kind == "url":
             return url_matches(target, str(self.page.url))
-        names = {str(c.get("name")) for c in self.context.cookies()}
+        host = (urlsplit(str(self.page.url)).hostname or "").lower()
+        names = {
+            str(c.get("name"))
+            for c in self.context.cookies()
+            if _domain_matches(host, str(c.get("domain") or ""))
+        }
         return set(target) <= names
 
     def until(self, cond: Mapping[str, Any], timeout: float) -> None:
@@ -544,6 +568,10 @@ class FlowRun:
         box = self.page.locator(selector).first.element_handle(timeout=_ms(timeout))
         if box is None:
             raise FlowFailed(f"no {selector} on the page")
+        frame = box.owner_frame()
+        where = str(frame.url) if frame is not None else ""
+        if frame is None or (frame != self.page.main_frame and not self._frame_ok(where, secret)):
+            raise FlowFailed("the box is in an embedded page that is not trusted")
         info = box.evaluate(ASK_FIELD_SCRIPT)
         if password and (not isinstance(info, dict) or info.get("type") != "password"):
             raise FlowFailed("the password goes only into a password box")
@@ -563,8 +591,27 @@ class FlowRun:
             self.typed_password = True
             self.note(FLOW_TYPED_NOTE)
         box.fill(value, timeout=_ms(timeout))
-        if str(self.page.url) != href:
-            raise FlowFailed("the page changed while it was filled")
+        if str(self.page.url) != href:  # the value went in, and the page moved on by itself
+            raise Moved(f"moved on to {page_path(str(self.page.url))}")
+
+    def _frame_ok(self, url: str, secret: bool) -> bool:
+        """Whether an embedded page may take a value (a secret: an HTTPS trusted page)."""
+        return self.login.password_page(url) if secret else self.login.trusted_page(url)
+
+
+def _domain_matches(host: str, domain: str) -> bool:
+    """Whether a cookie for ``domain`` goes to ``host`` (the page's own site only)."""
+    domain = domain.lower().lstrip(".")
+    return bool(domain) and (host == domain or host.endswith("." + domain))
+
+
+def _shown(url: str) -> str:
+    """A configured URL safe for a trace: no user name, password, query or fragment."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    port = f":{parts.port}" if parts.port else ""
+    origin = f"{parts.scheme}://{host}{port}" if parts.scheme else ""
+    return origin + parts.path
 
 
 def _ms(timeout: float) -> int:
@@ -646,18 +693,23 @@ def _wait(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
 def _ask(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
     prompt = str(args["prompt"])
     secret = bool(args["secret"])
-    if prompt not in flow.answers:
+    key = flow.action  # this step's action on this site: never another site's answer
+    if key not in flow.answers:
         if flow.ask is None:
             raise NeedsPerson(f"asks for {prompt}, and there is no terminal")
         href = str(flow.page.url)
+        end = flow.clock() + timeout
         answer = flow.ask(prompt, secret)
         if not answer:
             raise FlowFailed(f"no {prompt} given")
-        flow.answers[prompt] = answer
+        if flow.clock() > end:  # too late for this action or the sign-in: not typed
+            raise FlowFailed(f"the answer came after {timeout:g} s")
+        flow.answers[key] = answer
         if str(flow.page.url) != href:  # the page moved while the terminal waited
             flow.check_moved()
             raise FlowFailed("the page changed while the answer was typed")
-    flow.fill(str(args["into"]), flow.answers[prompt], timeout, secret=secret)
+        timeout = flow._timeout(end - flow.clock())
+    flow.fill(str(args["into"]), flow.answers[key], timeout, secret=secret)
 
 
 def _person(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
@@ -665,8 +717,8 @@ def _person(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
     flow.until(args["until"], timeout)
 
 
-register_action("goto", _goto_args, _goto, lambda a: f"open {a['url']}")
-register_action("click", _selector, _click, lambda a: f"click {a['into']}")
+register_action("goto", _goto_args, _goto, lambda a: f"open {_shown(str(a['url']))}")
+register_action("click", _selector, _click, lambda a: f"click {a['into']}", submits=True)
 register_action("fill", _fill_args, _fill, _fill_text)
 register_action(
     "select",
@@ -674,7 +726,7 @@ register_action(
     _select,
     lambda a: f"select an option in {a['into']}",
 )
-register_action("press", _press_args, _press, lambda a: f"press {a['key']}")
+register_action("press", _press_args, _press, lambda a: f"press {a['key']}", submits=True)
 register_action("wait_for", _wait_for_args, _wait_for, lambda a: f"wait for {_condition_text(a)}")
 register_action("wait", _wait_args, _wait, lambda a: f"wait {a['seconds']:g} s for the page")
 register_action("ask", _ask_args, _ask, lambda a: f"ask for {a['prompt']}", person=True)

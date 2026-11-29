@@ -715,8 +715,9 @@ class AuthCommands:
                     print(f"  {text}", file=self.err)
 
             def ask(prompt: str, secret: bool) -> str:
-                reader = self.secret_prompt if secret else self.prompt
-                return reader(f"{prompt}: ").strip()
+                if secret:  # exactly as typed, spaces too (like a saved password)
+                    return self.secret_prompt(f"{prompt}: ")
+                return self.prompt(f"{prompt}: ").strip()
 
             if self.err is not None:
                 typed = " and password" if password else ""

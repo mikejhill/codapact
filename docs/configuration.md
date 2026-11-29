@@ -716,9 +716,13 @@ browser:
         - wait: 5                     # the page's own "verifying your browser" countdown
 ```
 
-* A step runs on pages whose host and path match `page` (a host alone matches all its paths)
-  and that are trusted sign-in pages: list every portal and identity-provider host in
+* A step runs on pages whose host and path match `page` (a host alone matches all its paths,
+  `host/` only the root; the host is case-blind, the path is not) and that are trusted
+  sign-in pages: list every portal and identity-provider host in
   `signin_hosts`. A step whose page is not trusted is skipped, and the trace says so.
+* Each run of a step that clicks or presses a key counts toward `sign_in_attempts`, together
+  with the built-in handling's submissions; raise it for a longer flow. The saved password
+  is typed at most once per sign-in, by a step or by the built-in handling.
 * A step runs once per page URL (`repeat: N`, at most 5, runs it again). It ends quietly when
   the page leaves `page` (a redirect to the identity provider after the email), so the next
   step picks the new page up. A page a step owns gets no built-in typing; other pages do.
@@ -736,7 +740,7 @@ browser:
 | `wait_for: {selector \| gone \| url}` | Waits until an element shows, goes away, or the URL matches a glob |
 | `wait: SECONDS` | Lets the page's own checks finish (at most 60); ends early once signed in |
 | `ask: {prompt, into, secret}` | Asks in the terminal (once per sign-in) and types the answer |
-| `person: {say, until}` | Shows `say` and leaves the page to the person (2FA, push, passkey) until `until` holds (`selector`, `gone`, `url` or `cookie`; default: signed in) |
+| `person: {say, until}` | Shows `say` and leaves the page to the person (2FA, push, passkey) until `until` holds (`selector`, `gone`, `url` or `cookie` on the page's own site; default: signed in) |
 
 * `{password}` must be the whole value and goes only into a password box on an HTTPS trusted
   page whose form, if it has one, posts to one; a `secret: true` answer follows the same rule.
