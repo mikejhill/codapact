@@ -9,12 +9,7 @@ from typing import Any
 
 from codapact.core.errors import ContractError
 from codapact.core.net import HttpRequest, SafeHttpClient
-from codapact.core.structured import (  # noqa: F401 (re-exported for callers and tests)
-    MAX_DEPTH,
-    MAX_NODES,
-    _UniqueKeyLoader,
-    parse_data,
-)
+from codapact.core.structured import parse_data
 
 MAX_DOCUMENT_BYTES = 64_000_000
 """Default size cap for one contract document; ``source.max_bytes`` overrides it."""
