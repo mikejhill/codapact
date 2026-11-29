@@ -12,14 +12,16 @@ import pytest
 
 from codapact.core.errors import ConfigError, PluginError
 from codapact.runtime.browser import (
+    ASKED_AGAIN,
     OUTCOMES,
     BrowserAuth,
     BrowserLogin,
+    guard_password,
     playwright_capture,
 )
-from codapact.runtime.signin_flow import FLOW_TYPED_NOTE
+from codapact.runtime.signin_flow import FLOW_TYPED_NOTE, FlowRun
 from codapact.targets.python.cli import _browser_settings
-from tests.unit.test_browser_capture import LOGIN, fake_playwright
+from tests.unit.test_browser_capture import LOGIN, FakeContext, FakeRoute, fake_playwright
 from tests.unit.test_extensions import (
     SESSION,
     SETTINGS,
@@ -253,3 +255,62 @@ def test_auth_login_asks_and_tells_the_person(tmp_path: Path, monkeypatch: Any) 
     commands.run(argparse.Namespace(**{**vars(LOGIN_NS), "username": "amy"}))
     assert seen["ask"] is None
     assert "shown by the trace instead" not in commands.err.getvalue()
+
+
+def test_the_guard_also_checks_secrets_a_flow_adds_later() -> None:
+    told: list[str] = []
+    login = replace(LOGIN, trace=told.append)  # no password, no username
+    secrets: list[str] = []
+    context = FakeContext([[]], SITE, False)
+    guard_password(context, login, secrets)
+    (handle,) = context.routes
+    route = FakeRoute("https://evil.test/x", b"pin=0000")
+    handle(route)
+    assert route.outcome == "continued"  # not a secret yet
+    secrets.append("0000")
+    route = FakeRoute("https://evil.test/x", b"pin=0000")
+    handle(route)
+    assert route.outcome == "aborted"
+    assert told == ["blocked a request carrying the password to evil.test"]
+
+
+def test_capture_shares_the_one_password_attempt_with_the_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    told: list[str] = []
+    login = BrowserLogin.from_settings(
+        _settings(flow=[{"page": "id.example.com", "do": [{"click": "#a"}]}])["session"], SITE
+    )
+    assert login is not None and login.base_url == SITE
+    login = replace(login, trace=told.append, username="amy", password="pw")
+    launches = fake_playwright(monkeypatch, [[]], land_on="https://id.example.com/login")
+
+    def poll(self: FlowRun) -> str:
+        assert self.protect is not None  # the guard takes the flow's secrets
+        self.typed_password = True  # as if a step typed the password
+        self.page.retyping = True  # and the page shows an empty password box again
+        return "owned"
+
+    monkeypatch.setattr(FlowRun, "poll", poll)
+    assert playwright_capture(login, tmp_path, True, 1.2, "chromium") == []
+    assert ASKED_AGAIN in told
+    assert launches[0]["service_workers"] == "block"
+
+
+def test_person_mode_never_hands_out_a_saved_password(tmp_path: Path) -> None:
+    store = DiskLikeStore()
+    auth = BrowserAuth(
+        _settings(password_entry="person"),
+        store,
+        "acme",
+        "ACME",
+        {"XDG_STATE_HOME": str(tmp_path)},
+        SITE,
+        capture=lambda *a: jar(tenant_session_token="abc"),
+        usernames={"session": "amy"},
+    )
+    session = auth.session(SESSION)
+    assert session is not None
+    session.sign_in()
+    session.save_password("pw")  # saved before the coda switched to person mode
+    assert session.password() == ""

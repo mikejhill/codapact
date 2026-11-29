@@ -693,7 +693,7 @@ answer, a page that verifies the browser for a few seconds, or a push, passkey o
 browser:
   login_url: "{base_url}/"
   cookies: [session]
-  signin_hosts: [portal.corp.example, login.microsoftonline.com]
+  signin_hosts: [portal.corp.example, login.microsoftonline.com, sso.corp.example]
   password_entry: person              # never type the password for the person (default: auto)
   flow:
     - page: "portal.corp.example/*"   # host and path glob (no scheme or query)
@@ -708,7 +708,8 @@ browser:
       when: "#idRichContext_DisplaySign"
       do:
         - person: {say: "Approve the sign-in on your phone",
-                   until: {gone: "#idRichContext_DisplaySign"}, timeout: 120}
+                   until: {gone: "#idRichContext_DisplaySign"}}
+          timeout: 120
     - page: "sso.corp.example/verify*"
       do:
         - ask: {prompt: "Badge number", into: "#badge"}
@@ -722,7 +723,8 @@ browser:
   the page leaves `page` (a redirect to the identity provider after the email), so the next
   step picks the new page up. A page a step owns gets no built-in typing; other pages do.
 * Actions (each one key, plus `optional: true` to go on when it fails and `timeout: SECONDS`,
-  default 10, never past the sign-in's own limit):
+  default 10 s, 300 s for `ask` and `person`, a `wait`'s own length; never past the
+  sign-in's own limit):
 
 | Action | Does |
 | --- | --- |

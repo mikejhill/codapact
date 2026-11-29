@@ -134,6 +134,8 @@ class BrowserLogin:
     """``(prompt, secret) -> answer`` in the terminal, for a flow's ``ask`` (``None``: none)."""
     tell: Callable[[str], Any] | None = field(default=None, repr=False, compare=False)
     """Shown to the person while the window is open (a flow's ``person`` messages)."""
+    base_url: str = ""
+    """The API's base URL, for a flow's ``{base_url}`` (default: the login URL's origin)."""
 
     @classmethod
     def from_settings(
@@ -174,6 +176,7 @@ class BrowserLogin:
             domain,
             tuple(hosts),
             sign_in_attempts=attempts,
+            base_url=base_url.rstrip("/"),
             flow=parse_flow(raw.get("flow"), "auth browser 'flow'"),
             password_entry=parse_password_entry(
                 raw.get("password_entry"), "auth browser 'password_entry'"
@@ -330,7 +333,8 @@ def playwright_capture(
     with api.sync_playwright() as playwright:
         for choice in choices:
             options: dict[str, Any] = {"headless": headless}
-            guarded = bool(login.password and login.username)
+            # a flow can type the password or a secret answer even without a username
+            guarded = bool((login.password and login.username) or login.flow)
             if guarded:
                 options["service_workers"] = "block"  # so every request passes the guard
             if choice != "chromium":
@@ -342,12 +346,15 @@ def playwright_capture(
                 continue
             try:
                 steps = Steps(login.trace, window=not headless)
+                secrets: list[str] = []  # a flow's secret answers, guarded like the password
                 if guarded:
-                    guard_password(context, login)
+                    guard_password(context, login, secrets)
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(login.login_url)
                 deadline = time.monotonic() + timeout
                 flow = _flow_run(login, page, context, playwright_error, steps, deadline)
+                if flow is not None:
+                    flow.protect = secrets.append
                 filled: set[str] = set()  # submitted steps (what sign_in_attempts counts)
                 prefilled: set[str] = set()  # pages whose username box was only filled
                 typing = login  # the password is submitted once; then the page is the person's
@@ -359,12 +366,22 @@ def playwright_capture(
                         steps.note("signed in: got the session cookies")
                         return found
                     href = str(page.url)
-                    owner = flow.poll() if flow is not None else None
+                    owner = None
+                    if flow is not None:
+                        # one password attempt per sign-in, whichever handler typed it
+                        flow.typed_password = flow.typed_password or typing is not login
+                        owner = flow.poll()
+                        if flow.typed_password:
+                            typing = replace(login, password="")
                     if owner is not None and owner.startswith("stopped:"):
                         steps.note(owner)
                         return []
-                    if owner is not None:
-                        pass  # a declared step owns this page
+                    if owner is not None:  # a declared step owns this page
+                        if typing is not login:  # a wrong password asked for again?
+                            shown = _asked_again(page, login, playwright_error)
+                            again = again + 1 if shown else 0
+                            if again == ASKED_AGAIN_POLLS:
+                                steps.note(ASKED_AGAIN)
                     elif login.username and login.trusted_page(href):
                         if headless and not login.password:
                             pass  # nothing to type without a window but the saved password
@@ -534,21 +551,26 @@ class Steps:
             self.note(text)
 
 
-def guard_password(context: Any, login: BrowserLogin) -> None:
+def guard_password(context: Any, login: BrowserLogin, extra: list[str] | None = None) -> None:
     """Block every request that would carry the saved password where it may not go.
 
     The form checks run in the page, which can still change the request on submit; this
     checks the request the browser really sends. One carrying the password (raw, URL- or
     JSON-encoded) must be a ``POST`` to a password page (``BrowserLogin.password_page``)
     and never has it in its URL; a ``307``/``308`` redirect that would resend it elsewhere
-    is stopped too.
+    is stopped too. ``extra`` holds more secrets (a flow's secret answers), read on each
+    request, so one added later is guarded from then on.
     """
-    secret = login.password
-    forms = {secret, quote_plus(secret), quote(secret, safe=""), json.dumps(secret)[1:-1]}
-    marks = [f.encode() for f in forms if f]
+    secrets = extra if extra is not None else []
+
+    def marks() -> list[bytes]:
+        found: set[str] = set()
+        for secret in (login.password, *secrets):
+            found |= {secret, quote_plus(secret), quote(secret, safe=""), json.dumps(secret)[1:-1]}
+        return [f.encode() for f in found if f]
 
     def carries(data: bytes) -> bool:
-        return any(mark in data for mark in marks)
+        return any(mark in data for mark in marks())
 
     def handle(route: Any) -> None:
         request = route.request
@@ -1166,6 +1188,8 @@ class BrowserSession:
         Only for the username it was saved with: the username lives in the profile
         settings, which another login (another store, say) may have changed since.
         """
+        if self.login.person_types_password:
+            return ""  # password_entry: person: a saved one is never typed (nor trusted)
         record = self.saved()
         if not self._owns(record):
             return ""  # another username, or the sign-in pages changed since it was approved
