@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.19.0](https://github.com/mikejhill/codapact/compare/v0.18.0...v0.19.0) (2026-11-29)
+
+
+### Features
+
+* **auth:** declared sign-in steps for SSO hops, portals, prompts, waits and 2FA ([#97](https://github.com/mikejhill/codapact/issues/97)) ([983907c](https://github.com/mikejhill/codapact/commit/983907cd0b747f05f882839773ecc10243d72c1b))
+
 ## [0.18.0](https://github.com/mikejhill/codapact/compare/v0.17.3...v0.18.0) (2026-11-28)
 
 
