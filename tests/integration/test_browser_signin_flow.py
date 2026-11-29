@@ -1,4 +1,4 @@
-"""Declared sign-in steps in a real Chromium (skipped without one).
+"""Declared sign-in steps in a real Chromium (skipped without one, unless CODAPACT_REQUIRE_BROWSER).
 
 A portal page, an email page that moves to the identity provider's password page, and a
 "verifying your browser" page the built-in handling cannot read on its own.
@@ -7,6 +7,7 @@ A portal page, an email page that moves to the identity provider's password page
 from __future__ import annotations
 
 import http.server
+import os
 import threading
 import urllib.parse
 from dataclasses import replace
@@ -19,7 +20,8 @@ from codapact.runtime.browser import BrowserLogin, playwright_capture
 from codapact.runtime.errors import AuthError
 from codapact.runtime.signin_flow import FLOW_TYPED_NOTE, parse_flow
 
-pytest.importorskip("playwright.sync_api")
+if not os.environ.get("CODAPACT_REQUIRE_BROWSER"):
+    pytest.importorskip("playwright.sync_api")
 
 PAGES = {
     "/portal": '<p>Corporate portal</p><a id=go href="/idp/email">Continue to the app</a>',
@@ -107,7 +109,9 @@ def _capture(login: BrowserLogin, where: Path, headless: bool = True) -> list[An
     try:
         return playwright_capture(login, where, headless, 12.0, "chromium")
     except AuthError as error:
-        if "could not start a browser" not in str(error):
+        if "could not start a browser" not in str(error) or os.environ.get(
+            "CODAPACT_REQUIRE_BROWSER"
+        ):
             raise
         return None
 

@@ -346,3 +346,29 @@ def test_person_mode_drops_a_saved_password_from_the_store(tmp_path: Path) -> No
     person.save(jar(tenant_session_token="new"))  # a renewal saves new cookies
     person.save_password("again")  # and never keeps a new one either
     assert auth("auto").password() == ""  # switching back needs a new auth login
+
+
+def test_person_mode_forgets_a_saved_password_even_when_nothing_else_is_saved(
+    tmp_path: Path,
+) -> None:
+    store = DiskLikeStore()
+
+    def auth(entry: str) -> Any:
+        found = BrowserAuth(
+            _settings(password_entry=entry),
+            store,
+            "acme",
+            "ACME",
+            {"XDG_STATE_HOME": str(tmp_path)},
+            SITE,
+            capture=lambda *a: jar(tenant_session_token="abc"),
+            usernames={"session": "amy"},
+        ).session(SESSION)
+        assert found is not None
+        return found
+
+    auto = auth("auto")
+    auto.sign_in()
+    auto.save_password("pw")
+    assert auth("person").password() == ""  # a renewal with unchanged cookies saves nothing
+    assert auth("auto").password() == ""

@@ -1187,9 +1187,11 @@ class BrowserSession:
         Only for the username it was saved with: the username lives in the profile
         settings, which another login (another store, say) may have changed since.
         """
-        if self.login.person_types_password:
-            return ""  # password_entry: person: a saved one is never typed (nor trusted)
         record = self.saved()
+        if self.login.person_types_password:
+            if RENEWAL_PASSWORD in record:
+                self.save_password(None)  # person mode forgets it, whatever renewal does next
+            return ""  # password_entry: person: a saved one is never typed (nor trusted)
         if not self._owns(record):
             return ""  # another username, or the sign-in pages changed since it was approved
         if record.get(RENEWAL_PAUSED):

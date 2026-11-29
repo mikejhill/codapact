@@ -6,6 +6,7 @@ import types
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -64,7 +65,7 @@ class Box:
     def fill(self, value: str, timeout: int) -> None:
         self._act("fill", value)
 
-    def focus(self, timeout: int) -> None:
+    def focus(self, timeout: int = 0) -> None:
         self._act("focus")
 
     def select_option(self, value: str, timeout: int) -> None:
@@ -126,8 +127,17 @@ class Context:
     def __init__(self) -> None:
         self.jar: list[dict[str, Any]] = []
 
-    def cookies(self) -> list[dict[str, Any]]:
-        return self.jar
+    def cookies(self, url: str = "") -> list[dict[str, Any]]:
+        """Like Playwright: only the cookies the browser would send to ``url``."""
+        host = urlsplit(url).hostname or ""
+        return [c for c in self.jar if not url or _sent(host, str(c.get("domain") or ""))]
+
+
+def _sent(host: str, domain: str) -> bool:
+    # a leading dot covers subdomains; without one the cookie is host-only
+    if domain.startswith("."):
+        return host == domain[1:] or host.endswith(domain)
+    return host == domain
 
 
 def run(
@@ -634,9 +644,21 @@ def test_without_a_saved_password_the_person_types_it() -> None:
     nopw = replace(LOGIN, password="")
     shown: list[str] = []
     flow, page, told = run(steps, window=True, login=nopw, tell=shown.append)
+    page.fields["#p"] = {"type": "password", "dest": "", "method": ""}
     assert flow.poll() == "owned"
     assert page.done == [("focus", "#p")]  # the step stops: nothing submits for the person
     assert shown == ["waiting: type the password: finish in the window"]
+    assert flow.poll() == "owned" and page.done == [("focus", "#p")]  # still the person's
+    # a box that is no password box, or a form that sends it in its URL: no prompt to type
+    for field in (
+        {"type": "text", "dest": "", "method": ""},
+        {"type": "password", "dest": "/s", "method": "get"},
+    ):
+        flow, page, told = run(steps, window=True, login=nopw, tell=shown.append)
+        page.fields["#p"] = field
+        assert flow.poll() == "owned"
+        assert page.done == []
+        assert told[-1].startswith("waiting: flow step 1 could not fill #p with the password (")
     flow, page, told = run(steps, login=nopw)
     assert (
         flow.poll() == "stopped: flow step 1 needs the person (no saved password); run auth login"
@@ -886,3 +908,52 @@ def test_goto_traces_hide_queries_and_user_names() -> None:
         "open https://sso.example.com/a",
         "open /next",
     ]
+
+
+def test_the_password_never_goes_into_a_form_naming_another_account() -> None:
+    steps = [{"page": "id.example.com", "do": [{"fill": {"into": "#p", "value": "{password}"}}]}]
+    flow, page, _ = run(steps)
+    page.fields["#p"] = {"type": "password", "dest": "", "method": "", "accounts": ["bob@x"]}
+    assert str(flow.poll()).endswith("(the form names another account)")
+    assert page.done == [] and not flow.typed_password
+    flow, page, _ = run(steps)
+    page.fields["#p"] = {
+        "type": "password",
+        "dest": "",
+        "method": "",
+        "accounts": ["AMY@corp.test "],
+    }
+    assert flow.poll() == "owned" and page.done == [("fill", "#p", "s3cret")]
+
+
+def test_a_handed_over_page_gets_no_more_automated_actions_until_it_moves() -> None:
+    steps = [
+        {"page": "id.example.com/login", "do": [{"click": "#missing"}]},
+        {"page": "id.example.com", "do": [{"click": "#submit"}]},
+    ]
+    flow, page, _ = run(steps, window=True)
+    page.missing.add("#missing")
+    assert flow.poll() == flow.poll() == "owned"
+    assert page.done == []  # step 2 did not click for the person
+    page.url = "https://id.example.com/next"
+    assert flow.poll() == "owned" and page.done == [("click", "#submit")]
+
+
+def test_actions_act_only_on_the_page_the_step_matched() -> None:
+    for action in (
+        {"click": "#b"},
+        {"select": {"into": "#b", "value": "x"}},
+        {"press": {"into": "#b", "key": "Enter"}},
+    ):
+        flow, page, _ = run([{"page": "id.example.com", "do": [action]}])
+        page.detached.add("#b")  # an SSO redirect replaced the document during the wait
+        assert str(flow.poll()).endswith("(the page changed while it was checked)")
+        assert page.done == []
+
+
+def test_browser_errors_lose_the_query_of_any_url_they_quote() -> None:
+    flow, page, told = run([{"page": "id.example.com", "do": [{"click": "#b"}]}])
+    page.broken["#b"] = 'net::ERR at https://u:p@id.example.com/cb?token=abc#f "x"\ncall log'
+    result = str(flow.poll())
+    assert "token" not in result and "u:p" not in result
+    assert result.endswith('(net::ERR at https://id.example.com/cb "x")')

@@ -58,6 +58,7 @@ and asks for ``auth login``. More actions can be added with ``register_action``.
 from __future__ import annotations
 
 import fnmatch
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -351,14 +352,23 @@ def url_matches(pattern: str, url: str) -> bool:
 
 ASK_FIELD_SCRIPT = """(el) => {
   const form = el.form;
+  const account = /^(user(_?name)?|e-?mail|login(_?(hint|name|id))?|loginfmt|identifier)$/i;
+  const names = (c) =>
+    account.test(c.name || "") || account.test(c.id || "") ||
+    /(^|\\s)(username|email)(\\s|$)/i.test(c.autocomplete || "") || c.type === "email";
+  const accounts = form
+    ? Array.from(form.elements).filter((c) => c !== el && c.value && names(c))
+        .map((c) => c.value.trim())
+    : [];
   return {
     tag: el.tagName.toLowerCase(),
     type: (el.type || "").toLowerCase(),
     dest: form ? form.action : "",
     method: form ? (form.getAttribute("method") || "get").toLowerCase() : "",
+    accounts,
   };
 }"""
-"""What a box is and where its form sends it, so a secret goes only where it may."""
+"""What a box is, where its form sends it and which accounts the form names."""
 
 CONNECTED_SCRIPT = "(el) => el.isConnected"
 """Whether the checked element is still in the page."""
@@ -397,6 +407,8 @@ class FlowRun:
     """Which step and action runs now (an ``ask`` answer belongs to it alone)."""
     submitted: set[str] = field(default_factory=set)
     """Shared with the built-in handling: each step run counts toward ``sign_in_attempts``."""
+    handed: str = ""
+    """The page handed to the person: no step acts on it until it moves on."""
 
     def note(self, text: str) -> None:
         """Tell the trace (``trace``) a step or action."""
@@ -414,6 +426,10 @@ class FlowRun:
         ``"stopped: …"`` when the sign-in cannot go on without the person.
         """
         href = str(self.page.url)
+        if self.handed:
+            if href == self.handed:
+                return "owned"  # the person has it: a later step must not click for them
+            self.handed = ""
         owned = False
         for index, step in enumerate(self.steps):
             if not url_matches(step.page, href):
@@ -466,10 +482,11 @@ class FlowRun:
             except NeedsPerson as reason:
                 if self.window:
                     self.say(f"waiting: {reason}: finish in the window")
+                    self.handed = href
                     return "owned"
                 return f"stopped: flow {label} needs the person ({reason}); run auth login"
             except (FlowFailed, self.error) as problem:
-                reason = str(problem).splitlines()[0] if str(problem) else type(problem).__name__
+                reason = _reason(problem)
                 if action.optional:
                     self.note(f"flow {label}: skipped optional action {number + 1} ({reason})")
                     continue
@@ -477,6 +494,7 @@ class FlowRun:
                     self.note(
                         f"waiting: flow {label} could not {what} ({reason}): finish in the window"
                     )
+                    self.handed = href
                     return "owned"
                 return f"stopped: flow {label} could not {what} ({reason})"
         return "owned"
@@ -510,12 +528,8 @@ class FlowRun:
             return self._gone(target)
         if kind == "url":
             return url_matches(target, str(self.page.url))
-        host = (urlsplit(str(self.page.url)).hostname or "").lower()
-        names = {
-            str(c.get("name"))
-            for c in self.context.cookies()
-            if _domain_matches(host, str(c.get("domain") or ""))
-        }
+        # the browser applies host-only, path and secure rules for the page's own URL
+        names = {str(c.get("name")) for c in self.context.cookies(str(self.page.url))}
         return set(target) <= names
 
     def until(self, cond: Mapping[str, Any], timeout: float) -> None:
@@ -563,30 +577,13 @@ class FlowRun:
         posts to one (``password_page``); the request guard checks what is really sent.
         """
         href = str(self.page.url)
-        # the element itself, not a selector: a re-rendered form or a new page has
-        # another element, and filling a detached one fails rather than finding it
-        box = self.page.locator(selector).first.element_handle(timeout=_ms(timeout))
-        if box is None:
-            raise FlowFailed(f"no {selector} on the page")
-        frame = box.owner_frame()
-        where = str(frame.url) if frame is not None else ""
-        if frame is None or (frame != self.page.main_frame and not self._frame_ok(where, secret)):
-            raise FlowFailed("the box is in an embedded page that is not trusted")
-        info = box.evaluate(ASK_FIELD_SCRIPT)
-        if password and (not isinstance(info, dict) or info.get("type") != "password"):
-            raise FlowFailed("the password goes only into a password box")
+        box = self.element(selector, timeout, secret=secret)
+        self.check_box(box, href, secret=secret, password=password)
         if secret:
-            if not self.login.password_page(href):
-                raise FlowFailed("not an HTTPS trusted sign-in page")
-            dest = str(info.get("dest") or "") if isinstance(info, dict) else ""
-            method = str(info.get("method") or "") if isinstance(info, dict) else ""
-            if dest and (method != "post" or not self.login.password_page(urljoin(href, dest))):
-                raise FlowFailed("the form would send it to an untrusted page or in its URL")
             if self.protect is None:
                 raise FlowFailed("secrets are typed only with the request guard on")
             self.protect(value)  # every request carrying it is checked from here on
-        if str(self.page.url) != href or not box.evaluate(CONNECTED_SCRIPT):
-            raise FlowFailed("the page changed while it was checked")
+        self.still_here(box, href)
         if password:  # from here on the page may have it: never typed again
             self.typed_password = True
             self.note(FLOW_TYPED_NOTE)
@@ -594,15 +591,48 @@ class FlowRun:
         if str(self.page.url) != href:  # the value went in, and the page moved on by itself
             raise Moved(f"moved on to {page_path(str(self.page.url))}")
 
+    def element(self, selector: str, timeout: float, *, secret: bool = False) -> Any:
+        """The element ``selector`` names on the checked document, in a trusted frame.
+
+        The element itself, not a selector: a re-rendered form or a new page (an SSO
+        redirect during the wait) has another element, and acting on a detached one
+        fails rather than finding the selector on the destination page.
+        """
+        box = self.page.locator(selector).first.element_handle(timeout=_ms(timeout))
+        if box is None:
+            raise FlowFailed(f"no {selector} on the page")
+        frame = box.owner_frame()
+        where = str(frame.url) if frame is not None else ""
+        if frame is None or (frame != self.page.main_frame and not self._frame_ok(where, secret)):
+            raise FlowFailed("the box is in an embedded page that is not trusted")
+        return box
+
+    def check_box(self, box: Any, href: str, *, secret: bool, password: bool) -> None:
+        """Refuse a box a value may not go into (a secret: an HTTPS form that posts it)."""
+        info = box.evaluate(ASK_FIELD_SCRIPT)
+        info = info if isinstance(info, dict) else {}
+        if password:
+            if info.get("type") != "password":
+                raise FlowFailed("the password goes only into a password box")
+            wanted = str(self.login.username or "").strip().lower()
+            if any(str(a).strip().lower() != wanted for a in info.get("accounts") or ()):
+                raise FlowFailed("the form names another account")
+        if secret:
+            if not self.login.password_page(href):
+                raise FlowFailed("not an HTTPS trusted sign-in page")
+            dest = str(info.get("dest") or "")
+            method = str(info.get("method") or "")
+            if dest and (method != "post" or not self.login.password_page(urljoin(href, dest))):
+                raise FlowFailed("the form would send it to an untrusted page or in its URL")
+
+    def still_here(self, box: Any, href: str) -> None:
+        """Raise when the page moved, or ``box`` left it, since it was checked."""
+        if str(self.page.url) != href or not box.evaluate(CONNECTED_SCRIPT):
+            raise FlowFailed("the page changed while it was checked")
+
     def _frame_ok(self, url: str, secret: bool) -> bool:
         """Whether an embedded page may take a value (a secret: an HTTPS trusted page)."""
         return self.login.password_page(url) if secret else self.login.trusted_page(url)
-
-
-def _domain_matches(host: str, domain: str) -> bool:
-    """Whether a cookie for ``domain`` goes to ``host`` (the page's own site only)."""
-    domain = domain.lower().lstrip(".")
-    return bool(domain) and (host == domain or host.endswith("." + domain))
 
 
 def _shown(url: str) -> str:
@@ -612,6 +642,18 @@ def _shown(url: str) -> str:
     port = f":{parts.port}" if parts.port else ""
     origin = f"{parts.scheme}://{host}{port}" if parts.scheme else ""
     return origin + parts.path
+
+
+_URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
+
+
+def _reason(problem: Exception) -> str:
+    """A failure's first line for a trace, with any URL in it cut to origin and path.
+
+    Browser errors quote the address they failed on, query tokens and all.
+    """
+    text = str(problem).splitlines()[0] if str(problem) else type(problem).__name__
+    return _URL.sub(lambda m: _shown(m.group(0)), text)
 
 
 def _ms(timeout: float) -> int:
@@ -628,7 +670,12 @@ def _fill(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
                 raise NeedsPerson(
                     "the password was already typed once" if typed else "no saved password"
                 )
-            flow.page.locator(str(args["into"])).first.focus(timeout=_ms(timeout))
+            href = str(flow.page.url)
+            box = flow.element(str(args["into"]), timeout, secret=True)
+            # the person's password gets the same checks as a saved one before they type
+            flow.check_box(box, href, secret=True, password=True)
+            flow.still_here(box, href)
+            box.focus()
             # the step stops here, so nothing submits the form before the person types
             raise NeedsPerson("type the password again" if typed else "type the password")
         flow.fill(str(args["into"]), flow.login.password, timeout, secret=True, password=True)
@@ -652,19 +699,27 @@ def _fill_text(args: Mapping[str, Any]) -> str:
     return f"fill {args['into']} with {shown}"
 
 
+def _bound(flow: FlowRun, selector: str, timeout: float) -> Any:
+    """The element on the page the step matched; never one on a page it moved on to."""
+    href = str(flow.page.url)
+    box = flow.element(selector, timeout)
+    flow.still_here(box, href)
+    return box
+
+
 def _click(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
-    flow.page.locator(str(args["into"])).first.click(timeout=_ms(timeout))
+    _bound(flow, str(args["into"]), timeout).click(timeout=_ms(timeout))
 
 
 def _select(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
-    flow.page.locator(str(args["into"])).first.select_option(
+    _bound(flow, str(args["into"]), timeout).select_option(
         flow.resolve(str(args["value"])), timeout=_ms(timeout)
     )
 
 
 def _press(flow: FlowRun, args: Mapping[str, Any], timeout: float) -> None:
     if "into" in args:
-        flow.page.locator(str(args["into"])).first.press(str(args["key"]), timeout=_ms(timeout))
+        _bound(flow, str(args["into"]), timeout).press(str(args["key"]), timeout=_ms(timeout))
     else:
         flow.page.keyboard.press(str(args["key"]))
 
