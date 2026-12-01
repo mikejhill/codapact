@@ -602,6 +602,13 @@ With stdin and stderr both terminals, `auth login` asks for what the command lin
 Saved values are the defaults next time (`[shown in brackets]`; press Enter to keep). Without
 a terminal, `auth login` behaves as before: `--scheme` is required when there are several.
 
+#### Prompt labels
+
+`cli.auth.<scheme>.labels` names what `auth login` asks for, so people type the right secret:
+`labels: {username: Atlassian email, secret: API token}` makes the prompts `Atlassian email
+(scheme "basic"):` and `API token (scheme "basic"):`. The defaults are `Username`, and
+`Password` for basic schemes or `Token` for the others.
+
 #### Keeping a password out of the keyring
 
 On a terminal, a basic login asks whether to save the password, and the default answer is No

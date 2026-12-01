@@ -519,6 +519,8 @@ def test_cli_target_validates_baked_auth_settings() -> None:
         )
 
     assert _auth_config(request({"sso": {"client_id": "c"}})) == {"sso": {"client_id": "c"}}
+    labels = {"login": {"labels": {"username": "Email", "secret": "API token"}}}
+    assert _auth_config(request(labels)) == labels
     assert _auth_config(request({"login": {"save_secret": False}})) == {
         "login": {"save_secret": False}
     }
@@ -529,6 +531,9 @@ def test_cli_target_validates_baked_auth_settings() -> None:
         ({"sso": "c"}, "allows client_id"),
         ({"sso": {"docs": 1}}, "docs must be a string"),
         ({"login": {"save_secret": "no"}}, "save_secret must be true or false"),
+        ({"login": {"labels": "API token"}}, "labels maps username and secret"),
+        ({"login": {"labels": {"password": "x"}}}, "labels maps username and secret"),
+        ({"login": {"labels": {"secret": " "}}}, "labels maps username and secret"),
         ({"token": {"save_secret": False}}, "applies to basic and browser schemes only"),
         (
             {"login": {"save_secret": False, "fields": {"pin": {}}}},

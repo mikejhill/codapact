@@ -927,6 +927,33 @@ def _unmark(
         return False  # mid-navigation: the click went, and the old document goes with it
 
 
+POST_ONLY_SCRIPT = """(href) => {
+  if (location.href !== href) return false;
+  const boxes = Array.from(document.querySelectorAll("input[type=password]")).filter(
+    (el) => el.offsetParent !== null && getComputedStyle(el).visibility === "visible"
+  );
+  const form = boxes.length === 1 ? boxes[0].form : null;
+  if (!form) return false;
+  form.method = "post";
+  for (const el of form.elements)
+    if (el.getAttribute("formmethod") !== null) el.formMethod = "post";
+  return form.method === "post";
+}"""
+
+
+def _post_only(page: Any, href: str) -> bool:
+    """Make the password's form submit with POST, so the person's password stays out of URLs.
+
+    Pages that sign in through script (id.atlassian.com) leave the form's method at the
+    default GET and never submit it natively; forcing POST changes nothing for them and
+    keeps a native submit from putting the password in the address.
+    """
+    try:
+        return page.evaluate(POST_ONLY_SCRIPT, href) is True
+    except Exception:  # noqa: BLE001 (mid-navigation: the warning stays)
+        return False
+
+
 def sign_in_headless(
     page: Any, login: BrowserLogin, filled: set[str], error: type[Exception]
 ) -> str:
@@ -960,7 +987,7 @@ def sign_in_headless(
         if not login.password_page(str(plan.get("dest"))):
             return "unsafe"
         if outcome == "password" and not login.password:
-            if str(plan.get("method") or "").lower() != "post":
+            if str(plan.get("method") or "").lower() != "post" and not _post_only(page, href):
                 return "unsafe"  # the person's password would go in the URL
             return "manual"  # a window, and the person types it
         if plan.get("blocked"):

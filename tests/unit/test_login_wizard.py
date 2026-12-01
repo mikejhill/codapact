@@ -1449,3 +1449,11 @@ def test_auth_renew_fresh_starts_from_an_empty_profile(tmp_path: Path) -> None:
     stream = auth.err
     assert isinstance(stream, io.StringIO)
     assert "  started from an empty browser profile (a new device)\n" in stream.getvalue()
+
+
+def test_login_prompts_use_the_configured_labels() -> None:
+    labelled = {"basic": {"labels": {"username": "Atlassian email", "secret": "API token"}}}
+    auth, labels, inner, _ = wizard(["amy", "tok"], interactive=False, configured=labelled)
+    auth.run(login(scheme="basic"))
+    assert labels == ['Atlassian email (scheme "basic"): ', 'API token (scheme "basic"): ']
+    assert inner.items["default:basic"]["secret"] == "tok"
