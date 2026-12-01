@@ -480,8 +480,14 @@ class FormPage:
         self.submitted = submitted
         self.calls: list[list[Any]] = []
         self.unmarked = ""
+        self.post_only: Any = False  # what forcing the form to POST reports
 
-    def evaluate(self, script: str, args: list[Any]) -> Any:
+    def evaluate(self, script: str, args: Any) -> Any:
+        if script.startswith("(href) =>"):  # the password's form is made POST-only
+            assert args == self.url
+            if self.post_only == "raise":
+                raise FakeError("navigated away")
+            return self.post_only
         if script.startswith("([mark, secret, failed])"):  # a step's marks come off
             self.unmarked = args[0]
             return False
@@ -517,6 +523,11 @@ def test_without_a_password_the_password_step_is_left_to_the_person() -> None:
     assert sign_in_headless(offsite, login, set(), FakeError) == "unsafe"
     # a GET form would put what the person types in the URL
     get = FormPage("https://id.example.com/login", step("password", method="get"))
+    assert sign_in_headless(get, login, set(), FakeError) == "unsafe"
+    # unless the form can be made to POST (script-driven pages such as id.atlassian.com)
+    get.post_only = True
+    assert sign_in_headless(get, login, set(), FakeError) == "manual"
+    get.post_only = "raise"
     assert sign_in_headless(get, login, set(), FakeError) == "unsafe"
 
 
