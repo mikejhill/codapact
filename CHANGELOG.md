@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.19.1](https://github.com/mikejhill/codapact/compare/v0.19.0...v0.19.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cli:** API-token prompt labels and no false password-form warning ([#99](https://github.com/mikejhill/codapact/issues/99)) ([1c720be](https://github.com/mikejhill/codapact/commit/1c720be9e31acc1862e48565bf8fde98497584f9))
+
 ## [0.19.0](https://github.com/mikejhill/codapact/compare/v0.18.0...v0.19.0) (2026-11-29)
 
 
