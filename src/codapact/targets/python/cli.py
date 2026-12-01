@@ -192,6 +192,7 @@ def _auth_config(request: GenerationRequest) -> dict[str, dict[str, object]]:
             "check",
             "browser",
             "save_secret",
+            "labels",
         )
         if not isinstance(value, dict) or set(value) - set(allowed):
             # No client_secret: secrets must never be baked into generated code.
@@ -200,6 +201,15 @@ def _auth_config(request: GenerationRequest) -> dict[str, dict[str, object]]:
             raise PluginError(f"cli.auth.{name}.docs must be a string")
         if not isinstance(value.get("save_secret", True), bool):
             raise PluginError(f"cli.auth.{name}.save_secret must be true or false")
+        labels = value.get("labels", {})
+        if (
+            not isinstance(labels, dict)
+            or set(labels) - {"username", "secret"}
+            or not all(isinstance(v, str) and v.strip() for v in labels.values())
+        ):
+            raise PluginError(
+                f"cli.auth.{name}.labels maps username and secret to the names prompts use"
+            )
         if "save_secret" in value and "fields" in value:
             raise PluginError(f"cli.auth.{name}: save_secret does not apply to declared fields")
         kinds = {s.name: s.kind for s in request.api.auth_schemes}

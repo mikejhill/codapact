@@ -763,7 +763,9 @@ class AuthCommands:
             shown = f" [{default}]" if default else ""
             username = (
                 args.username
-                or self.prompt(f"Username {_scheme(scheme.name)}{shown}: ").strip()
+                or self.prompt(
+                    f"{self._label(scheme, 'username')} {_scheme(scheme.name)}{shown}: "
+                ).strip()
                 or default
             )
             if not username:
@@ -777,14 +779,26 @@ class AuthCommands:
                     "username": username,
                     "password": "not saved: asked when a command needs it",
                 }
-            password = self._read_secret(args.with_token, f"Password {_scheme(scheme.name)}: ")
+            password = self._read_secret(
+                args.with_token, f"{self._label(scheme, 'secret')} {_scheme(scheme.name)}: "
+            )
             self.store.save(
                 scheme.name, {"type": "basic", "username": username, "secret": password}
             )
         else:
-            secret = self._read_secret(args.with_token, f"Token {_scheme(scheme.name)}: ")
+            secret = self._read_secret(
+                args.with_token, f"{self._label(scheme, 'secret')} {_scheme(scheme.name)}: "
+            )
             self.store.save(scheme.name, {"type": "token", "secret": secret})
         return {"scheme": scheme.name, "saved": _location(self.store, scheme.name)}
+
+    def _label(self, scheme: AuthScheme, part: str) -> str:
+        """What a login prompt calls the username or secret (``cli.auth.<scheme>.labels``)."""
+        labels = (self.configured.get(scheme.name) or {}).get("labels") or {}
+        default = {"username": "Username", "secret": "Password"}[part]
+        if part == "secret" and scheme.kind is not AuthKind.BASIC:
+            default = "Token"
+        return str(labels.get(part) or default)
 
     def _check_options(self, scheme: AuthScheme, args: argparse.Namespace) -> None:
         """Refuse flags that do not fit ``scheme`` before anything saved is touched."""
