@@ -175,8 +175,7 @@ def apply_persona(parser: argparse.ArgumentParser, operations: set[str]) -> tupl
 def resolve_option(
     parser: argparse.ArgumentParser, word: str
 ) -> tuple[argparse.Action | None, str | None]:
-    """Return the action ``word`` names on ``parser``, as argparse resolves it, and any
-    value inside the word.
+    """Return the action ``word`` names on ``parser`` and any value inside the word.
 
     Unique long-option abbreviations count. A short-option cluster resolves to its
     first value-taking option, whose value is the rest of the cluster (``-vojson``)
