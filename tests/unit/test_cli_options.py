@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -181,6 +182,66 @@ def test_global_options_shape() -> None:
     assert shape(quiet) == hidden(GLOBALS)
 
 
+def shadowing_parser() -> argparse.ArgumentParser:
+    """Root parser with one command whose API parameters take ``--query`` and ``--config``."""
+    rt = runtime()
+    parser = rt.parser()
+    common = argparse.ArgumentParser(add_help=False)
+    rt.add_global_options(common, hidden=True, shadow=("config", "query"))
+    commands: Any = parser.add_subparsers(dest="command")
+    find = commands.add_parser("find", parents=[common])
+    find.add_argument("--query", dest="p_query")
+    find.add_argument("--config", dest="p_config")
+    find.set_defaults(handler=print, meta={"shadows": ["config", "query"]})
+    return parser
+
+
+def test_api_parameter_shadows_global_option_on_its_command() -> None:
+    parser = shadowing_parser()
+    parsed = vars(parser.parse_args(["find", "--query", "bob"]))
+    assert parsed == {
+        "command": "find",
+        "p_query": "bob",
+        "p_config": None,
+        "handler": print,
+        "meta": {"shadows": ["config", "query"]},
+    }
+    before = vars(parser.parse_args(["--query", "a.b", "find", "--query", "bob"]))
+    assert before["query"] == "a.b" and before["p_query"] == "bob"
+    short = vars(parser.parse_args(["find", "--query", "bob", "-o", "table"]))
+    assert short["output"] == "table" and "query" not in short
+    assert vars(parser.parse_args(["--timeout", "3", "find"]))["timeout"] == 3
+
+
+def test_pre_scan_ignores_a_shadowed_config_flag() -> None:
+    parser = shadowing_parser()
+    scan = runtime()._pre_scan
+    assert scan(["find", "--config", "x"], parser).config is None
+    assert scan(["--config", "s.json", "find", "--config", "x"], parser).config == "s.json"
+    assert scan(["--config=s.json", "find"], parser).config == "s.json"
+    assert scan(["--error-format", "json", "find"], parser).error_format == "json"
+    assert scan(["--timeout", "--error-format", "json", "find"], parser).error_format == "json"
+    assert scan(["--prof", "p", "find", "--conf", "x"], parser).config is None
+    assert scan(["--prof", "find", "--conf", "s.json", "find"], parser).config == "s.json"
+    assert scan(["--p", "find", "--config", "x"], parser).config is None  # ambiguous: no value
+    assert scan(["-vo", "find", "--config", "s.json", "find"], parser).config == "s.json"
+    assert scan(["-ofind", "--config", "s.json", "find"], parser).config == "s.json"
+    assert scan(["-vv", "find", "--config", "x"], parser).config is None
+    assert scan(["-vq", "find", "--config", "x"], parser).config is None
+    exact = argparse.ArgumentParser(allow_abbrev=False)
+    runtime().add_global_options(exact)
+    assert scan(["--conf", "s.json"], exact).config is None
+    assert scan(["find", "--config", "s.json"]).config == "s.json"  # no parser: naive
+    assert scan(["--", "--config", "s.json"]).config is None
+
+
+def test_command_epilog_names_shadowed_globals() -> None:
+    text = runtime().command_epilog(["acme find --query bob"], ("query",))
+    assert "--query is an API parameter of this command" in text
+    assert "give the global option before the" in text and "command name." in text
+    assert "are API parameters" in runtime().command_epilog([], ("config", "query"))
+
+
 def test_builtin_commands_shape() -> None:
     parser = argparse.ArgumentParser(prog="acme")
     commands = parser.add_subparsers(dest="command")
@@ -326,3 +387,49 @@ def test_global_help_and_command_epilog() -> None:
     assert rt.command_epilog(["acme a", "acme b"]) == (
         "examples:\n  acme a\n  acme b\n\n" + GLOBAL_HELP
     )
+
+
+def test_shadowed_globals_in_describe() -> None:
+    from codapact.runtime import cli_tools
+
+    parser = shadowing_parser()
+    found = cli_tools.describe(parser, ["find"], {})
+    assert isinstance(found, dict)
+    assert found["shadowed_globals"] == ["--config", "--query"]
+    assert cli_tools.complete(parser, ["find", "--q"]) == ["--query"]
+
+
+def test_generated_cli_lets_api_parameters_shadow_globals(
+    tmp_path: Path,
+) -> None:
+    from tests.support import EXAMPLES, generate_contract, import_generated
+
+    rename = {"rename": {"params": {"list_pets.limit": "query", "list_pets.status": "config"}}}
+    generate_contract(
+        EXAMPLES / "petstore" / "openapi.yaml",
+        tmp_path,
+        package="shadow_pets",
+        shape=[rename],
+        targets=("python", "python-cli"),
+    )
+    source = (tmp_path / "python/src/shadow_pets/cli.py").read_text(encoding="utf-8")
+    assert "shadow=('config', 'query')" in source and "'shadows': ['config', 'query']" in source
+    _, cli = import_generated(tmp_path / "python" / "src", "shadow_pets")
+    parser = cli.build_parser()
+    words = ["--query", "[0]", "list-pets", "--query", "5", "--config", "sold"]
+    args = cli.RUNTIME.parse(parser, words)
+    assert (args.query, args.p_query, args.p_config) == ("[0]", 5, ["sold"])
+
+
+def test_preview_example_puts_a_shadowed_dry_run_before_the_command() -> None:
+    from codapact.commands.model import Command
+    from codapact.core.naming import Name
+    from codapact.targets.python.cli import command_examples
+
+    command = Command(Name.parse("create"), (Name.parse("create"),), (), shadows=("dry-run",))
+    assert command_examples("acme", ("create",), command) == [
+        "acme create",
+        "acme --dry-run create",
+    ]
+    plain = Command(Name.parse("create"), (Name.parse("create"),), ())
+    assert command_examples("acme", ("create",), plain)[1] == "acme create --dry-run"

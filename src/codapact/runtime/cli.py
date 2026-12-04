@@ -451,53 +451,72 @@ class CliRuntime:
         ]
         return "\n".join(lines)
 
-    def add_global_options(self, parser: argparse.ArgumentParser, *, hidden: bool = False) -> None:
+    def add_global_options(
+        self,
+        parser: argparse.ArgumentParser,
+        *,
+        hidden: bool = False,
+        shadow: Iterable[str] = (),
+    ) -> None:
         """Add options accepted before or after the command name.
 
         Defaults are suppressed so a value given before the command is not reset by
         the subcommand's parser; readers use ``getattr`` with a fallback. ``hidden``
         keeps them working on subcommands without repeating them in every help page.
+
+        ``shadow`` names options whose ``--NAME`` belongs to an API parameter of the
+        command being built; there the global option is given before the command name
+        (its short form, if any, still works after it).
         """
         e = self.env_prefix
+        shadowed = frozenset(shadow)
 
         def text(value: str) -> str:
             return argparse.SUPPRESS if hidden else value
 
         group = parser.add_argument_group("global options")
         keep = argparse.SUPPRESS
-        group.add_argument(
+
+        def option(flag: str, *shorts: str, **kwargs: Any) -> None:
+            name = flag.removeprefix("--")
+            dest = name.replace("-", "_")
+            strings = list(shorts) if name in shadowed else [flag, *shorts]
+            if strings:
+                group.add_argument(*strings, dest=dest, **kwargs)
+
+        option(
             "--output",
             "-o",
             choices=OUTPUT_FORMATS,
             default=keep,
             help=text(f"output format (default: json; env {e}_OUTPUT)"),
         )
-        group.add_argument(
+        option(
             "--query",
             default=keep,
             metavar="PATH",
             help=text("print only this part of the result, e.g. items[].name ([].name with --all)"),
         )
-        group.add_argument(
+        option(
             "--pick",
             default=keep,
             metavar="KEYS",
             help=text("keep only these keys of each result object, e.g. number,title,user.login"),
         )
-        group.add_argument(
+        option(
             "--dry-run",
             action="store_true",
             default=keep,
             help=text("print the HTTP request instead of sending it (credentials masked)"),
         )
-        group.add_argument(
+        option(
             "--verbose",
             "-v",
             action="store_true",
             default=keep,
             help=text("log each HTTP request and response status to stderr"),
         )
-        group.add_argument(
+        option(
             "--error-format",
             choices=ERROR_FORMATS,
             default=keep,
@@ -505,22 +524,20 @@ class CliRuntime:
                 f"errors on stderr as text (default) or one JSON object (env {e}_ERROR_FORMAT)"
             ),
         )
-        group.add_argument(
-            "--base-url", default=keep, help=text(f"API base URL (env {e}_BASE_URL)")
-        )
-        group.add_argument(
+        option("--base-url", default=keep, help=text(f"API base URL (env {e}_BASE_URL)"))
+        option(
             "--timeout",
             type=number,
             default=keep,
             help=text(f"request timeout in seconds (env {e}_TIMEOUT)"),
         )
-        group.add_argument(
+        option(
             "--profile",
             default=keep,
             metavar="NAME",
             help=text(f"saved-login profile to use (env {e}_PROFILE; default: auth use)"),
         )
-        group.add_argument(
+        option(
             "--config", default=keep, metavar="FILE", help=text("settings file (default: XDG dir)")
         )
         if self.personas:
@@ -533,13 +550,13 @@ class CliRuntime:
                     f"(env {e}_PERSONA; list: {self.program} personas)"
                 ),
             )
-        group.add_argument(
+        option(
             "--allow-private",
             action="store_true",
             default=keep,
             help=text(f"allow plain HTTP and private hosts (env {e}_ALLOW_PRIVATE)"),
         )
-        group.add_argument(
+        option(
             "--response-validation",
             choices=VALIDATION_MODES,
             default=keep,
@@ -569,9 +586,21 @@ class CliRuntime:
         )
         return f"global options (details: {self.program} --help):\n{body}"
 
-    def command_epilog(self, examples: Sequence[str]) -> str:
-        """Return a command's help epilog: examples, then the global options reminder."""
+    def command_epilog(self, examples: Sequence[str], shadows: Sequence[str] = ()) -> str:
+        """Return a command's help epilog: examples, then the global options reminder.
+
+        ``shadows`` names global options whose plain flag is an API parameter here.
+        """
         lines = ["examples:", *(f"  {example}" for example in examples), ""] if examples else []
+        if shadows:
+            mine = ", ".join(f"--{name}" for name in shadows)
+            one = len(shadows) == 1
+            note = (
+                f"{mine} {'is an API parameter' if one else 'are API parameters'} of this "
+                f"command; give the global {'option' if one else 'options'} before the "
+                "command name."
+            )
+            lines += [textwrap.fill(note, width=78, break_on_hyphens=False), ""]
         return "\n".join([*lines, self.global_help()])
 
     def add_builtins(self, commands: argparse._SubParsersAction[Any]) -> None:
@@ -944,9 +973,23 @@ class CliRuntime:
         keys = ", ".join(sorted(data)) or "empty"
         return cli_tools.Check("settings file", "ok", f"{path} ({keys})")
 
-    def _pre_scan(self, argv: Sequence[str]) -> argparse.Namespace:
-        """Find ``--config`` and ``--error-format`` without failing; the real parser validates."""
+    def _pre_scan(
+        self, argv: Sequence[str], parser: argparse.ArgumentParser | None = None
+    ) -> argparse.Namespace:
+        """Find ``--config``, ``--error-format`` and ``--persona`` without failing.
+
+        With ``parser``, they are read the way argparse reads them, so an API parameter
+        that takes ``--config`` on its own command is not the settings file. Without
+        one (before the parser exists), a plain scan is the best guess.
+        """
         found: dict[str, str | None] = {"config": None, "error_format": None, "persona": None}
+        if parser is not None:
+            return argparse.Namespace(
+                **{
+                    key: cli_tools.option_value(parser, argv, "--" + key.replace("_", "-"))
+                    for key in found
+                }
+            )
         words = list(argv)
         for index, word in enumerate(words):
             if word == "--":
@@ -971,7 +1014,7 @@ class CliRuntime:
         A settings file that cannot be read is ignored here and reported by ``run``.
         """
         words = list(sys.argv[1:] if argv is None else argv)
-        known = self._pre_scan(words)
+        known = self._pre_scan(words, parser)
         try:
             file_settings = self._file_settings(known.config)
         except CodapactError:
@@ -1156,6 +1199,8 @@ class CliRuntime:
                 parser = build_parser()
             except ConfigError as error:  # a cli.extensions module that will not load
                 return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
+            # Now --error-format can be told apart from an API parameter of that name.
+            _error_format.set(self._error_mode(self._pre_scan(words, parser).error_format))
             try:
                 self._apply_persona(parser, words)
             except CodapactError as error:
@@ -1232,6 +1277,10 @@ class CliRuntime:
                         "Errors print to stderr; --error-format json makes them one JSON object.",
                         "JSON arguments accept inline JSON, @file, or @- for stdin.",
                         "--dry-run prints the HTTP request without sending it.",
+                        (
+                            "A command's shadowed_globals lists global options whose flag "
+                            "is one of its API parameters; give those before the command name."
+                        ),
                         *(
                             [
                                 f"{self.program} skill install --dir DIR installs this CLI's "

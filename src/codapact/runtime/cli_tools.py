@@ -172,40 +172,74 @@ def apply_persona(parser: argparse.ArgumentParser, operations: set[str]) -> tupl
 # ---------------------------------------------------------------- describe
 
 
+def resolve_option(
+    parser: argparse.ArgumentParser, word: str
+) -> tuple[argparse.Action | None, str | None]:
+    """Return the action ``word`` names on ``parser`` and any value inside the word.
+
+    Unique long-option abbreviations count. A short-option cluster resolves to its
+    first value-taking option, whose value is the rest of the cluster (``-vojson``)
+    or, when nothing follows it, the next word (``-vo json``).
+    """
+    actions = parser._option_string_actions
+    if word in actions:
+        return actions[word], None
+    if not word.startswith("--"):
+        for index, char in enumerate(word[1:], start=2):
+            action = actions.get("-" + char)
+            if action is None:
+                return None, None
+            if action.nargs != 0:
+                return action, word[index:] or None
+        return actions.get("-" + word[-1]), None
+    if not parser.allow_abbrev:
+        return None, None
+    found = {actions[o] for o in actions if o.startswith(word) and o[1] == "-"}
+    return (found.pop() if len(found) == 1 else None), None
+
+
+_NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
 def option_value(parser: argparse.ArgumentParser, words: Sequence[str], flag: str) -> str | None:
-    """The value ``words`` give ``flag``, read the way argparse reads them.
+    """The value ``words`` give the global option ``flag``, read the way argparse reads them.
 
     Each word is matched against the options of the command it follows: an exact option
-    wins (a command's own ``--person``), then a unique abbreviation (``--pe``).
+    wins (a command's own ``--person``), then a unique abbreviation (``--pe``). A
+    command's API parameter spelled like the global (``--config`` after a command
+    whose parameter is ``config``) is that parameter, not the global.
     """
-    here, found = parser, None
+    target = parser._option_string_actions.get(flag)
+    if target is None:
+        return None
+    here, found, skip = parser, None, False
     words = list(words)
-    index = 0
-    while index < len(words):
-        word = words[index]
-        index += 1
+    for index, word in enumerate(words):
+        if skip:
+            skip = False
+            continue
         if word == "--":
             break
-        if word.startswith("-") and len(word) > 1:
-            name, eq, value = word.partition("=")
-            options = here._option_string_actions
-            if not word.startswith("--") and len(name) > 2:
-                name, eq, value = name[:2], "=", word[2:]  # -ojson
-            action = options.get(name)
-            if action is None and here.allow_abbrev and name.startswith("--"):
-                matches = {options[o] for o in options if o.startswith(name) and o[1] == "-"}
-                action = matches.pop() if len(matches) == 1 else None
-            if action is None or action.nargs == 0:
-                continue
-            if not eq:
-                value = words[index] if index < len(words) else ""
-                index += 1
-            if flag in action.option_strings:
-                found = value
+        if not word.startswith("-") or word == "-":
+            sub = subcommands(here)
+            if sub is not None and word in sub.choices:
+                here = sub.choices[word]
             continue
-        sub = subcommands(here)
-        if sub is not None and word in sub.choices:
-            here = sub.choices[word]
+        name, eq, value = word.partition("=")
+        action, inline = resolve_option(here, name)
+        if action is None or action.nargs == 0:
+            continue
+        if inline is not None:
+            value = word[len(name) - len(inline) :]  # the rest of the word, "=" included
+        elif not eq:
+            following = words[index + 1] if index + 1 < len(words) else ""
+            if following.startswith("-") and not _NEGATIVE_NUMBER.match(following):
+                following = ""  # argparse will not take an option as the value
+            else:
+                skip = True
+            value = following
+        if action.dest == target.dest:
+            found = value
     return found
 
 
@@ -288,6 +322,8 @@ def describe_command(
         entry["description"] = "\n\n".join(" ".join(p.split()) for p in paragraphs)
     if extras:
         entry["options"] = extras
+    if meta.get("shadows"):
+        entry["shadowed_globals"] = ["--" + name for name in meta["shadows"]]
     if meta.get("requires_one_of"):
         entry["requires_one_of"] = [list(group) for group in meta["requires_one_of"]]
     operation = meta.get("operation")

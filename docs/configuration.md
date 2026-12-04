@@ -373,8 +373,24 @@ exists. Set `cli.env_prefix` too if the environment variables should keep their 
 | Agent skill | `<program> skill show\|install --dir DIR` when `cli.skill` is set; see [Agent skill](#agent-skill) |
 
 `describe`, `doctor`, `completion`, `skill`, and `auth` are skipped when the API has a top-level command
-of the same name; `--version`, `--dry-run`, `--verbose`, `--error-format`, and `--profile` are
-reserved, so API parameters with those names become `--arg-version` and so on.
+of the same name.
+
+API parameters keep their own names even when a global option has the same name. On a
+command whose parameter is `query` (or `config`, `output`, `profile`, and so on), `--query`
+after the command name is that parameter; give the global option before the command name.
+The command's `--help` says which flags it takes over, and its `describe` entry lists them
+under `shadowed_globals` (for example `["--query"]`). Short forms (`-o`, `-v`) are never
+API parameters, so they work in either position.
+
+```sh
+codapact-jira user-search find-users --query bob                         # API parameter
+codapact-jira --query '[].displayName' user-search find-users --query bob # global, then API
+```
+
+Only flags that would otherwise break the command are renamed to `--arg-NAME`: `--help`
+everywhere, `--all` and `--max-items` on paginated commands, `--yes` on destructive ones.
+`--version` only exists before the
+command name, so a `version` parameter keeps `--version`.
 
 `tests/integration/test_cli_conformance.py` checks these conventions for every example
 contract (Petstore, Library, PokéAPI, YNAB, Countries), including a `--dry-run` of every

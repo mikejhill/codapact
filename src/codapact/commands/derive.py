@@ -24,27 +24,30 @@ from codapact.model.api import Api, HttpBinding, ParamLocation
 from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
 from codapact.surface.model import Method, Namespace, Surface
 
-RESERVED_FLAGS = frozenset(
+GLOBAL_FLAGS = frozenset(
     {
-        "help",
-        "base-url",
         "output",
-        "config",
-        "all",
-        "max-items",
-        "timeout",
         "query",
         "pick",
-        "yes",
-        "allow-private",
-        "response-validation",
-        "version",
         "dry-run",
         "verbose",
         "error-format",
+        "base-url",
+        "timeout",
         "profile",
+        "config",
+        "allow-private",
+        "response-validation",
     }
 )
+"""Global options an API parameter may shadow on its own command.
+
+The parameter keeps ``--name``; the global option is then given before the command
+name (see ``CliRuntime.add_global_options``).
+"""
+PAGING_FLAGS = frozenset({"all", "max-items"})
+RESERVED_FLAGS = frozenset({"help"})
+"""Flags no parameter may take on any command; such parameters become ``--arg-name``."""
 DESTRUCTIVE_VERBS = frozenset({"delete", "remove", "destroy", "purge"})
 
 
@@ -94,14 +97,30 @@ def _command(
     taken: frozenset[str] = RESERVED_FLAGS,
 ) -> Command:
     args = []
+    destructive = _destructive(api, method)
+    blocked = set(taken)
+    if method.paging is not None:
+        blocked |= PAGING_FLAGS
+    if destructive:
+        blocked.add("yes")
     used: set[str] = set()
+    shadows: list[str] = []
     positions = _path_positions(api, method)
     for param in method.params:
         flag = param.name
-        while flag.kebab in taken or flag.kebab in used:
+        kind, scalar, choices = classify(api, param.type)
+        negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
+        while (
+            flag.kebab in blocked
+            or flag.kebab in used
+            or (negated and f"no-{flag.kebab}" in used | blocked)
+        ):
             flag = Name(("arg",) + flag.words)
         used.add(flag.kebab)
-        kind, scalar, choices = classify(api, param.type)
+        if negated:
+            used.add(f"no-{flag.kebab}")
+        if flag.kebab in GLOBAL_FLAGS:
+            shadows.append(flag.kebab)
         position = (
             positions.get(param.source.param)
             if param.required
@@ -139,9 +158,10 @@ def _command(
         read_only=method.read_only,
         paginated=method.paging is not None,
         deprecated=method.deprecated,
-        destructive=_destructive(api, method),
+        destructive=destructive,
         operation=method.operation,
         requires_one_of=_one_of(api, method, args),
+        shadows=tuple(sorted(shadows)),
     )
 
 

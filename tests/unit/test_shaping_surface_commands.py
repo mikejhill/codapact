@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from codapact.commands.derive import classify, derive_commands
@@ -163,11 +165,56 @@ def test_classify_complex_types_as_json() -> None:
     assert classify(api, add.params[0].type)[0] is ArgKind.JSON
 
 
-def test_reserved_flags_are_prefixed() -> None:
-    api = shape({"rename": {"params": {"list_pets.limit": "output"}}}).api
+def _flags(rename: dict[str, str], *steps) -> tuple[list[str], tuple[str, ...]]:
+    api = shape({"rename": {"params": rename}}, *steps).api
     tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
     command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
-    assert command.args[0].flag.kebab == "arg-output"
+    return [a.flag.kebab for a in command.args], command.shadows
+
+
+def test_global_option_names_stay_and_are_shadowed() -> None:
+    flags, shadows = _flags({"list_pets.limit": "output"})
+    assert flags[0] == "output" and shadows == ("output",)
+    flags, shadows = _flags({"list_pets.limit": "version"})
+    assert flags[0] == "version" and shadows == ()
+
+
+def test_boolean_negation_does_not_collide() -> None:
+    from codapact.model import Primitive, ScalarKind
+
+    api = shape(
+        {
+            "rename": {
+                "params": {
+                    "list_pets.limit": "verbose",
+                    "list_pets.cursor": "arg_no_verbose",
+                    "list_pets.status": "no_verbose",
+                }
+            }
+        }
+    ).api
+    op = api.operation("list_pets")
+    flag = Primitive(ScalarKind.BOOLEAN)
+    params = tuple(
+        dataclasses.replace(p, type=flag) if p.name == "verbose" else p for p in op.params
+    )
+    api = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(o, params=params) if o.name == "list_pets" else o
+            for o in api.operations
+        ),
+    )
+    tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
+    command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
+    flags = [a.flag.kebab for a in command.args]
+    assert flags == ["verbose", "arg-no-verbose", "arg-arg-no-verbose"]
+
+
+def test_reserved_flags_are_prefixed() -> None:
+    assert _flags({"list_pets.limit": "help"})[0][0] == "arg-help"
+    assert _flags({"list_pets.limit": "all"})[0][0] == "all"
+    assert _flags({"list_pets.limit": "all"}, PAGINATE)[0][0] == "arg-all"
 
 
 @pytest.mark.parametrize(

@@ -134,7 +134,7 @@ class Suite:
                     names = " or ".join("+".join(sorted(a)) for a in needs)
                     raise Skip(f"needs credentials for {names}")
             mode = str(self.data.get("response_validation", "strict"))
-            result = self.invoke([*case.data["run"], "--response-validation", mode], self.environ)
+            result = self.invoke(["--response-validation", mode, *case.data["run"]], self.environ)
             _check(result.code == 0, result, "smoke call failed")
             result.json()
             return result
@@ -190,7 +190,8 @@ class Suite:
             elif scheme["kind"] != "custom":
                 placeholders[base] = PLACEHOLDER
         environ = self.isolated(workdir, keep=placeholders)
-        result = self.invoke([*data["run"], "--dry-run", "--output", "json"], environ)
+        # Globals go before the command: an API parameter may take the same flag after it.
+        result = self.invoke(["--dry-run", "--output", "json", *data["run"]], environ)
         _check(result.code == 0, result, "--dry-run failed")
         request = result.json()
         _check(isinstance(request, dict) and "url" in request, result, "no request printed")
@@ -236,7 +237,7 @@ class Suite:
             raise Skip(message)
         environ.update({str(k): str(v) for k, v in (data.get("env") or {}).items()})
         validation = str(data.get("response_validation") or self.data["response_validation"])
-        argv = [*data["run"], "--response-validation", validation]
+        argv = ["--response-validation", validation, *data["run"]]
         result = self.invoke(argv, environ, data.get("stdin"))
         expect = data.get("expect") or {}
         code = int(expect.get("exit", 0))
