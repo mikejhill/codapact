@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.21.1](https://github.com/mikejhill/codapact/compare/v0.21.0...v0.21.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **python:** name FileContent in types.py so code scanning sees PathLike used ([#108](https://github.com/mikejhill/codapact/issues/108)) ([a7496e7](https://github.com/mikejhill/codapact/commit/a7496e770fcd6c25edf96057339ad231969efc12))
+
 ## [0.21.0](https://github.com/mikejhill/codapact/compare/v0.20.0...v0.21.0) (2026-12-04)
 
 
