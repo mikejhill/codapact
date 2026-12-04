@@ -11,10 +11,11 @@ from codapact.core.errors import PluginError
 from codapact.core.naming import Name
 from codapact.model.api import Api
 from codapact.model.serialize import dumps
-from codapact.model.types import Enum, Record, TypeDef, Union
+from codapact.model.types import Enum, Record, ScalarKind, TypeDef, Union
 from codapact.plugins.protocol import GeneratedFile, GenerationRequest, GenerationResponse
 from codapact.surface.model import Method, Namespace, SurfaceParam, required_sources
 from codapact.targets.python.naming import (
+    SCALARS,
     annotation,
     default_package,
     docstring,
@@ -119,6 +120,16 @@ def _init(api: Api) -> str:
 def render_types(api: Api) -> str:
     """Render ``types.py``: TypedDicts for records, aliases for everything else."""
     body = "\n".join(_definition(definition) for definition in api.types)
+    exported = [type_name(d.name) for d in api.types]
+    files = SCALARS[ScalarKind.BYTES]
+    if files in body:
+        # Field annotations are strings, where code scanning cannot see PathLike used;
+        # one alias written as code uses it (and names the type for callers).
+        alias = "FileContent"
+        while alias in exported:
+            alias += "_"
+        body = f"type {alias} = {files}\n\n" + body.replace(files, alias)
+        exported.insert(0, alias)
     lines = [
         '"""Types generated from the semantic model. Do not edit."""\n',
         "# ruff: noqa: E501, UP013",
@@ -126,7 +137,7 @@ def render_types(api: Api) -> str:
         *used_imports("os", ["PathLike"], body),
         *used_imports("typing", ["Any", "Literal", "NotRequired", "TypedDict"], body),
         "",
-        "__all__ = [" + ", ".join(repr(type_name(d.name)) for d in api.types) + "]\n",
+        "__all__ = [" + ", ".join(repr(n) for n in exported) + "]\n",
         body,
     ]
     return "\n".join(lines)
