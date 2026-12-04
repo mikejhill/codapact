@@ -1047,6 +1047,7 @@ class CliRuntime:
         known = self._pre_scan(words)
         if parser is not None:
             known.persona = cli_tools.option_value(parser, words, "--persona")
+            known.config = cli_tools.option_value(parser, words, "--config")
         try:
             file_settings = self._file_settings(known.config)
         except CodapactError:

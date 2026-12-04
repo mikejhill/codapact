@@ -118,7 +118,8 @@ class HttpAdapter:
             return self._exchange.decode(parse_json(response, operation.name), expr, path)
         if media.startswith("text/"):
             text = response.body.decode("utf-8", errors="replace")
-            if "json" in (response.header("content-type") or "").lower():
+            sent = (response.header("content-type") or "").split(";")[0].strip().lower()
+            if sent == "application/json" or sent.endswith("+json"):
                 # A string the server sent as JSON ("ready"): the value, not its quotes.
                 try:
                     value = json.loads(text)

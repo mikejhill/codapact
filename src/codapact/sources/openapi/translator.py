@@ -220,7 +220,7 @@ class _Translator:
         schemes = self.security_schemes(components)
         operations: list[m.Operation] = []
         used: set[str] = set()
-        found: list[tuple[m.Operation, str, str, str]] = []
+        found: list[tuple[m.Operation, str, str, str, bool]] = []
         skipped = 0
         for path, item in paths.items():
             if not isinstance(item, dict):
@@ -239,12 +239,15 @@ class _Translator:
                     operation = self.operation(path, method, item, item[method], where)
                 except Unsupported:
                     continue
-                found.append((operation, method, path, where))
-        # Names the contract gives are reserved first, so repairing a duplicate never
-        # takes a name another operation owns.
-        reserved = {operation.name for operation, *_ in found}
-        for operation, method, path, where in found:
-            if operation.name in used and not self.strict:
+                raw_id = item[method].get("operationId")
+                explicit = isinstance(raw_id, str) and bool(raw_id)
+                found.append((operation, method, path, where, explicit))
+        # Names the contract gives are reserved first, so repairing a duplicate (or a
+        # name derived from a path) never takes a name another operation owns.
+        reserved = {operation.name for operation, *_, explicit in found if explicit}
+        for operation, method, path, where, explicit in found:
+            taken = operation.name in used or (not explicit and operation.name in reserved)
+            if taken and not self.strict:
                 # A contract bug (one operationId on two paths): name the later one
                 # after its method and path, as if it had no operationId.
                 derived = base = _derive_operation_name(method, path)

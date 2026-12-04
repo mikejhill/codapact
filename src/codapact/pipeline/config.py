@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import posixpath
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -154,8 +154,9 @@ class ProjectConfig:
                     )
             upstreams: dict[str, str | None] = {}
             for s in sources:
-                # a.json and ./a.json are one file: compare the path sync writes to.
-                key = posixpath.normpath(s.location.replace("\\", "/"))
+                # a.json, ./a.json and its absolute path are one file: compare the path
+                # sync writes to.
+                key = os.path.normcase(os.path.abspath(os.path.join(base, s.location)))
                 if key in upstreams and upstreams[key] != s.upstream:
                     raise ConfigError(
                         f"sources: {s.location} is listed twice with different upstreams"

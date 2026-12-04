@@ -983,3 +983,75 @@ def test_merge_ignores_scope_order_and_warns_on_serverless_parts() -> None:
     diagnostics = Diagnostics()
     merge([Part("a", based), Part("b", dataclasses.replace(one, servers=()))], diagnostics)
     assert "declares no server" in " ".join(d.message for d in diagnostics)
+
+
+# ---------------------------------------------------------------- review pass 3
+
+
+def test_absolute_and_relative_paths_to_one_file_conflict(tmp_path: Path) -> None:
+    data = _data()
+    data["sources"][1]["path"] = str(tmp_path / "tickets.json")
+    with pytest.raises(ConfigError, match="listed twice with different upstreams"):
+        ProjectConfig.from_data(data, base=tmp_path)
+
+
+def test_derived_names_never_take_an_explicit_id() -> None:
+    from codapact.model.api import HttpBinding
+
+    doc = json.loads(json.dumps(TICKETS))
+    pets = _get("x", "T")
+    del pets["get"]["operationId"]
+    doc["paths"] = {"/pets": pets, "/other": _get("getPets", "T")}
+    api = openapi(doc, strict=False).api
+    assert api is not None
+    paths = {op.name: op.binding(HttpBinding).path for op in api.operations}  # type: ignore[union-attr]
+    assert paths["get_pets"] == "/other" and paths["get_pets_2"] == "/pets"
+
+
+def test_json_strings_need_a_json_media_type() -> None:
+    from codapact.core.net import HttpResponse
+    from codapact.model.api import HttpResponse as Bound
+    from codapact.runtime.protocols.http import HttpAdapter
+
+    adapter = HttpAdapter.__new__(HttpAdapter)
+    bound = Bound("200", "result", "text/plain")
+
+    def payload(kind: str) -> Any:
+        response = HttpResponse(200, {"Content-Type": kind}, b'"ready"')
+        return adapter._payload(cast(Any, None), response, bound, None, "")
+
+    assert payload('text/plain; profile="https://example.org/json"') == '"ready"'
+    assert payload("application/problem+json; charset=utf-8") == "ready"
+
+
+def test_basic_schemes_named_persona_are_allowed() -> None:
+    api = openapi(TICKETS).api
+    assert api is not None
+    api = dataclasses.replace(api, auth_schemes=(AuthScheme("persona", AuthKind.BASIC),))
+    with pytest.raises(ConfigError, match="matches no operation"):  # past the auth check
+        resolve_personas({"personas": PERSONAS}, api)
+
+
+def test_option_value_reads_short_options_and_config(
+    generated: tuple[Path, Any], tmp_path: Path
+) -> None:
+    import argparse
+
+    from codapact.runtime import cli_tools
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-o", "--output")
+    parser.add_argument("-v", action="store_true")
+    parser.add_argument("--persona")
+    parser.add_subparsers().add_parser("json")
+    assert (
+        cli_tools.option_value(parser, ["-o", "json", "--persona", "b", "json"], "--persona") == "b"
+    )
+    assert cli_tools.option_value(parser, ["-ojson", "-v", "--persona=c"], "--persona") == "c"
+    assert cli_tools.option_value(parser, ["-ojson"], "--output") == "json"
+
+    _, cli = generated
+    settings = tmp_path / "alternate.json"
+    settings.write_text(json.dumps({"persona": "wiki"}), encoding="utf-8")
+    _, out, _ = _run(cli, "--conf", str(settings), "personas")
+    assert json.loads(out)["active"] == ["wiki"]

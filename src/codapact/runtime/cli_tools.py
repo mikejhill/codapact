@@ -186,11 +186,13 @@ def option_value(parser: argparse.ArgumentParser, words: Sequence[str], flag: st
         index += 1
         if word == "--":
             break
-        if word.startswith("--"):
+        if word.startswith("-") and len(word) > 1:
             name, eq, value = word.partition("=")
             options = here._option_string_actions
+            if not word.startswith("--") and len(name) > 2:
+                name, eq, value = name[:2], "=", word[2:]  # -ojson
             action = options.get(name)
-            if action is None and here.allow_abbrev:
+            if action is None and here.allow_abbrev and name.startswith("--"):
                 matches = {options[o] for o in options if o.startswith(name) and o[1] == "-"}
                 action = matches.pop() if len(matches) == 1 else None
             if action is None or action.nargs == 0:
