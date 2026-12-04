@@ -163,11 +163,25 @@ def test_classify_complex_types_as_json() -> None:
     assert classify(api, add.params[0].type)[0] is ArgKind.JSON
 
 
-def test_reserved_flags_are_prefixed() -> None:
-    api = shape({"rename": {"params": {"list_pets.limit": "output"}}}).api
+def _flags(rename: dict[str, str], *steps) -> tuple[list[str], tuple[str, ...]]:
+    api = shape({"rename": {"params": rename}}, *steps).api
     tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
     command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
-    assert command.args[0].flag.kebab == "arg-output"
+    return [a.flag.kebab for a in command.args], command.shadows
+
+
+def test_global_option_names_stay_and_are_shadowed() -> None:
+    flags, shadows = _flags({"list_pets.limit": "output"})
+    assert flags[0] == "output" and shadows == ("output",)
+    flags, shadows = _flags({"list_pets.limit": "version"})
+    assert flags[0] == "version" and shadows == ()
+
+
+def test_reserved_flags_are_prefixed() -> None:
+    assert _flags({"list_pets.limit": "help"})[0][0] == "arg-help"
+    assert _flags({"list_pets.limit": "cli-query"})[0][0] == "arg-cli-query"
+    assert _flags({"list_pets.limit": "all"})[0][0] == "all"
+    assert _flags({"list_pets.limit": "all"}, PAGINATE)[0][0] == "arg-all"
 
 
 @pytest.mark.parametrize(

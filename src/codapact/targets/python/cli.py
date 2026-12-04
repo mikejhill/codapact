@@ -382,6 +382,7 @@ def render_cli(
         '    """Build the argument parser."""',
         "    common = argparse.ArgumentParser(add_help=False)",
         "    RUNTIME.add_global_options(common, hidden=True)",
+        *_shadow_parents(tree),
         "    parser = RUNTIME.parser(",
         f"        description={_wrap(description)!r},",
         f"        epilog={credentials!r},",
@@ -398,6 +399,22 @@ def render_cli(
         "    )",
     ]
     return "\n".join(head + handlers + build) + "\n"
+
+
+def _parent_name(shadows: tuple[str, ...]) -> str:
+    """Name the shared parent parser of commands whose parameters shadow ``shadows``."""
+    return "common_" + "_".join(name.replace("-", "_") for name in shadows) if shadows else "common"
+
+
+def _shadow_parents(tree: CommandTree) -> list[str]:
+    """Build one global-options parent per distinct set of shadowed global options."""
+    sets = sorted({c.shadows for _, c in tree.root.walk() if c.shadows})
+    lines = []
+    for shadows in sets:
+        name = _parent_name(shadows)
+        lines.append(f"    {name} = argparse.ArgumentParser(add_help=False)")
+        lines.append(f"    RUNTIME.add_global_options({name}, hidden=True, shadow={shadows!r})")
+    return lines
 
 
 def _wrap(text: str, width: int = 78) -> str:
@@ -550,10 +567,13 @@ def _command_parser(
         help_text = f"[deprecated] {help_text}"
     usage = _usage(command)
     examples = command_examples(program, (*words, command.name.kebab), command)
+    shadow_arg = f", {command.shadows!r}" if command.shadows else ""
     lines = [
-        f"    {var} = {container}.add_parser({command.name.kebab!r}, parents=[common], "
+        f"    {var} = {container}.add_parser({command.name.kebab!r}, "
+        f"parents=[{_parent_name(command.shadows)}], "
         f"help={help_text.replace('%', '%%')!r}, description={description!r}, "
-        f"usage={usage!r}, epilog=RUNTIME.command_epilog({examples!r}), formatter_class=RAW)"
+        f"usage={usage!r}, epilog=RUNTIME.command_epilog({examples!r}{shadow_arg}), "
+        "formatter_class=RAW)"
     ]
     for arg in _positionals(command):
         lines.append(f"    {var}.add_argument({', '.join(_positional(arg))})")

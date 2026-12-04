@@ -60,6 +60,8 @@ class Command:
     """Name of the model operation the command calls."""
     requires_one_of: tuple[tuple[str, ...], ...] = ()
     """Option groups needing at least one member: a required body with no required field."""
+    shadows: tuple[str, ...] = ()
+    """Global options (kebab names) whose plain flag an argument of this command takes."""
 
 
 @dataclass(frozen=True, slots=True)

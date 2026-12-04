@@ -96,6 +96,7 @@ SETTINGS_KEYS = frozenset(
     }
 )
 
+GLOBAL_ALIAS_PREFIX = cli_tools.GLOBAL_ALIAS_PREFIX
 _error_format: ContextVar[str] = ContextVar("codapact_cli_error_format", default="text")
 _parse_state: ContextVar[tuple[argparse.ArgumentParser, tuple[str, ...]] | None] = ContextVar(
     "codapact_cli_parse_state", default=None
@@ -443,53 +444,75 @@ class CliRuntime:
         ]
         return "\n".join(lines)
 
-    def add_global_options(self, parser: argparse.ArgumentParser, *, hidden: bool = False) -> None:
+    def add_global_options(
+        self,
+        parser: argparse.ArgumentParser,
+        *,
+        hidden: bool = False,
+        shadow: Iterable[str] = (),
+    ) -> None:
         """Add options accepted before or after the command name.
 
         Defaults are suppressed so a value given before the command is not reset by
         the subcommand's parser; readers use ``getattr`` with a fallback. ``hidden``
         keeps them working on subcommands without repeating them in every help page.
+
+        Every option also answers to ``--cli-NAME``. ``shadow`` names options whose
+        plain ``--NAME`` belongs to an API parameter of the command being built; there
+        only the short form (if any) and ``--cli-NAME`` remain.
         """
         e = self.env_prefix
+        shadowed = frozenset(shadow)
 
         def text(value: str) -> str:
             return argparse.SUPPRESS if hidden else value
 
         group = parser.add_argument_group("global options")
         keep = argparse.SUPPRESS
-        group.add_argument(
+
+        def option(flag: str, *shorts: str, **kwargs: Any) -> None:
+            name = flag.removeprefix("--")
+            dest = name.replace("-", "_")
+            strings = list(shorts) if name in shadowed else [flag, *shorts]
+            if strings:
+                group.add_argument(*strings, dest=dest, **kwargs)
+            alias = f"--{GLOBAL_ALIAS_PREFIX}-{name}"
+            kwargs["help"] = argparse.SUPPRESS
+            group.add_argument(alias, dest=dest, **kwargs)
+
+        option(
             "--output",
             "-o",
             choices=OUTPUT_FORMATS,
             default=keep,
             help=text(f"output format (default: json; env {e}_OUTPUT)"),
         )
-        group.add_argument(
+        option(
             "--query",
             default=keep,
             metavar="PATH",
             help=text("print only this part of the result, e.g. items[].name ([].name with --all)"),
         )
-        group.add_argument(
+        option(
             "--pick",
             default=keep,
             metavar="KEYS",
             help=text("keep only these keys of each result object, e.g. number,title,user.login"),
         )
-        group.add_argument(
+        option(
             "--dry-run",
             action="store_true",
             default=keep,
             help=text("print the HTTP request instead of sending it (credentials masked)"),
         )
-        group.add_argument(
+        option(
             "--verbose",
             "-v",
             action="store_true",
             default=keep,
             help=text("log each HTTP request and response status to stderr"),
         )
-        group.add_argument(
+        option(
             "--error-format",
             choices=ERROR_FORMATS,
             default=keep,
@@ -497,31 +520,29 @@ class CliRuntime:
                 f"errors on stderr as text (default) or one JSON object (env {e}_ERROR_FORMAT)"
             ),
         )
-        group.add_argument(
-            "--base-url", default=keep, help=text(f"API base URL (env {e}_BASE_URL)")
-        )
-        group.add_argument(
+        option("--base-url", default=keep, help=text(f"API base URL (env {e}_BASE_URL)"))
+        option(
             "--timeout",
             type=number,
             default=keep,
             help=text(f"request timeout in seconds (env {e}_TIMEOUT)"),
         )
-        group.add_argument(
+        option(
             "--profile",
             default=keep,
             metavar="NAME",
             help=text(f"saved-login profile to use (env {e}_PROFILE; default: auth use)"),
         )
-        group.add_argument(
+        option(
             "--config", default=keep, metavar="FILE", help=text("settings file (default: XDG dir)")
         )
-        group.add_argument(
+        option(
             "--allow-private",
             action="store_true",
             default=keep,
             help=text(f"allow plain HTTP and private hosts (env {e}_ALLOW_PRIVATE)"),
         )
-        group.add_argument(
+        option(
             "--response-validation",
             choices=VALIDATION_MODES,
             default=keep,
@@ -539,7 +560,8 @@ class CliRuntime:
             "--dry-run, -v/--verbose, "
             "--error-format {text,json}, --base-url URL, --timeout SECONDS, --profile NAME, "
             "--config FILE, "
-            "--allow-private, --response-validation {strict,warn,off}"
+            "--allow-private, --response-validation {strict,warn,off}; "
+            f"each also works as --{GLOBAL_ALIAS_PREFIX}-NAME"
         )
         body = textwrap.fill(
             options,
@@ -551,9 +573,21 @@ class CliRuntime:
         )
         return f"global options (details: {self.program} --help):\n{body}"
 
-    def command_epilog(self, examples: Sequence[str]) -> str:
-        """Return a command's help epilog: examples, then the global options reminder."""
+    def command_epilog(self, examples: Sequence[str], shadows: Sequence[str] = ()) -> str:
+        """Return a command's help epilog: examples, then the global options reminder.
+
+        ``shadows`` names global options whose plain flag is an API parameter here.
+        """
         lines = ["examples:", *(f"  {example}" for example in examples), ""] if examples else []
+        if shadows:
+            mine = ", ".join(f"--{name}" for name in shadows)
+            theirs = ", ".join(f"--{GLOBAL_ALIAS_PREFIX}-{name}" for name in shadows)
+            note = (
+                f"{mine} {'is an API parameter' if len(shadows) == 1 else 'are API parameters'} "
+                f"of this command; for the global option use {theirs}, or give it before "
+                "the command name."
+            )
+            lines += [textwrap.fill(note, width=78, break_on_hyphens=False), ""]
         return "\n".join([*lines, self.global_help()])
 
     def add_builtins(self, commands: argparse._SubParsersAction[Any]) -> None:
@@ -914,19 +948,43 @@ class CliRuntime:
         keys = ", ".join(sorted(data)) or "empty"
         return cli_tools.Check("settings file", "ok", f"{path} ({keys})")
 
-    def _pre_scan(self, argv: Sequence[str]) -> argparse.Namespace:
-        """Find ``--config`` and ``--error-format`` without failing; the real parser validates."""
+    def _pre_scan(
+        self, argv: Sequence[str], parser: argparse.ArgumentParser | None = None
+    ) -> argparse.Namespace:
+        """Find ``--config`` and ``--error-format`` without failing; the real parser validates.
+
+        With ``parser``, a flag counts only where the (sub)command parser reached so far
+        maps it to the global option, so an API parameter that shadows ``--config`` on
+        its command is not taken for the settings file.
+        """
         found: dict[str, str | None] = {"config": None, "error_format": None}
         words = list(argv)
+        here = parser
+        skip = False
         for index, word in enumerate(words):
+            if skip:
+                skip = False
+                continue
             if word == "--":
                 break
-            for key in found:
-                flag = "--" + key.replace("_", "-")
-                if word.startswith(flag + "="):
-                    found[key] = word.split("=", 1)[1]
-                elif word == flag and index + 1 < len(words):
-                    found[key] = words[index + 1]
+            if not word.startswith("-") or word == "-":
+                action = cli_tools.subcommands(here) if here is not None else None
+                if action is not None and word in action.choices:
+                    here = action.choices[word]
+                continue
+            flag, eq, value = word.partition("=")
+            if here is not None:
+                known = here._option_string_actions.get(flag)
+                dest = known.dest if known is not None else None
+                skip = known is not None and known.nargs != 0 and not eq
+            else:
+                name = flag.removeprefix(f"--{GLOBAL_ALIAS_PREFIX}-").removeprefix("--")
+                dest = name.replace("-", "_") if flag.startswith("--") else None
+            if dest in found:
+                if eq:
+                    found[dest] = value
+                elif index + 1 < len(words):
+                    found[dest] = words[index + 1]
         return argparse.Namespace(**found)
 
     def parse(
@@ -937,7 +995,7 @@ class CliRuntime:
         A settings file that cannot be read is ignored here and reported by ``run``.
         """
         words = list(sys.argv[1:] if argv is None else argv)
-        known = self._pre_scan(words)
+        known = self._pre_scan(words, parser)
         try:
             file_settings = self._file_settings(known.config)
         except CodapactError:
@@ -1095,6 +1153,10 @@ class CliRuntime:
                         "Errors print to stderr; --error-format json makes them one JSON object.",
                         "JSON arguments accept inline JSON, @file, or @- for stdin.",
                         "--dry-run prints the HTTP request without sending it.",
+                        (
+                            f"Every global option also works as --{GLOBAL_ALIAS_PREFIX}-NAME; "
+                            "a command's shadowed_globals lists flags its API parameters take."
+                        ),
                         *(
                             [
                                 f"{self.program} skill install --dir DIR installs this CLI's "

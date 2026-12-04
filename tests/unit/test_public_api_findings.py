@@ -5,6 +5,7 @@ Each test names the finding it pins down (see the project's e2e evaluation).
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import socket
@@ -726,10 +727,21 @@ def test_page_pagination_sends_its_start_page_first() -> None:
     assert [r.url.partition("?")[2] for r in transport.requests] == ["page=2", "page=3"]
 
 
-def test_new_global_options_are_reserved_flags() -> None:
-    from codapact.commands.derive import RESERVED_FLAGS
+def test_new_global_options_are_shadowable_flags() -> None:
+    from codapact.commands.derive import GLOBAL_ALIAS_PREFIX, GLOBAL_FLAGS
+    from codapact.runtime import cli_tools
 
-    assert {"allow-private", "response-validation"} <= RESERVED_FLAGS
+    assert {"allow-private", "response-validation"} <= GLOBAL_FLAGS
+    assert GLOBAL_ALIAS_PREFIX == cli_tools.GLOBAL_ALIAS_PREFIX
+    parser = argparse.ArgumentParser()
+    CliRuntime("acme", "ACME", {}).add_global_options(parser)
+    plain = {
+        s[2:]
+        for a in parser._actions
+        for s in a.option_strings
+        if a.help != argparse.SUPPRESS and s.startswith("--")
+    }
+    assert plain - {"help"} == GLOBAL_FLAGS
 
 
 def test_https_proxies_are_rejected(monkeypatch: pytest.MonkeyPatch) -> None:

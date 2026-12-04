@@ -167,18 +167,78 @@ def hidden(
     return {key: (value[0], SUPPRESS, *value[2:]) for key, value in expected.items()}
 
 
+def aliases(
+    expected: dict[tuple[str, ...], tuple[Any, ...]],
+) -> dict[tuple[str, ...], tuple[Any, ...]]:
+    """The hidden ``--cli-NAME`` alias of each global option."""
+    return {
+        ("--cli-" + key[0].removeprefix("--"),): (value[0], SUPPRESS, *value[2:])
+        for key, value in expected.items()
+    }
+
+
 def test_global_options_shape() -> None:
     parser = argparse.ArgumentParser(prog="acme")
     runtime().add_global_options(parser)
-    assert shape(parser) == GLOBALS
+    assert shape(parser) == GLOBALS | aliases(GLOBALS)
     group = next(g for g in parser._action_groups if g.title == "global options")
-    assert [a.dest for a in group._group_actions] == [value[0] for value in GLOBALS.values()]
+    assert [a.dest for a in group._group_actions if a.help != SUPPRESS] == [
+        value[0] for value in GLOBALS.values()
+    ]
     assert parser.parse_args([]) == argparse.Namespace()
     parsed = parser.parse_args(["-o", "table", "-v", "--dry-run", "--timeout", "2.5"])
     assert vars(parsed) == {"output": "table", "verbose": True, "dry_run": True, "timeout": 2.5}
     quiet = argparse.ArgumentParser(prog="acme")
     runtime().add_global_options(quiet, hidden=True)
-    assert shape(quiet) == hidden(GLOBALS)
+    assert shape(quiet) == hidden(GLOBALS) | aliases(GLOBALS)
+
+
+def shadowing_parser() -> argparse.ArgumentParser:
+    """Root parser with one command whose API parameters take ``--query`` and ``--config``."""
+    rt = runtime()
+    parser = rt.parser()
+    common = argparse.ArgumentParser(add_help=False)
+    rt.add_global_options(common, hidden=True, shadow=("config", "query"))
+    commands = parser.add_subparsers(dest="command")
+    find = commands.add_parser("find", parents=[common])
+    find.add_argument("--query", dest="p_query")
+    find.add_argument("--config", dest="p_config")
+    find.set_defaults(handler=print, meta={})
+    return parser
+
+
+def test_api_parameter_shadows_global_option_on_its_command() -> None:
+    parser = shadowing_parser()
+    parsed = vars(parser.parse_args(["find", "--query", "bob"]))
+    assert parsed == {
+        "command": "find",
+        "p_query": "bob",
+        "p_config": None,
+        "handler": print,
+        "meta": {},
+    }
+    before = vars(parser.parse_args(["--query", "a.b", "find", "--query", "bob"]))
+    assert before["query"] == "a.b" and before["p_query"] == "bob"
+    alias = vars(parser.parse_args(["find", "--cli-query", "a.b", "--query", "bob", "-o", "table"]))
+    assert alias["query"] == "a.b" and alias["p_query"] == "bob" and alias["output"] == "table"
+    assert vars(parser.parse_args(["--cli-timeout", "3", "find"]))["timeout"] == 3
+
+
+def test_pre_scan_ignores_a_shadowed_config_flag() -> None:
+    parser = shadowing_parser()
+    scan = runtime()._pre_scan
+    assert scan(["find", "--config", "x"], parser).config is None
+    assert scan(["--config", "s.json", "find", "--config", "x"], parser).config == "s.json"
+    assert scan(["find", "--cli-config=s.json"], parser).config == "s.json"
+    assert scan(["--error-format", "json", "find"], parser).error_format == "json"
+    assert scan(["find", "--cli-config", "s.json"]).config == "s.json"
+
+
+def test_command_epilog_names_shadowed_globals() -> None:
+    text = runtime().command_epilog(["acme find --query bob"], ("query",))
+    assert "--query is an API parameter of this command" in text
+    assert "--cli-query" in text and "each also works as --cli-NAME" in text
+    assert "are API parameters" in runtime().command_epilog([], ("config", "query"))
 
 
 def test_builtin_commands_shape() -> None:
@@ -228,6 +288,7 @@ def test_builtin_commands_shape() -> None:
             "_StoreTrueAction",
         ),
         **hidden(GLOBALS),
+        **aliases(GLOBALS),
     }
     doctor = commands.choices["doctor"]
     assert (doctor.description or "").startswith(
@@ -245,6 +306,7 @@ def test_builtin_commands_shape() -> None:
             "_StoreTrueAction",
         ),
         **hidden(GLOBALS),
+        **aliases(GLOBALS),
     }
     completion = commands.choices["completion"]
     assert (
@@ -315,7 +377,7 @@ GLOBAL_HELP = (
     "  -o/--output {json,jsonl,yaml,table,raw}, --query PATH, --pick KEYS,\n"
     "  --dry-run, -v/--verbose, --error-format {text,json}, --base-url URL,\n"
     "  --timeout SECONDS, --profile NAME, --config FILE, --allow-private,\n"
-    "  --response-validation {strict,warn,off}"
+    "  --response-validation {strict,warn,off}; each also works as --cli-NAME"
 )
 
 
@@ -326,3 +388,15 @@ def test_global_help_and_command_epilog() -> None:
     assert rt.command_epilog(["acme a", "acme b"]) == (
         "examples:\n  acme a\n  acme b\n\n" + GLOBAL_HELP
     )
+
+
+def test_shadowed_globals_in_describe_and_completion() -> None:
+    from codapact.runtime import cli_tools
+
+    parser = shadowing_parser()
+    found = cli_tools.describe(parser, ["find"], {})
+    assert isinstance(found, dict)
+    assert found["shadowed_globals"] == {"--config": "--cli-config", "--query": "--cli-query"}
+    offered = cli_tools.complete(parser, ["find", "--"])
+    assert "--query" in offered and not any(o.startswith("--cli-") for o in offered)
+    assert cli_tools.complete(parser, ["find", "--cli-q"]) == ["--cli-query"]
