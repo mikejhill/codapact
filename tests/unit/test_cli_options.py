@@ -224,6 +224,13 @@ def test_pre_scan_ignores_a_shadowed_config_flag() -> None:
     assert scan(["--prof", "p", "find", "--conf", "x"], parser).config is None
     assert scan(["--prof", "find", "--conf", "s.json", "find"], parser).config == "s.json"
     assert scan(["--p", "find", "--config", "x"], parser).config is None  # ambiguous: no value
+    assert scan(["-vo", "find", "--config", "s.json", "find"], parser).config == "s.json"
+    assert scan(["-ofind", "--config", "s.json", "find"], parser).config == "s.json"
+    assert scan(["-vv", "find", "--config", "x"], parser).config is None
+    assert scan(["-vq", "find", "--config", "x"], parser).config is None
+    exact = argparse.ArgumentParser(allow_abbrev=False)
+    runtime().add_global_options(exact)
+    assert scan(["--conf", "s.json"], exact).config is None
     assert scan(["find", "--config", "s.json"]).config == "s.json"  # no parser: naive
 
 

@@ -262,10 +262,24 @@ def _unknown_options() -> list[str]:
 
 
 def _option(parser: argparse.ArgumentParser, flag: str) -> argparse.Action | None:
-    """Return the action ``flag`` names on ``parser``, resolving a unique abbreviation."""
+    """Return the action ``flag`` names on ``parser``, as argparse resolves it.
+
+    Unique ``--`` abbreviations and short-option clusters count; for a cluster the
+    result is what decides whether the next word is a value.
+    """
     actions = parser._option_string_actions
-    if flag in actions or not flag.startswith("--") or not parser.allow_abbrev:
-        return actions.get(flag)
+    if flag in actions:
+        return actions[flag]
+    if not flag.startswith("--"):
+        # A cluster such as -vo: the first value-taking option ends it, and takes the
+        # next word only when nothing follows it inside the cluster.
+        for index, char in enumerate(flag[1:], start=2):
+            action = actions.get("-" + char)
+            if action is None or action.nargs != 0:
+                return action if index == len(flag) else None
+        return actions.get("-" + flag[-1])
+    if not parser.allow_abbrev:
+        return None
     found = {actions[o] for o in actions if o.startswith(flag)}
     return found.pop() if len(found) == 1 else None
 
