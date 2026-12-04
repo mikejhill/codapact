@@ -109,17 +109,17 @@ class Pipeline:
         companions = tuple(
             self.fetcher.fetch(d, base=config.base, max_bytes=limit) for d in source.documents
         )
-        raw = (document.content, [c.content for c in companions])
+        content, contents = document.content, [c.content for c in companions]
         keep = selection(shape[0]["select"]) if _selects_first(shape) else None
         translated = reader.parse(SourceInput(document, companions, source.options, keep=keep))
         result.diagnostics.extend(translated.diagnostics)
         if translated.api is None:
-            return None, *raw
+            return None, content, contents
         structural = validate(translated.api)
         deferred = structural.has_errors and _selects_first(shape)
         if structural.has_errors and not deferred:
             result.diagnostics.extend(structural)
-            return None, *raw
+            return None, content, contents
         if not deferred:
             result.diagnostics.extend(structural)
         shaped = Shaper(self.registry.transforms.values()).apply(translated.api, shape)
@@ -138,7 +138,7 @@ class Pipeline:
         )
         if not config.merged:
             result.api = shaped.api
-        return shaped.api, *raw
+        return shaped.api, content, contents
 
     def describe(self, config: ProjectConfig, result: PipelineResult) -> None:
         """L4/L5 descriptors: library surface and command tree."""

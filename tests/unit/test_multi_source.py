@@ -11,11 +11,11 @@ from typing import Any, cast, override
 
 import pytest
 
+import codapact.pipeline.cli as pipeline_cli
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.errors import ConfigError
 from codapact.model.api import Api, AuthKind, AuthScheme, Server
 from codapact.model.merge import Part, merge
-from codapact.pipeline.cli import main as codapact_main
 from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.defaults import default_registry
 from codapact.pipeline.pipeline import Pipeline, resolve_personas
@@ -378,13 +378,11 @@ def test_sync_checks_each_source(project_file: Path, monkeypatch: pytest.MonkeyP
     stale = sync(config, write=True, fetcher=fetcher, source=config.sources[1])
     assert stale.written and stale.behind == (root / "py", root)
 
-    import codapact.pipeline.cli as pipeline_cli
-
     monkeypatch.setattr(
         pipeline_cli, "sync", lambda config, **kw: sync(config, fetcher=fetcher, **kw)
     )
     out = io.StringIO()
-    code = codapact_main(["sync", "--check", "-c", str(root / "codapact.yaml")], out=out)
+    code = pipeline_cli.main(["sync", "--check", "-c", str(root / "codapact.yaml")], out=out)
     assert code == 3
     lines = out.getvalue().splitlines()
     assert lines[0].startswith("tickets: up to date") and lines[1].startswith("wiki: ")
@@ -401,8 +399,6 @@ def project_file(generated: tuple[Path, Any]) -> Path:
 
 
 def test_sync_command_on_sources(project_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import codapact.pipeline.cli as pipeline_cli
-
     root = project_file.parent
     fetcher = _Fetcher(
         {
@@ -414,13 +410,15 @@ def test_sync_command_on_sources(project_file: Path, monkeypatch: pytest.MonkeyP
         pipeline_cli, "sync", lambda config, **kw: sync(config, fetcher=fetcher, **kw)
     )
     out, err = io.StringIO(), io.StringIO()
-    assert codapact_main(["sync", "--check", "-c", str(project_file)], out=out, err=err) == 3
+    assert pipeline_cli.main(["sync", "--check", "-c", str(project_file)], out=out, err=err) == 3
     assert out.getvalue().startswith("tickets: out of date")
     out = io.StringIO()
-    assert codapact_main(["sync", "-c", str(project_file)], out=out, err=err) == 0
+    assert pipeline_cli.main(["sync", "-c", str(project_file)], out=out, err=err) == 0
     assert "tickets: updated" in out.getvalue() and "regenerate" in out.getvalue()
     err = io.StringIO()
-    code = codapact_main(["sync", "--from", "https://x.example", "-c", str(project_file)], err=err)
+    code = pipeline_cli.main(
+        ["sync", "--from", "https://x.example", "-c", str(project_file)], err=err
+    )
     assert code == 1 and "--from needs a project with one source" in err.getvalue()
 
     import yaml
@@ -430,7 +428,7 @@ def test_sync_command_on_sources(project_file: Path, monkeypatch: pytest.MonkeyP
         source.pop("upstream")
     project_file.write_text(yaml.safe_dump(data), encoding="utf-8")
     err = io.StringIO()
-    assert codapact_main(["sync", "-c", str(project_file)], err=err) == 1
+    assert pipeline_cli.main(["sync", "-c", str(project_file)], err=err) == 1
     assert "set sources[].upstream" in err.getvalue()
 
 
@@ -764,8 +762,6 @@ def test_sync_sees_a_source_the_output_lacks(project_file: Path) -> None:
 def test_one_named_source_takes_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import yaml
 
-    import codapact.pipeline.cli as pipeline_cli
-
     _write(tmp_path)
     data = _data()
     data["sources"] = data["sources"][:1]
@@ -777,7 +773,7 @@ def test_one_named_source_takes_from(tmp_path: Path, monkeypatch: pytest.MonkeyP
     )
     out = io.StringIO()
     argv = ["sync", "--check", "--from", "https://other.example/t.json"]
-    assert codapact_main([*argv, "-c", str(tmp_path / "codapact.yaml")], out=out) == 0
+    assert pipeline_cli.main([*argv, "-c", str(tmp_path / "codapact.yaml")], out=out) == 0
     assert out.getvalue().startswith("tickets: up to date")
 
 
