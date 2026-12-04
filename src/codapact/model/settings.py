@@ -25,7 +25,7 @@ def check_setting_variables(
     for setting in settings:
         wanted = env_variable("X", setting)
         for scheme in api.auth_schemes:
-            spec = (auth or {}).get(scheme.name)
+            spec = auth.get(scheme.name) if isinstance(auth, Mapping) else None
             fields = spec.get("fields") if isinstance(spec, Mapping) else None
             for field in fields if isinstance(fields, Mapping) else ():
                 if env_variable(env_variable("X", scheme.name), str(field)) == wanted:

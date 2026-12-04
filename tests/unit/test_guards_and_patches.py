@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -325,3 +325,18 @@ def test_replace_keeps_member_order() -> None:
     )
     out = patch.apply(doc, ops)
     assert list(out) == ["a", "b", "l"] and out == {"a": 3, "b": 2, "l": [9, 2]}
+
+
+def test_empty_switch_values_are_errors(cli: Any, tmp_path: Path) -> None:
+    from codapact.model.settings import check_setting_variables
+    from tests.support import openapi
+
+    code, _, err = _run(cli, "--dry-run", "tickets", "tickets", "list", env={"SITE_READ_ONLY": ""})
+    assert code == 2 and "SITE_READ_ONLY" in err
+    settings = tmp_path / "n.json"
+    settings.write_text(json.dumps({"read_only": None}), encoding="utf-8")
+    code, _, err = _run(cli, "--config", str(settings), "--dry-run", "tickets", "tickets", "list")
+    assert code == 2 and "settings file" in err
+    api = openapi(TICKETS).api
+    assert api is not None
+    check_setting_variables(api, ("read_only",), "x", cast(Any, "bad"))

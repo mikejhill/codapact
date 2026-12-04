@@ -773,7 +773,14 @@ class CliRuntime:
         """An on/off setting: the flag, then ``<PREFIX>_<KEY>``, then the settings file."""
         file_settings = self._file_settings(getattr(args, "config", None))
         value, where = self._setting(args, file_settings, key)
+        env_key = f"{self.env_prefix}_{key.upper()}"
+        if value is None and env_key in self.env:
+            value, where = self.env[env_key], f"env {env_key}"  # set but empty
+        elif value is None and key in file_settings:
+            value, where = file_settings[key], "settings file"  # null
         if value is None or value is False or value is True:
+            if value is None and where != "default":
+                raise CodapactError(f"{key} ({where}) must be true or false")
             return bool(value)
         text = str(value).strip().lower()
         if text in {"1", "true", "yes", "on"}:
