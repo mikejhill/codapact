@@ -58,7 +58,7 @@ Targets that share an `output` directory share options. When `python-cli` shares
 
 | Source | Option | Default | Meaning |
 | --- | --- | --- | --- |
-| both | `strict` | `true` | Unsupported features are errors; when `false`, they degrade with a warning. For GraphQL, `false` also builds schemas that break spec rules (as GitHub's does) and lists the problems as warnings |
+| both | `strict` | `true` | Unsupported features are errors; when `false`, they degrade with a warning (an OpenAPI `operationId` used twice names the later operation after its method and path). For GraphQL, `false` also builds schemas that break spec rules (as GitHub's does) and lists the problems as warnings |
 | `graphql` | `name` | `GraphQL API` | API name |
 | `graphql` | `version` | empty | API version |
 | `graphql` | `url` | none | Endpoint; becomes the default server |
@@ -83,7 +83,7 @@ Request bodies are sent as JSON when the contract offers it, else as
 fields; binary fields become file parts; a bare binary body, or a list of files, is sent as
 parts named `file`),
 else as text or raw bytes. `*/*` sends raw bytes for a binary or schema-less body and JSON
-otherwise. Binary values are `bytes`, a `str`, or a path (`os.PathLike`) in libraries, and
+otherwise; a `*/*` response is read the same way. Binary values are `bytes`, a `str`, or a path (`os.PathLike`) in libraries, and
 `TEXT`, `@FILE` or `@-` (stdin) on the command line; a file is sent under its own name.
 
 ### Pinned contracts and `codapact sync`
@@ -122,6 +122,50 @@ excludes are never read, so problems in them (unsupported media types, odd enums
 parameters) cannot block generation, and problems in schemas only those operations use are
 reported as one warning. Model errors in operations it removes are likewise one warning.
 This is the way to generate part of a very large contract in strict mode.
+
+### Several contracts (`sources:`)
+
+One coda can cover several contracts of one product, such as Jira's platform, Agile and
+Service Management APIs plus Confluence on the same Atlassian site. Use `sources:` (a list)
+instead of `source:`:
+
+```yaml
+api: {name: Atlassian Cloud}           # optional: name, version, docs of the merged API
+sources:
+  - name: jira                         # lower kebab case; namespace and collision prefix
+    type: openapi
+    path: contracts/jira-platform.json
+    upstream: https://dac-static.atlassian.com/cloud/jira/platform/swagger-v3.v3.json
+    shape:                             # runs on this contract alone, before the merge
+      - select: {include: ["/rest/api/3/*"]}
+      - group: {by: tag}
+  - name: confluence
+    type: openapi
+    path: contracts/confluence-v2.json
+    shape:
+      - server: {url: "https://your-site.atlassian.net", prefix: /wiki/api/v2}
+      - group: {by: tag}
+shape:                                 # runs on the merged model
+  - auth: {schemes: {session: {custom: "Browser sign-in"}}, alternative: true}
+```
+
+Each source takes the keys `source:` takes plus `name`, `namespace` and `shape`. Each is
+read, translated, validated and shaped on its own (a leading `select` still filters before
+translation); then the models merge, the result is validated again, and the top-level
+`shape` runs.
+
+| Part | Merge rule |
+| --- | --- |
+| Operations | Move under a namespace named after the source (`jira.issues`), or `namespace:` (dotted for deeper, `""` for none) |
+| Operation names | A name two sources share becomes `<source>_<name>` in each; commands drop that leading word again, since the namespace says it |
+| Types | A name two sources define becomes `<Source><Name>` in each (`JiraUser`), references included |
+| Auth schemes | United by name; one name must mean the same scheme in every source (an `auth:` step per source makes them alike) |
+| Servers | The first source's; a source with other servers is a warning (shape each to the same site with `server:`) |
+| Version | `jira 1001.0.0; confluence 2.0.0` unless `api.version` is set |
+
+The manifest records each contract and its digest. `codapact sync` checks every source that
+has an `upstream` and prints one line per source; `--from` needs a one-source project. The
+README's API source section lists every contract.
 
 ## Custom protocols
 
@@ -393,6 +437,36 @@ replaces an unmodified copy (`status: updated`, or `unchanged`), while a copy wi
 edits, a file at one of its paths that it did not write, or a folder another program
 created, is left alone unless `--force` is given. `--dry-run`
 reports the status without writing. The generated README gains an "Agent skill" section.
+
+### Personas
+
+A large API buries everyday commands among admin and integration endpoints. `cli.personas`
+defines curated views; each shows the commands for one kind of work:
+
+```yaml
+cli:
+  default_persona: jira                # optional; without it every command shows
+  personas:
+    jira:
+      description: Everyday issue work - issues, comments, JQL search, worklogs
+      include:                         # select selectors: name glob, path, tag,
+        - {namespace: jira.issues}     #   namespace, kind, read_only
+        - {namespace: jira.projects, read_only: true}
+      exclude: ["*_bulk_*"]
+    agile: {description: Boards and sprints, include: [{namespace: "agile.*"}]}
+```
+
+Selectors are resolved at generation. A selector that matches nothing, a persona that shows
+nothing, and the name `all` (reserved: every command) are configuration errors.
+
+The generated CLI chooses personas from `--persona NAME[,NAME]`, then `<PREFIX>_PERSONA`,
+then `"persona"` in the settings file, then `cli.default_persona`. Commands outside the
+active personas are hidden from `--help`, `describe`, `describe --brief` and completion,
+and group summaries count only what shows; they still run, and `describe COMMAND` still
+describes one by name, so a persona trims what is shown without blocking anything. Root
+help ends with `persona: jira (155 of 1005 commands shown)`. The `personas` command lists
+each persona's description, command count and whether it is active; `describe` carries the
+same data under `personas`, and its start steps tell agents to pick one.
 
 ## Authentication
 

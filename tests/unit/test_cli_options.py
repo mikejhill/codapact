@@ -232,6 +232,7 @@ def test_pre_scan_ignores_a_shadowed_config_flag() -> None:
     runtime().add_global_options(exact)
     assert scan(["--conf", "s.json"], exact).config is None
     assert scan(["find", "--config", "s.json"]).config == "s.json"  # no parser: naive
+    assert scan(["--", "--config", "s.json"]).config is None
 
 
 def test_command_epilog_names_shadowed_globals() -> None:

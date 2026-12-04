@@ -62,6 +62,8 @@ class PythonCliTarget:
                     protocols=bool(request.options.get("protocols")),
                     extensions=_extensions(request),
                     skill=options.package if request.options.get("skill") else "",
+                    personas=_personas(request),
+                    default_persona=str(request.options.get("default_persona") or ""),
                 ),
             ),
             *_skill_files(request, root, tree.program.kebab, options.distribution),
@@ -123,6 +125,27 @@ def _skill_files(
     ):
         text = text.replace("{{" + key + "}}", value)
     return (GeneratedFile(f"{root}/skill/SKILL.md", text),)
+
+
+def _personas(request: GenerationRequest) -> dict[str, dict[str, object]] | None:
+    """``cli.personas`` as the pipeline resolved it: name to description and operations."""
+    value = request.options.get("personas")
+    if not value:
+        return None
+    if not isinstance(value, dict) or not all(
+        isinstance(spec, dict)
+        and isinstance(spec.get("description"), str)
+        and isinstance(spec.get("operations"), list | tuple)
+        for spec in value.values()
+    ):
+        raise PluginError("personas must map names to {description, operations}")
+    return {
+        str(name): {
+            "description": spec["description"],
+            "operations": tuple(sorted(str(o) for o in spec["operations"])),
+        }
+        for name, spec in value.items()
+    }
 
 
 def _extensions(request: GenerationRequest) -> tuple[str, ...]:
@@ -334,6 +357,8 @@ def render_cli(
     protocols: bool = False,
     extensions: tuple[str, ...] = (),
     skill: str = "",
+    personas: dict[str, dict[str, object]] | None = None,
+    default_persona: str = "",
 ) -> str:
     """Render the argparse module.
 
@@ -355,6 +380,8 @@ def render_cli(
         + (", protocols=_protocols" if protocols else "")
         + (f", extensions={extensions!r}" if extensions else "")
         + (f", skill={skill!r}" if skill else "")
+        + (f", personas={personas!r}" if personas else "")
+        + (f", default_persona={default_persona!r}" if default_persona else "")
         + ")"
     )
     head = [

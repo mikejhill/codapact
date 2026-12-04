@@ -70,21 +70,178 @@ def subcommands(
     )
 
 
-def leaves(parser: argparse.ArgumentParser, words: tuple[str, ...] = ()) -> Iterator[Leaf]:
-    """Yield every command below ``parser`` that runs a generated handler."""
+def leaves(
+    parser: argparse.ArgumentParser, words: tuple[str, ...] = (), *, hidden: bool = False
+) -> Iterator[Leaf]:
+    """Yield every command below ``parser`` that runs a generated handler.
+
+    Commands the active persona hides are left out unless ``hidden``.
+    """
     action = subcommands(parser)
     if action is None:
         return
-    helps = {choice.dest: str(choice.help or "") for choice in action._choices_actions}
+    helps = {
+        **getattr(action, _HIDDEN, {}),
+        **{choice.dest: str(choice.help or "") for choice in action._choices_actions},
+    }
+    skip = set() if hidden else hidden_names(action)
     for name, child in action.choices.items():
+        if name in skip:
+            continue
         here = (*words, name)
         if subcommands(child) is not None:
-            yield from leaves(child, here)
+            yield from leaves(child, here, hidden=hidden)
         elif child.get_default("handler") is not None:
             yield Leaf(here, child, helps.get(name, ""))
 
 
+_HIDDEN = "_codapact_hidden"
+
+
+def group_title(action: argparse._SubParsersAction[Any]) -> str:
+    """A group's one-line summary from the names it shows (as the generator writes it)."""
+    hidden = hidden_names(action)
+    visible = [n for n in action.choices if n not in hidden]
+    names = sorted(n for n in visible if subcommands(action.choices[n]) is None)
+    names += sorted(f"{n} …" for n in visible if subcommands(action.choices[n]) is not None)
+    if len(names) <= 4:
+        return ", ".join(names)
+    return f"{', '.join(names[:3])}, … ({len(names)} commands)"
+
+
+def hidden_names(action: argparse._SubParsersAction[Any]) -> set[str]:
+    """Names under ``action`` that the active persona hides (they still run)."""
+    return set(getattr(action, _HIDDEN, ()))
+
+
+def is_hidden(parser: argparse.ArgumentParser, words: Sequence[str]) -> bool:
+    """Whether the command ``words`` (after the program) starts with a hidden name."""
+    here = parser
+    for word in words:
+        action = subcommands(here)
+        if action is None or word not in action.choices:
+            return False
+        if word in hidden_names(action):
+            return True
+        here = action.choices[word]
+    return False
+
+
+def apply_persona(parser: argparse.ArgumentParser, operations: set[str]) -> tuple[int, int]:
+    """Hide every generated command whose operation is not in ``operations``.
+
+    Hidden commands leave help, ``describe`` and completion but keep parsing, so a
+    persona trims what is shown without blocking anything. A group is hidden when it
+    shows no command. Returns how many commands are shown, and how many exist.
+    """
+    action = subcommands(parser)
+    if action is None:
+        return 0, 0
+    shown = total = 0
+    hide: set[str] = set()
+    titles: dict[str, str] = {}
+    for name, child in action.choices.items():
+        inner = subcommands(child)
+        if inner is not None:
+            here, count = apply_persona(child, operations)
+            if count and not here:
+                hide.add(name)
+            elif hidden_names(inner):
+                titles[name] = group_title(inner)
+        elif child.get_default("handler") is not None:
+            meta = child.get_default("meta") or {}
+            here, count = int(meta.get("operation") in operations), 1
+            if not here:
+                hide.add(name)
+        else:
+            continue
+        shown += here
+        total += count
+    for choice in action._choices_actions:
+        if choice.dest in titles:
+            choice.help = titles[choice.dest]
+    if hide:
+        # Keep the hidden commands' summaries for describe COMMAND.
+        kept = getattr(action, _HIDDEN, {})
+        kept.update({a.dest: str(a.help or "") for a in action._choices_actions if a.dest in hide})
+        setattr(action, _HIDDEN, kept)
+        action._choices_actions = [a for a in action._choices_actions if a.dest not in hide]
+    return shown, total
+
+
 # ---------------------------------------------------------------- describe
+
+
+def resolve_option(
+    parser: argparse.ArgumentParser, word: str
+) -> tuple[argparse.Action | None, str | None]:
+    """Return the action ``word`` names on ``parser``, as argparse resolves it, and any
+    value inside the word.
+
+    Unique long-option abbreviations count. A short-option cluster resolves to its
+    first value-taking option, whose value is the rest of the cluster (``-vojson``)
+    or, when nothing follows it, the next word (``-vo json``).
+    """
+    actions = parser._option_string_actions
+    if word in actions:
+        return actions[word], None
+    if not word.startswith("--"):
+        for index, char in enumerate(word[1:], start=2):
+            action = actions.get("-" + char)
+            if action is None:
+                return None, None
+            if action.nargs != 0:
+                return action, word[index:] or None
+        return actions.get("-" + word[-1]), None
+    if not parser.allow_abbrev:
+        return None, None
+    found = {actions[o] for o in actions if o.startswith(word) and o[1] == "-"}
+    return (found.pop() if len(found) == 1 else None), None
+
+
+_NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+def option_value(parser: argparse.ArgumentParser, words: Sequence[str], flag: str) -> str | None:
+    """The value ``words`` give the global option ``flag``, read the way argparse reads them.
+
+    Each word is matched against the options of the command it follows: an exact option
+    wins (a command's own ``--person``), then a unique abbreviation (``--pe``). A
+    command's API parameter spelled like the global (``--config`` after a command
+    whose parameter is ``config``) is that parameter, not the global.
+    """
+    target = parser._option_string_actions.get(flag)
+    if target is None:
+        return None
+    here, found, skip = parser, None, False
+    words = list(words)
+    for index, word in enumerate(words):
+        if skip:
+            skip = False
+            continue
+        if word == "--":
+            break
+        if not word.startswith("-") or word == "-":
+            sub = subcommands(here)
+            if sub is not None and word in sub.choices:
+                here = sub.choices[word]
+            continue
+        name, eq, value = word.partition("=")
+        action, inline = resolve_option(here, name)
+        if action is None or action.nargs == 0:
+            continue
+        if inline is not None:
+            value = word[len(name) - len(inline) :]  # the rest of the word, "=" included
+        elif not eq:
+            following = words[index + 1] if index + 1 < len(words) else ""
+            if following.startswith("-") and not _NEGATIVE_NUMBER.match(following):
+                following = ""  # argparse will not take an option as the value
+            else:
+                skip = True
+            value = following
+        if action.dest == target.dest:
+            found = value
+    return found
 
 
 def _type_name(action: argparse.Action) -> str:
@@ -248,6 +405,10 @@ def describe(
     """
     prefix = tuple(words)
     found = [leaf for leaf in leaves(parser) if leaf.words[: len(prefix)] == prefix]
+    if prefix and not found:
+        # Naming one command describes it even when the active persona hides it (a hidden
+        # group stays hidden: listing it would undo the persona).
+        found = [leaf for leaf in leaves(parser, hidden=True) if leaf.words == prefix]
     if prefix and not found:
         raise CodapactError(f"no command matches {' '.join(prefix)!r}")
     single = bool(prefix) and len(found) == 1 and found[0].words == prefix
@@ -426,7 +587,7 @@ def complete(parser: argparse.ArgumentParser, words: Sequence[str]) -> list[str]
         ]
     else:
         sub = subcommands(here)
-        candidates = list(sub.choices) if sub is not None else []
+        candidates = list(set(sub.choices) - hidden_names(sub)) if sub is not None else []
     return sorted({c for c in candidates if c.startswith(current)})
 
 

@@ -58,36 +58,51 @@ def derive_commands(
     program: str | None = None,
     env_prefix: str | None = None,
     diagnostics: Diagnostics | None = None,
+    reserved: frozenset[str] = frozenset(),
 ) -> CommandTree:
     """Build the command tree for ``surface``; ``api`` resolves type references only.
 
     Environment variables are named ``<env_prefix>_*``; the default is the program
-    name in upper snake case.
+    name in upper snake case. ``reserved`` names more global flags (kebab case) that an
+    operation's own flags must not take, such as ``persona`` when personas are defined.
     """
     diagnostics = diagnostics if diagnostics is not None else Diagnostics()
     name = Name.parse(program) if program else surface.name
+    taken = RESERVED_FLAGS | reserved
     return CommandTree(
-        name, _group(api, surface.root, (), diagnostics), env_prefix or name.screaming
+        name, _group(api, surface.root, (), diagnostics, taken), env_prefix or name.screaming
     )
 
 
 def _group(
-    api: Api, namespace: Namespace, path: tuple[Name, ...], diagnostics: Diagnostics
+    api: Api,
+    namespace: Namespace,
+    path: tuple[Name, ...],
+    diagnostics: Diagnostics,
+    taken: frozenset[str],
 ) -> Group:
     here = path + ((namespace.name,) if namespace.name is not None else ())
-    commands = tuple(_command(api, method, here, diagnostics) for method in namespace.methods)
-    groups = tuple(_group(api, child, here, diagnostics) for child in namespace.children)
+    commands = tuple(
+        _command(api, method, here, diagnostics, taken) for method in namespace.methods
+    )
+    groups = tuple(_group(api, child, here, diagnostics, taken) for child in namespace.children)
     return Group(namespace.name, commands, groups)
 
 
-def _command(api: Api, method: Method, path: tuple[Name, ...], diagnostics: Diagnostics) -> Command:
+def _command(
+    api: Api,
+    method: Method,
+    path: tuple[Name, ...],
+    diagnostics: Diagnostics,
+    taken: frozenset[str] = RESERVED_FLAGS,
+) -> Command:
     args = []
     destructive = _destructive(api, method)
-    taken = set(RESERVED_FLAGS)
+    blocked = set(taken)
     if method.paging is not None:
-        taken |= PAGING_FLAGS
+        blocked |= PAGING_FLAGS
     if destructive:
-        taken.add("yes")
+        blocked.add("yes")
     used: set[str] = set()
     shadows: list[str] = []
     positions = _path_positions(api, method)
@@ -96,9 +111,9 @@ def _command(api: Api, method: Method, path: tuple[Name, ...], diagnostics: Diag
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
         while (
-            flag.kebab in taken
+            flag.kebab in blocked
             or flag.kebab in used
-            or (negated and f"no-{flag.kebab}" in used | taken)
+            or (negated and f"no-{flag.kebab}" in used | blocked)
         ):
             flag = Name(("arg",) + flag.words)
         used.add(flag.kebab)
