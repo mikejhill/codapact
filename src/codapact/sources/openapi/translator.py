@@ -220,6 +220,7 @@ class _Translator:
         schemes = self.security_schemes(components)
         operations: list[m.Operation] = []
         used: set[str] = set()
+        found: list[tuple[m.Operation, str, str, str, bool]] = []
         skipped = 0
         for path, item in paths.items():
             if not isinstance(item, dict):
@@ -238,10 +239,31 @@ class _Translator:
                     operation = self.operation(path, method, item, item[method], where)
                 except Unsupported:
                     continue
-                if operation.name in used:
-                    raise ContractError(f"{where}: duplicate operation name {operation.name!r}")
-                used.add(operation.name)
-                operations.append(operation)
+                raw_id = item[method].get("operationId")
+                explicit = isinstance(raw_id, str) and bool(raw_id)
+                found.append((operation, method, path, where, explicit))
+        # Names the contract gives are reserved first, so repairing a duplicate (or a
+        # name derived from a path) never takes a name another operation owns.
+        reserved = {operation.name for operation, *_, explicit in found if explicit}
+        for operation, method, path, where, explicit in found:
+            taken = operation.name in used or (not explicit and operation.name in reserved)
+            if taken and not self.strict:
+                # A contract bug (one operationId on two paths): name the later one
+                # after its method and path, as if it had no operationId.
+                derived = base = _derive_operation_name(method, path)
+                number = 2
+                while derived in used or derived in reserved:
+                    derived, number = f"{base}_{number}", number + 1
+                self.diagnostics.warning(
+                    "openapi.duplicate-name",
+                    f"operation name {operation.name!r} is taken; named {derived!r}",
+                    where,
+                )
+                operation = dataclasses.replace(operation, name=derived)
+            if operation.name in used:
+                raise ContractError(f"{where}: duplicate operation name {operation.name!r}")
+            used.add(operation.name)
+            operations.append(operation)
         if not operations:
             self.diagnostics.warning("openapi.empty", "contract declares no supported operations")
         api = m.Api(
@@ -519,6 +541,15 @@ class _Translator:
                 return media, {"type": "string"}
             if media == "application/octet-stream":
                 return media, {"type": "string", "format": "binary"}
+        if "*/*" in content:
+            # Any media type: a schema with structure is JSON, anything else raw bytes.
+            schema = (content["*/*"] or {}).get("schema", {})
+            resolved = self.deref(schema, where) if isinstance(schema, dict) else schema
+            if resolved in ({}, True, None) or _is_binary(resolved):
+                return "application/octet-stream", {"type": "string", "format": "binary"}
+            if isinstance(resolved, dict) and resolved.get("type") == "string":
+                return "text/plain", {"type": "string"}
+            return "application/json", schema
         return None, None
 
     def pick_request_content(self, content: Any, where: str) -> tuple[str | None, Any]:

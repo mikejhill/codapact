@@ -112,17 +112,34 @@ def _report_unchanged(config: ProjectConfig, err: TextIO) -> None:
 
 
 def _sync(config: ProjectConfig, args: argparse.Namespace, out: TextIO) -> int:
-    result = sync(config, upstream=args.upstream, write=not args.check)
-    if result.written:
-        print(f"updated {result.local} from {result.upstream} ({result.describe()})", file=out)
+    if len(config.sources) > 1:
+        if args.upstream:
+            raise CodapactError("--from needs a project with one source; set sources[].upstream")
+        chosen = [s for s in config.sources if s.upstream]
+        if not chosen:
+            raise CodapactError("no upstream: set sources[].upstream on at least one source")
+    else:
+        chosen = [config.source]
+    regenerate = False
+    stale = False
+    for source in chosen:  # report each source as it is done, before a later one can fail
+        result = sync(config, upstream=args.upstream, write=not args.check, source=source)
+        label = f"{source.name}: " if source.name else ""
+        if result.written:
+            print(
+                f"{label}updated {result.local} from {result.upstream} ({result.describe()})",
+                file=out,
+            )
+            regenerate = True
+            continue
+        print(label + result.describe(), file=out)
+        for line in result.describe_outputs():
+            print(label + line, file=out)
+        regenerate = regenerate or bool(result.behind)
+        stale = stale or result.stale or bool(result.behind)
+    if regenerate:
         print("codapact: run 'codapact generate' to regenerate", file=out)
-        return 0
-    print(result.describe(), file=out)
-    for line in result.describe_outputs():
-        print(line, file=out)
-    if result.behind:
-        print("codapact: run 'codapact generate' to regenerate", file=out)
-    return EXIT_STALE if args.check and (result.stale or result.behind) else 0
+    return EXIT_STALE if args.check and stale else 0
 
 
 def main(

@@ -9,7 +9,10 @@ acquire → translate → validate → shape → surface → commands → genera
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,10 +22,12 @@ from codapact.commands.derive import derive_commands
 from codapact.commands.model import CommandTree
 from codapact.core.diagnostics import Diagnostics, Severity
 from codapact.core.errors import ConfigError, PluginError, expect
-from codapact.model.api import Api
+from codapact.core.naming import env_variable
+from codapact.model.api import Api, AuthKind
+from codapact.model.merge import Part, merge
 from codapact.model.validate import validate
 from codapact.pipeline import writer
-from codapact.pipeline.config import ProjectConfig, TargetConfig
+from codapact.pipeline.config import ProjectConfig, SourceConfig, TargetConfig
 from codapact.plugins.external import ExternalTarget
 from codapact.plugins.protocol import GeneratedFile, GenerationRequest, Target
 from codapact.plugins.registry import Registry
@@ -58,42 +63,82 @@ class Pipeline:
         self.fetcher = fetcher or Fetcher()
 
     def model(self, config: ProjectConfig, result: PipelineResult) -> Api | None:
-        """L0-L3: read, translate, validate, and shape the contract."""
-        source = self.registry.source(config.source.type)
-        limit = config.source.max_bytes
-        document = self.fetcher.fetch(config.source.location, base=config.base, max_bytes=limit)
+        """L0-L3: read, translate, validate, and shape the contract (or merge several)."""
+        if not config.merged:
+            api, content, companions = self._contract(config, config.source, config.shape, result)
+            result.source = source_metadata(config, content, companions)
+            return api
+        parts = []
+        listed = []
+        for source in config.sources:
+            api, content, companions = self._contract(config, source, source.shape, result)
+            listed.append({"name": source.name, **_source_entry(source, content, companions)})
+            if api is not None:
+                parts.append(Part(source.name, api, source.namespace))
+        result.source = {
+            "sources": listed,
+            # One digest over every contract, so "is this output current?" stays one check.
+            "sha256": hashlib.sha256(
+                json.dumps(listed, sort_keys=True).encode()  # documents included
+            ).hexdigest(),
+        }
+        if len(parts) != len(config.sources) or result.diagnostics.has_errors:
+            return None
+        merged = merge(parts, result.diagnostics, **config.api)
+        structural = validate(merged)
+        result.diagnostics.extend(structural)
+        if structural.has_errors:
+            return None
+        shaped = Shaper(self.registry.transforms.values()).apply(merged, config.shape)
+        result.diagnostics.extend(shaped.diagnostics)
+        result.shape_report.extend(shaped.report)
+        result.api = shaped.api
+        return shaped.api
+
+    def _contract(
+        self,
+        config: ProjectConfig,
+        source: SourceConfig,
+        shape: tuple[Any, ...],
+        result: PipelineResult,
+    ) -> tuple[Api | None, bytes, list[bytes]]:
+        """Read, translate, validate and shape one contract."""
+        reader = self.registry.source(source.type)
+        limit = source.max_bytes
+        document = self.fetcher.fetch(source.location, base=config.base, max_bytes=limit)
         companions = tuple(
-            self.fetcher.fetch(d, base=config.base, max_bytes=limit)
-            for d in config.source.documents
+            self.fetcher.fetch(d, base=config.base, max_bytes=limit) for d in source.documents
         )
-        result.source = source_metadata(config, document.content, [c.content for c in companions])
-        keep = selection(config.shape[0]["select"]) if _selects_first(config.shape) else None
-        translated = source.parse(
-            SourceInput(document, companions, config.source.options, keep=keep)
-        )
+        content, contents = document.content, [c.content for c in companions]
+        keep = selection(shape[0]["select"]) if _selects_first(shape) else None
+        translated = reader.parse(SourceInput(document, companions, source.options, keep=keep))
         result.diagnostics.extend(translated.diagnostics)
         if translated.api is None:
-            return None
+            return None, content, contents
         structural = validate(translated.api)
-        deferred = structural.has_errors and _selects_first(config.shape)
+        deferred = structural.has_errors and _selects_first(shape)
         if structural.has_errors and not deferred:
             result.diagnostics.extend(structural)
-            return None
+            return None, content, contents
         if not deferred:
             result.diagnostics.extend(structural)
-        shaped = Shaper(self.registry.transforms.values()).apply(translated.api, config.shape)
+        shaped = Shaper(self.registry.transforms.values()).apply(translated.api, shape)
         if deferred and shaped.api is not None:
             # The leading ``select`` decides what is generated: problems it removed do not
             # block generation, and problems it kept are re-reported by the shaper.
             count = len([d for d in structural if d.severity is Severity.ERROR])
+            where = f" in source {source.name!r}" if source.name else ""
             result.diagnostics.warning(
                 "model.outside-selection",
-                f"{count} model error(s) in parts removed by select were ignored",
+                f"{count} model error(s){where} in parts removed by select were ignored",
             )
         result.diagnostics.extend(shaped.diagnostics)
-        result.shape_report = shaped.report
-        result.api = shaped.api
-        return shaped.api
+        result.shape_report.extend(
+            {**entry, "source": source.name} if source.name else entry for entry in shaped.report
+        )
+        if not config.merged:
+            result.api = shaped.api
+        return shaped.api, content, contents
 
     def describe(self, config: ProjectConfig, result: PipelineResult) -> None:
         """L4/L5 descriptors: library surface and command tree."""
@@ -109,6 +154,7 @@ class Pipeline:
             program=str(program) if program else None,
             env_prefix=str(prefix) if prefix else None,
             diagnostics=result.diagnostics,
+            reserved=frozenset({"persona"}) if config.cli.get("personas") else frozenset(),
         )
 
     def target(self, target: TargetConfig, base: Path) -> Target:
@@ -154,6 +200,11 @@ class Pipeline:
                         options.setdefault(key, config.cli[key])
                 if _skill_enabled(config):
                     options.setdefault("skill", _skill_option(config))
+                personas, default = resolve_personas(config.cli, api)
+                if personas:
+                    options.setdefault("personas", personas)
+                    if default:
+                        options.setdefault("default_persona", default)
                 if config.e2e:
                     options.setdefault("e2e", dict(config.e2e))
             request = GenerationRequest(
@@ -197,17 +248,21 @@ def source_metadata(
     config: ProjectConfig, content: bytes, companions: list[bytes]
 ) -> dict[str, Any]:
     """Describe the contract an output was generated from, for the manifest."""
+    return _source_entry(config.source, content, companions)
+
+
+def _source_entry(source: SourceConfig, content: bytes, companions: list[bytes]) -> dict[str, Any]:
     metadata: dict[str, Any] = {
-        "type": config.source.type,
-        "location": config.source.location,
+        "type": source.type,
+        "location": source.location,
         "sha256": hashlib.sha256(content).hexdigest(),
     }
-    if config.source.upstream:
-        metadata["upstream"] = config.source.upstream
-    if config.source.documents:
+    if source.upstream:
+        metadata["upstream"] = source.upstream
+    if source.documents:
         metadata["documents"] = {
             name: hashlib.sha256(data).hexdigest()
-            for name, data in zip(config.source.documents, companions, strict=True)
+            for name, data in zip(source.documents, companions, strict=True)
         }
     return metadata
 
@@ -233,19 +288,15 @@ def _readme_context(
     config: ProjectConfig, result: PipelineResult, output: Path, package: Path
 ) -> dict[str, Any]:
     """What a README needs beyond the model: settings, the pinned source, credential docs."""
-    location = config.source.location
-    source: dict[str, Any] = {
-        "type": config.source.type,
-        "location": location,
-        "sha256": result.source.get("sha256", ""),
-        "upstream": config.source.upstream,
-        "contract": None,
-        "contract_path": None,
-    }
-    if not location.startswith(("https://", "http://")):
-        contract = config.base / location
-        source["contract"] = _relative(contract, output)
-        source["contract_path"] = _relative(contract, config.base)
+    source = _readme_source(config, config.source, result.source, output)
+    sources = (
+        [
+            {"name": src.name, **_readme_source(config, src, entry, output)}
+            for src, entry in zip(config.sources, result.source.get("sources", []), strict=True)
+        ]
+        if config.merged
+        else []
+    )
     auth = config.cli.get("auth") or {}
     docs = {
         str(name): str(spec["docs"])
@@ -260,11 +311,107 @@ def _readme_context(
     return {
         "settings": dict(config.readme),
         "source": source,
+        "sources": sources,
         "auth_docs": docs,
         "auth_fields": fields,
         "package_dir": _relative(package, output),
         "skill": _skill_enabled(config),
     }
+
+
+def _readme_source(
+    config: ProjectConfig, source: SourceConfig, entry: dict[str, Any], output: Path
+) -> dict[str, Any]:
+    """One contract as the README shows it: where it came from and its digest."""
+    location = source.location
+    described: dict[str, Any] = {
+        "type": source.type,
+        "location": location,
+        "sha256": entry.get("sha256", ""),
+        "upstream": source.upstream,
+        "contract": None,
+        "contract_path": None,
+    }
+    if not location.startswith(("https://", "http://")):
+        contract = config.base / location
+        described["contract"] = _relative(contract, output)
+        described["contract_path"] = _relative(contract, config.base)
+    return described
+
+
+PERSONA_KEYS = frozenset({"description", "include", "exclude"})
+_PERSONA_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+
+
+def resolve_personas(cli: Mapping[str, Any], api: Api) -> tuple[dict[str, dict[str, Any]], str]:
+    """Resolve ``cli.personas`` to the operations each persona shows.
+
+    ```yaml
+    cli:
+      default_persona: jira
+      personas:
+        jira:
+          description: Everyday issue work
+          include: [{namespace: "jira.issue*"}]
+          exclude: ["*_bulk_*"]
+    ```
+
+    Selectors are the ones ``select`` takes. A selector that matches nothing, a persona
+    that shows nothing, and the reserved name ``all`` are configuration errors.
+    """
+    raw = cli.get("personas")
+    default = cli.get("default_persona")
+    if raw is None:
+        if default is not None:
+            raise ConfigError("cli.default_persona needs cli.personas")
+        return {}, ""
+    # The variable auth reads (env_variable: PerSona is _PERSONA, not _PER_SONA); basic
+    # reads _USERNAME and _PASSWORD after it, custom schemes none.
+    clash = [
+        s.name
+        for s in api.auth_schemes
+        if s.kind not in (AuthKind.BASIC, AuthKind.CUSTOM)
+        and env_variable("X", s.name) == "X_PERSONA"
+    ]
+    if clash:
+        raise ConfigError(
+            f"auth scheme {clash[0]!r} reads <PREFIX>_PERSONA, which cli.personas uses; rename it"
+        )
+    if not isinstance(raw, Mapping) or not raw:
+        raise ConfigError("cli.personas must map persona names to settings")
+    resolved: dict[str, dict[str, Any]] = {}
+    for name, spec in raw.items():
+        where = f"cli.personas.{name}"
+        if not isinstance(name, str) or not _PERSONA_NAME.fullmatch(name):
+            raise ConfigError(f"{where}: names are lower kebab case, e.g. jira or service-desk")
+        if name == ALL_PERSONAS:
+            raise ConfigError(f"{where}: '{ALL_PERSONAS}' is reserved; it always shows everything")
+        if not isinstance(spec, Mapping) or set(spec) - PERSONA_KEYS:
+            raise ConfigError(f"{where} takes {', '.join(sorted(PERSONA_KEYS))}")
+        description = spec.get("description")
+        if not isinstance(description, str) or not description.strip():
+            raise ConfigError(f"{where}.description must be a non-empty string")
+        if not spec.get("include"):
+            raise ConfigError(f"{where}.include must list at least one selector")
+        selector = {"include": spec.get("include"), "exclude": spec.get("exclude", [])}
+        keep = selection(selector)
+        try:
+            for key in ("include", "exclude"):
+                for entry in selector[key]:
+                    if not any(selection({"include": [entry]})(op) for op in api.operations):
+                        raise ConfigError(f"{where}.{key}: {entry!r} matches no operation")
+            operations = sorted(op.name for op in api.operations if keep(op))
+        except ValueError as error:  # e.g. an unknown kind
+            raise ConfigError(f"{where}: {error}") from None
+        if not operations:
+            raise ConfigError(f"{where} shows no operation")
+        resolved[name] = {"description": " ".join(description.split()), "operations": operations}
+    if default is not None and default not in (*resolved, ALL_PERSONAS):
+        raise ConfigError(f"cli.default_persona {default!r} is not a persona")
+    return resolved, str(default or "")
+
+
+ALL_PERSONAS = "all"
 
 
 SKILL_KEYS = frozenset({"description", "api_name", "path"})

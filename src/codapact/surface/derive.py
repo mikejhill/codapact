@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -11,6 +12,7 @@ from codapact.core.diagnostics import Diagnostics
 from codapact.core.errors import ConfigError
 from codapact.core.naming import Name
 from codapact.model.api import Api, Operation, Pagination
+from codapact.model.merge import MERGED_NAMES
 from codapact.model.rewrite import unwrap
 from codapact.model.types import ListOf, Record, Ref, TypeExpr
 from codapact.surface.model import Method, Namespace, Paging, ParamSource, Surface, SurfaceParam
@@ -61,7 +63,10 @@ def derive_surface(
     for path in list(tree):
         for depth in range(len(path)):
             tree.setdefault(path[:depth], [])
-    return Surface(Name.parse(api.name or "api"), _namespace(api, (), tree, options, diagnostics))
+    display = _display_names(api)
+    return Surface(
+        Name.parse(api.name or "api"), _namespace(api, (), tree, options, diagnostics, display)
+    )
 
 
 def _namespace(
@@ -70,8 +75,9 @@ def _namespace(
     tree: dict[tuple[str, ...], list[Operation]],
     options: SurfaceOptions,
     diagnostics: Diagnostics,
+    display: Mapping[str, str] | None = None,
 ) -> Namespace:
-    methods = [_method(api, op, options, diagnostics) for op in tree.get(path, [])]
+    methods = [_method(api, op, options, diagnostics, display) for op in tree.get(path, [])]
     if options.conventional_names:
         methods = _unique(methods, [conventional(m.name) for m in methods])
     if options.trim_namespace and path:
@@ -90,7 +96,7 @@ def _namespace(
     return Namespace(
         Name.parse(path[-1]) if path else None,
         tuple(methods),
-        tuple(_namespace(api, child, tree, options, diagnostics) for child in children),
+        tuple(_namespace(api, child, tree, options, diagnostics, display) for child in children),
     )
 
 
@@ -117,6 +123,34 @@ def conventional(name: Name) -> Name:
         if noun_end > 1 and singular(last) != last:
             words[0] = "list"
     return Name(tuple(words))
+
+
+def merged_names(api: Api) -> dict[str, str]:
+    """Operations a merge renamed (``jira_get_user``) mapped to their source's name.
+
+    Methods keep the source's name: the namespace already says which source it is.
+    """
+    for key, value in api.extensions:
+        if key == MERGED_NAMES and isinstance(value, dict):
+            return {str(k): str(v) for k, v in value.items()}
+    return {}
+
+
+def _display_names(api: Api) -> dict[str, str]:
+    """Merged operations that get their source's name back as a method name.
+
+    Only where the namespace tells them apart: two sources sharing a namespace keep
+    the prefixed names the merge gave them.
+    """
+    merged = merged_names(api)
+    if not merged:
+        return {}
+    wanted = Counter((op.namespace, merged.get(op.name, op.name)) for op in api.operations)
+    return {
+        op.name: merged[op.name]
+        for op in api.operations
+        if op.name in merged and wanted[(op.namespace, merged[op.name])] == 1
+    }
 
 
 def _trim(methods: list[Method], namespace: Name) -> list[Method]:
@@ -190,7 +224,11 @@ def _unique(methods: list[Method], names: list[Name]) -> list[Method]:
 
 
 def _method(
-    api: Api, operation: Operation, options: SurfaceOptions, diagnostics: Diagnostics
+    api: Api,
+    operation: Operation,
+    options: SurfaceOptions,
+    diagnostics: Diagnostics,
+    display: Mapping[str, str] | None = None,
 ) -> Method:
     params: list[SurfaceParam] = []
     others = {p.name for p in operation.params}
@@ -246,7 +284,7 @@ def _method(
         if item is not None:
             paging = Paging(operation.pagination, item)
     return Method(
-        Name.parse(operation.name),
+        Name.parse((display or {}).get(operation.name, operation.name)),
         operation.name,
         tuple(params),
         operation.result,

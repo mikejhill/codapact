@@ -10,6 +10,7 @@ README then has no API source section, and ``readme.about`` says what it is.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -65,6 +66,9 @@ class ReadmeSettings:
     auth_fields: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     package_dir: str = "."
     skill: bool = False
+    contracts: tuple[Mapping[str, Any], ...] = ()
+    """Every contract of an API merged from several (name, type, location, contract,
+    contract_path, upstream, sha256); empty for one contract."""
 
     @classmethod
     def from_options(cls, options: Mapping[str, Any]) -> ReadmeSettings:
@@ -95,6 +99,7 @@ class ReadmeSettings:
             },
             package_dir=str(data.get("package_dir", ".")),
             skill=bool(data.get("skill")),
+            contracts=tuple(dict(c) for c in data.get("sources") or ()),
         )
 
 
@@ -182,7 +187,11 @@ def _badges(api: Api, info: Package, settings: ReadmeSettings, name: str, versio
             f"[![Python](https://img.shields.io/pypi/pyversions/{info.distribution})]({pypi})"
         )
     if _has_source(settings) and api.version:
-        target = settings.docs or settings.upstream
+        target = (
+            settings.docs
+            or settings.upstream
+            or next((c.get("upstream") for c in settings.contracts if c.get("upstream")), None)
+        )
         available["api"] = f"[![{name}]({_shield(name, api.version)})]({target})"
     return " ".join(available[b] for b in settings.badges if b in available) + "\n"
 
@@ -199,7 +208,9 @@ def _intro(info: Package, settings: ReadmeSettings, name: str) -> str:
 
 
 def _has_source(settings: ReadmeSettings) -> bool:
-    return bool(settings.docs or settings.upstream)
+    return bool(
+        settings.docs or settings.upstream or any(c.get("upstream") for c in settings.contracts)
+    )
 
 
 def _source(api: Api, settings: ReadmeSettings, name: str, version: str) -> str:
@@ -208,13 +219,30 @@ def _source(api: Api, settings: ReadmeSettings, name: str, version: str) -> str:
     rows = []
     if settings.docs:
         rows.append(("API", f"[{name}]({settings.docs})"))
-    contract = _contract_link(settings)
-    if settings.upstream:
-        contract += f", pinned copy of <{settings.upstream}>"
-    rows.append(("Contract", contract))
+    for contract_settings in settings.contracts or (None,):
+        if contract_settings is None:
+            one = settings
+            label = "Contract"
+        else:
+            one = dataclasses.replace(
+                settings,
+                source_type=str(contract_settings.get("type", "")),
+                location=str(contract_settings.get("location", "")),
+                contract=contract_settings.get("contract"),
+                contract_path=contract_settings.get("contract_path"),
+                upstream=contract_settings.get("upstream"),
+                sha256=str(contract_settings.get("sha256", "")),
+            )
+            label = f"Contract `{contract_settings.get('name', '')}`"
+        contract = _contract_link(one)
+        if one.upstream:
+            contract += f", pinned copy of <{one.upstream}>"
+        if settings.contracts and one.sha256:
+            contract += f", SHA-256 `{one.sha256}`"
+        rows.append((label, contract))
     if api.version:
         rows.append(("Version", f"`{api.version}`"))
-    if settings.sha256:
+    if settings.sha256 and not settings.contracts:
         rows.append(("SHA-256", f"`{settings.sha256}`"))
     rows.append(("Generator", f"[Codapact]({CODAPACT_URL}) `{version}`"))
     table = "".join(f"| {key} | {value} |\n" for key, value in rows)
@@ -306,7 +334,7 @@ def _development(info: Package, settings: ReadmeSettings, version: str) -> str:
     where = "this directory" if settings.package_dir == "." else f"`{settings.package_dir}/`"
     codapact = f"uvx codapact=={version}"
     lines = []
-    if settings.upstream:
+    if settings.upstream or any(c.get("upstream") for c in settings.contracts):
         lines.append(f"{codapact} sync --check   # has the provider published a new contract?")
         lines.append(f"{codapact} sync           # pull it into the pinned copy")
     lines.append(f"{codapact} generate       # run where codapact.yaml is")
