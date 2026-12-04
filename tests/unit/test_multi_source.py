@@ -555,6 +555,8 @@ def test_persona_precedence(generated: tuple[Path, Any], tmp_path: Path) -> None
     assert "persona:" not in out and "\n    wiki " in out
     code, _, err = _run(cli, "--persona", "nope", "personas")
     assert code == 2 and "unknown persona nope (from --persona)" in err
+    code, _, err = _run(cli, "--error-format", "json", "--persona", "nope", "personas")
+    assert code == 2 and json.loads(err)["error"]["type"] == "usage"
 
     runtime = dataclasses.replace(cli.RUNTIME, environ={}, default_persona="")
     assert runtime.active_personas([]) == (["all"], "default")

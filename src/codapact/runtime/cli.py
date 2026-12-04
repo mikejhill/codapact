@@ -1199,6 +1199,8 @@ class CliRuntime:
                 parser = build_parser()
             except ConfigError as error:  # a cli.extensions module that will not load
                 return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
+            # Now --error-format can be told apart from an API parameter of that name.
+            _error_format.set(self._error_mode(self._pre_scan(words, parser).error_format))
             try:
                 self._apply_persona(parser, words)
             except CodapactError as error:
