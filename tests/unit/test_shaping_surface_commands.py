@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from codapact.commands.derive import classify, derive_commands
@@ -175,6 +177,29 @@ def test_global_option_names_stay_and_are_shadowed() -> None:
     assert flags[0] == "output" and shadows == ("output",)
     flags, shadows = _flags({"list_pets.limit": "version"})
     assert flags[0] == "version" and shadows == ()
+
+
+def test_boolean_negation_does_not_collide() -> None:
+    from codapact.model import Primitive, ScalarKind
+
+    api = shape(
+        {"rename": {"params": {"list_pets.limit": "verbose", "list_pets.cursor": "no_verbose"}}}
+    ).api
+    op = api.operation("list_pets")
+    flag = Primitive(ScalarKind.BOOLEAN)
+    params = tuple(
+        dataclasses.replace(p, type=flag) if p.name == "verbose" else p for p in op.params
+    )
+    api = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(o, params=params) if o.name == "list_pets" else o
+            for o in api.operations
+        ),
+    )
+    tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
+    command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
+    assert [a.flag.kebab for a in command.args][:2] == ["verbose", "arg-no-verbose"]
 
 
 def test_reserved_flags_are_prefixed() -> None:

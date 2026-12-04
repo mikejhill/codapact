@@ -448,13 +448,18 @@ def command_examples(program: str, words: tuple[str, ...], command: Command) -> 
         if group and group[0] in by_flag:
             parts.append(f"{group[0]} {_example_value(by_flag[group[0]])}")
     minimal = " ".join((base, *parts))
+    # Where an API parameter takes --dry-run, the global goes before the command.
+    if "dry-run" in command.shadows:
+        preview = " ".join((program, "--dry-run", *words, *parts))
+    else:
+        preview = f"{minimal} --dry-run"
     found = [minimal]
     if command.paginated:
         found.append(f"{minimal} --all --max-items 100 -o jsonl")
     if command.destructive:
-        found = [f"{minimal} --dry-run", f"{minimal} --yes"]
+        found = [preview, f"{minimal} --yes"]
     elif not command.read_only:
-        found.append(f"{minimal} --dry-run")
+        found.append(preview)
     return found
 
 

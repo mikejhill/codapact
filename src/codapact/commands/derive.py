@@ -93,12 +93,19 @@ def _command(api: Api, method: Method, path: tuple[Name, ...], diagnostics: Diag
     positions = _path_positions(api, method)
     for param in method.params:
         flag = param.name
-        if flag.kebab in taken or flag.kebab in used:
+        kind, scalar, choices = classify(api, param.type)
+        negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
+        if (
+            flag.kebab in taken
+            or flag.kebab in used
+            or (negated and f"no-{flag.kebab}" in used | taken)
+        ):
             flag = Name(("arg",) + flag.words)
         used.add(flag.kebab)
+        if negated:
+            used.add(f"no-{flag.kebab}")
         if flag.kebab in GLOBAL_FLAGS:
             shadows.append(flag.kebab)
-        kind, scalar, choices = classify(api, param.type)
         position = (
             positions.get(param.source.param)
             if param.required

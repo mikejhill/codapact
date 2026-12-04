@@ -220,6 +220,7 @@ def test_pre_scan_ignores_a_shadowed_config_flag() -> None:
     assert scan(["--config", "s.json", "find", "--config", "x"], parser).config == "s.json"
     assert scan(["--config=s.json", "find"], parser).config == "s.json"
     assert scan(["--error-format", "json", "find"], parser).error_format == "json"
+    assert scan(["--timeout", "--error-format", "json", "find"], parser).error_format == "json"
     assert scan(["find", "--config", "s.json"]).config == "s.json"  # no parser: naive
 
 
@@ -407,3 +408,17 @@ def test_generated_cli_lets_api_parameters_shadow_globals(
     words = ["--query", "[0]", "list-pets", "--query", "5", "--config", "sold"]
     args = cli.RUNTIME.parse(parser, words)
     assert (args.query, args.p_query, args.p_config) == ("[0]", 5, ["sold"])
+
+
+def test_preview_example_puts_a_shadowed_dry_run_before_the_command() -> None:
+    from codapact.commands.model import Command
+    from codapact.core.naming import Name
+    from codapact.targets.python.cli import command_examples
+
+    command = Command(Name.parse("create"), (Name.parse("create"),), (), shadows=("dry-run",))
+    assert command_examples("acme", ("create",), command) == [
+        "acme create",
+        "acme --dry-run create",
+    ]
+    plain = Command(Name.parse("create"), (Name.parse("create"),), ())
+    assert command_examples("acme", ("create",), plain)[1] == "acme create --dry-run"

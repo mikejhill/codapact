@@ -971,7 +971,14 @@ class CliRuntime:
             if here is not None:
                 known = here._option_string_actions.get(flag)
                 dest = known.dest if known is not None else None
-                skip = known is not None and known.nargs != 0 and not eq
+                following = words[index + 1] if index + 1 < len(words) else ""
+                # Skip only a value argparse would take, not a following option.
+                skip = (
+                    known is not None
+                    and known.nargs != 0
+                    and not eq
+                    and not following.startswith("-")
+                )
             else:
                 dest = flag.removeprefix("--").replace("-", "_") if flag.startswith("--") else None
             if dest in found:

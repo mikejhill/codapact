@@ -359,7 +359,12 @@ class Fake(Suite):
     @override
     def invoke(self, argv: Any, environ: Any, stdin: str | None = None) -> Result:
         self.calls.append((list(argv), dict(environ), stdin))
-        answer = self.answers[argv[0] if argv[0] != "auth" else "auth"]
+        words = list(argv)
+        while words and words[0].startswith("--"):  # runner globals precede the command
+            flag = words.pop(0)
+            if flag in {"--output", "--response-validation"}:
+                words.pop(0)
+        answer = self.answers[words[0]]
         code, out, err = answer if isinstance(answer, tuple) else (0, json.dumps(answer), "")
         return Result(tuple(argv), code, out, err)
 
@@ -417,7 +422,7 @@ def test_dry_run_checks_method_path_and_placement(tmp_path: Path) -> None:
     fake = Fake({"pets": good})
     fake.run(Case("dry_run", "pets", case), tmp_path)
     argv, environ, _ = fake.calls[0]
-    assert argv[-3:] == ["--dry-run", "--output", "json"]
+    assert argv[:3] == ["--dry-run", "--output", "json"]
     assert environ["ZOO_LOGIN_USERNAME"] == selftest.PLACEHOLDER and "ZOO_SIG" not in environ
     basic = Fake({"pets": request("https://zoo.test/pets/1", {"Authorization": "Basic x"})})
     basic.run(Case("dry_run", "pets", {**case, "auth": ["login"]}), tmp_path)
@@ -467,7 +472,7 @@ def test_live_cases(tmp_path: Path) -> None:
     fake = Fake({"s": {"ok": True}, "auth": status}, live)
     fake.run(Case("smoke", "s", {"run": ["s"]}), tmp_path)
     fake.run(Case("smoke", "s", {"run": ["s"], "auth": [["token"]]}), tmp_path)
-    assert fake.calls[-1][0] == ["s", "--response-validation", "strict"]
+    assert fake.calls[-1][0] == ["--response-validation", "strict", "s"]
     with pytest.raises(Skip, match="needs credentials for key"):
         fake.run(Case("smoke", "s", {"run": ["s"], "auth": [["key"]]}), tmp_path)
     no_status = Fake({"s": {}, "auth": (3, "", "")}, live)
@@ -495,7 +500,7 @@ def test_scenarios(tmp_path: Path) -> None:
     fake.run(Case("scenario", "pets", scenario), tmp_path)
     argv, environ, stdin = fake.calls[-1]
     assert (
-        argv == ["pets", "--response-validation", "strict"]
+        argv == ["--response-validation", "strict", "pets"]
         and environ["X"] == "1"
         and stdin == "in"
     )
@@ -514,7 +519,7 @@ def test_scenarios(tmp_path: Path) -> None:
         tmp_path,
     )
     argv, environ, _ = anonymous.calls[-1]
-    assert "ZOO_TOKEN" not in environ and argv[-1] == "warn"
+    assert "ZOO_TOKEN" not in environ and argv[1] == "warn"
     for expect_fail, message in [
         ({"exit": 1}, "expected exit 1"),
         ({"stderr_contains": "zzz"}, "stderr lacks"),
