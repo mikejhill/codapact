@@ -241,7 +241,10 @@ class _Translator:
                 if operation.name in used and not self.strict:
                     # A contract bug (one operationId on two paths): name the later one
                     # after its method and path, as if it had no operationId.
-                    derived = _derive_operation_name(method, path)
+                    derived = base = _derive_operation_name(method, path)
+                    number = 2
+                    while derived in used:
+                        derived, number = f"{base}_{number}", number + 1
                     self.diagnostics.warning(
                         "openapi.duplicate-name",
                         f"operation name {operation.name!r} is taken; named {derived!r}",
@@ -535,6 +538,8 @@ class _Translator:
             resolved = self.deref(schema, where) if isinstance(schema, dict) else schema
             if resolved in ({}, True, None) or _is_binary(resolved):
                 return "application/octet-stream", {"type": "string", "format": "binary"}
+            if isinstance(resolved, dict) and resolved.get("type") == "string":
+                return "text/plain", {"type": "string"}
             return "application/json", schema
         return None, None
 

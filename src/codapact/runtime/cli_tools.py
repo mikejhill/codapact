@@ -100,7 +100,8 @@ _HIDDEN = "_codapact_hidden"
 
 def group_title(action: argparse._SubParsersAction[Any]) -> str:
     """A group's one-line summary from the names it shows (as the generator writes it)."""
-    visible = [n for n in action.choices if n not in hidden_names(action)]
+    hidden = hidden_names(action)
+    visible = [n for n in action.choices if n not in hidden]
     names = sorted(n for n in visible if subcommands(action.choices[n]) is None)
     names += sorted(f"{n} …" for n in visible if subcommands(action.choices[n]) is not None)
     if len(names) <= 4:
@@ -111,6 +112,19 @@ def group_title(action: argparse._SubParsersAction[Any]) -> str:
 def hidden_names(action: argparse._SubParsersAction[Any]) -> set[str]:
     """Names under ``action`` that the active persona hides (they still run)."""
     return set(getattr(action, _HIDDEN, ()))
+
+
+def is_hidden(parser: argparse.ArgumentParser, words: Sequence[str]) -> bool:
+    """Whether the command ``words`` (after the program) starts with a hidden name."""
+    here = parser
+    for word in words:
+        action = subcommands(here)
+        if action is None or word not in action.choices:
+            return False
+        if word in hidden_names(action):
+            return True
+        here = action.choices[word]
+    return False
 
 
 def apply_persona(parser: argparse.ArgumentParser, operations: set[str]) -> tuple[int, int]:
@@ -318,10 +332,9 @@ def describe(
     prefix = tuple(words)
     found = [leaf for leaf in leaves(parser) if leaf.words[: len(prefix)] == prefix]
     if prefix and not found:
-        # Naming a command or group describes it even when the active persona hides it.
-        found = [
-            leaf for leaf in leaves(parser, hidden=True) if leaf.words[: len(prefix)] == prefix
-        ]
+        # Naming one command describes it even when the active persona hides it (a hidden
+        # group stays hidden: listing it would undo the persona).
+        found = [leaf for leaf in leaves(parser, hidden=True) if leaf.words == prefix]
     if prefix and not found:
         raise CodapactError(f"no command matches {' '.join(prefix)!r}")
     single = bool(prefix) and len(found) == 1 and found[0].words == prefix

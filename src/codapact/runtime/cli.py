@@ -951,11 +951,15 @@ class CliRuntime:
         for index, word in enumerate(words):
             if word == "--":
                 break
+            name, eq, value = word.partition("=")
             for key in found:
                 flag = "--" + key.replace("_", "-")
-                if word.startswith(flag + "="):
-                    found[key] = word.split("=", 1)[1]
-                elif word == flag and index + 1 < len(words):
+                # argparse also takes an abbreviation such as --pers for --persona.
+                if name != flag and not (key == "persona" and _abbreviates(name, flag)):
+                    continue
+                if eq:
+                    found[key] = value
+                elif index + 1 < len(words):
                     found[key] = words[index + 1]
         return argparse.Namespace(**found)
 
@@ -1053,8 +1057,11 @@ class CliRuntime:
                 unknown = [n for n in names if n != ALL_PERSONAS and n not in self.personas]
                 if unknown:
                     choices = ", ".join([*self.personas, ALL_PERSONAS])
+                    # Only a flag's value is echoed: an environment variable or settings
+                    # entry may hold something else by mistake, a credential included.
+                    named = f" {', '.join(unknown)}" if where == "--persona" else ""
                     raise CodapactError(
-                        f"unknown persona {', '.join(unknown)} (from {where}); choose from "
+                        f"unknown persona{named} (from {where}); choose from "
                         f"{choices}, or run {self.program} personas"
                     )
                 if names:
@@ -1070,6 +1077,14 @@ class CliRuntime:
             return
         operations = {str(op) for name in names for op in self.personas[name].get("operations", ())}
         shown, total = cli_tools.apply_persona(parser, operations)
+        lead = f"  {self.program} "
+        parser.epilog = "\n".join(
+            line
+            for line in (parser.epilog or "").split("\n")
+            if not (
+                line.startswith(lead) and cli_tools.is_hidden(parser, line[len(lead) :].split())
+            )
+        )
         note = (
             f"persona: {','.join(names)} ({shown} of {total} commands shown). Hidden commands "
             f"still run. --persona {ALL_PERSONAS} shows every command; {self.program} personas "
@@ -1760,6 +1775,11 @@ class Trace:
         size = len(response.body)
         print(f"< {response.status} ({size} bytes, {elapsed:.0f} ms)", file=self.stream)
         return response
+
+
+def _abbreviates(word: str, flag: str) -> bool:
+    """Whether argparse reads ``word`` as ``flag`` (``--pers`` for ``--persona``)."""
+    return len(word) >= len("--pers") and flag.startswith(word)
 
 
 def _site_url(url: str) -> str:

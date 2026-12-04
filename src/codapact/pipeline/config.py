@@ -88,12 +88,12 @@ class ProjectConfig:
     e2e: Mapping[str, Any] = field(default_factory=dict)
     readme: Mapping[str, Any] = field(default_factory=dict)
     base: Path = field(default_factory=Path.cwd)
+    digest: str | None = None
+    """SHA-256 of the project file, when loaded from one (recorded in output manifests)."""
     sources: tuple[SourceConfig, ...] = ()
     """Every contract; ``(source,)`` for a one-contract project."""
     api: Mapping[str, Any] = field(default_factory=dict)
     """Name, version and docs of a merged API (``sources:`` only)."""
-    digest: str | None = None
-    """SHA-256 of the project file, when loaded from one (recorded in output manifests)."""
 
     @classmethod
     def load(cls, path: Path) -> ProjectConfig:
@@ -145,9 +145,19 @@ class ProjectConfig:
                 _source(raw, f"sources[{index}]", named=True)
                 for index, raw in enumerate(raw_sources)
             )
-            names = [s.name for s in sources]
-            if len(set(names)) != len(names):
-                raise ConfigError("sources: every source needs a distinct name")
+            for spelled in (lambda n: n, lambda n: Name.parse(n).snake):
+                names = [spelled(s.name) for s in sources]
+                if len(set(names)) != len(names):
+                    raise ConfigError(
+                        "sources: every source needs a distinct name (v2 and v-2 count as one)"
+                    )
+            upstreams: dict[str, str | None] = {}
+            for s in sources:
+                if s.location in upstreams and upstreams[s.location] != s.upstream:
+                    raise ConfigError(
+                        f"sources: {s.location} is listed twice with different upstreams"
+                    )
+                upstreams[s.location] = s.upstream
         api = _mapping(data.get("api", {}), "api")
         if set(api) - {"name", "version", "docs"} or not all(
             isinstance(v, str) and v.strip() for v in api.values()

@@ -125,9 +125,11 @@ def _generated_from(root: Path, name: str = "") -> str | None:
     source = manifest.get("source")
     if name:
         listed = source.get("sources") if isinstance(source, dict) else None
-        source = next(
-            (s for s in listed or () if isinstance(s, dict) and s.get("name") == name), None
-        )
+        if not isinstance(listed, list):
+            return None if not manifest else ""  # generated before this source was added
+        source = next((s for s in listed if isinstance(s, dict) and s.get("name") == name), None)
+        if source is None:
+            return ""  # the output has no trace of this source: behind
     digest = source.get("sha256") if isinstance(source, dict) else None
     return digest if isinstance(digest, str) else None
 

@@ -3,7 +3,8 @@
 Each part keeps its own operations and types under a source name:
 
 - operations move under a namespace named after the source (unless the part has none);
-- an operation name two parts share becomes ``<source>_<name>`` in each;
+- an operation name two parts share becomes ``<source>_<name>`` in each (recorded under
+  the ``MERGED_NAMES`` extension, so methods and commands keep the source's name);
 - a type name two parts define becomes ``<Source><Name>`` in each, references included;
 - auth schemes are united by name, and a name must mean the same scheme everywhere;
 - the first part's servers are the API's servers.
@@ -18,9 +19,13 @@ from dataclasses import dataclass
 
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
-from codapact.model.api import Api, AuthScheme, Operation
+from codapact.model.api import Api, AuthKind, AuthScheme, Operation
 from codapact.model.rewrite import rename_types
 from codapact.model.types import TypeDef
+from codapact.model.values import JsonValue
+
+MERGED_NAMES = "codapact.merged_names"
+"""``Api.extensions`` key: operation names the merge prefixed, mapped to the original."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +53,7 @@ def merge(
     type_counts = Counter(d.name for part in parts for d in part.api.types)
     operations: list[Operation] = []
     types: list[TypeDef] = []
+    renamed: dict[str, JsonValue] = {}
     for part in parts:
         api = part.api
         clashes = {d.name for d in api.types if type_counts[d.name] > 1}
@@ -58,11 +64,14 @@ def merge(
         prefix = Name.parse(part.name).snake
         for op in api.operations:
             unique = f"{prefix}_{op.name}" if op_counts[op.name] > 1 else op.name
+            if unique != op.name:
+                renamed[unique] = op.name
             namespace = (*part.namespace, *op.namespace)
             operations.append(dataclasses.replace(op, name=unique, namespace=namespace))
     first = parts[0].api
+    urls = [s.url for s in first.servers]
     for part in parts[1:]:
-        if part.api.servers and part.api.servers != first.servers:
+        if part.api.servers and [s.url for s in part.api.servers] != urls:
             diagnostics.warning(
                 "merge.servers",
                 f"source {part.name!r} has other servers than {parts[0].name!r}; its "
@@ -77,7 +86,10 @@ def merge(
         servers=first.servers,
         docs=docs or first.docs,
         source="; ".join(p.api.source for p in parts if p.api.source),
-        extensions=tuple(e for p in parts for e in p.api.extensions),
+        extensions=(
+            *(e for p in parts for e in p.api.extensions),
+            *(((MERGED_NAMES, renamed),) if renamed else ()),
+        ),
     )
 
 
@@ -88,10 +100,17 @@ def _schemes(parts: Sequence[Part], diagnostics: Diagnostics) -> tuple[AuthSchem
             seen = schemes.get(scheme.name)
             if seen is None:
                 schemes[scheme.name] = (part.name, scheme)
-            elif dataclasses.replace(seen[1], docs="") != dataclasses.replace(scheme, docs=""):
+            elif not _same_scheme(seen[1], scheme):
                 diagnostics.error(
                     "merge.auth",
                     f"auth scheme {scheme.name!r} differs between sources {seen[0]!r} and "
                     f"{part.name!r}; give one a different name or shape both alike with auth:",
                 )
     return tuple(scheme for _, scheme in schemes.values())
+
+
+def _same_scheme(one: AuthScheme, other: AuthScheme) -> bool:
+    """Equal schemes; docs only matter for custom schemes, where they are the identity."""
+    if one.kind is AuthKind.CUSTOM:
+        return one == other
+    return dataclasses.replace(one, docs="") == dataclasses.replace(other, docs="")

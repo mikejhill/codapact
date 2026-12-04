@@ -11,6 +11,7 @@ from codapact.core.diagnostics import Diagnostics
 from codapact.core.errors import ConfigError
 from codapact.core.naming import Name
 from codapact.model.api import Api, Operation, Pagination
+from codapact.model.merge import MERGED_NAMES
 from codapact.model.rewrite import unwrap
 from codapact.model.types import ListOf, Record, Ref, TypeExpr
 from codapact.surface.model import Method, Namespace, Paging, ParamSource, Surface, SurfaceParam
@@ -72,8 +73,6 @@ def _namespace(
     diagnostics: Diagnostics,
 ) -> Namespace:
     methods = [_method(api, op, options, diagnostics) for op in tree.get(path, [])]
-    if options.trim_namespace and len(path) > 1:
-        methods = _drop_root(methods, Name.parse(path[0]).words)
     if options.conventional_names:
         methods = _unique(methods, [conventional(m.name) for m in methods])
     if options.trim_namespace and path:
@@ -121,22 +120,15 @@ def conventional(name: Name) -> Name:
     return Name(tuple(words))
 
 
-def _drop_root(methods: list[Method], root: tuple[str, ...]) -> list[Method]:
-    """Drop a leading top-level namespace from method names below it.
+def merged_names(api: Api) -> dict[str, str]:
+    """Operations a merge renamed (``jira_get_user``) mapped to their source's name.
 
-    A merged API prefixes an operation name two sources share with the source name
-    (``jira_get_current_user`` in ``jira.myself``); the namespace already says it.
+    Methods keep the source's name: the namespace already says which source it is.
     """
-    size = len(root)
-    return _unique(
-        methods,
-        [
-            Name(m.name.words[size:])
-            if m.name.words[:size] == root and len(m.name.words) > size
-            else m.name
-            for m in methods
-        ],
-    )
+    for key, value in api.extensions:
+        if key == MERGED_NAMES and isinstance(value, dict):
+            return {str(k): str(v) for k, v in value.items()}
+    return {}
 
 
 def _trim(methods: list[Method], namespace: Name) -> list[Method]:
@@ -266,7 +258,7 @@ def _method(
         if item is not None:
             paging = Paging(operation.pagination, item)
     return Method(
-        Name.parse(operation.name),
+        Name.parse(merged_names(api).get(operation.name, operation.name)),
         operation.name,
         tuple(params),
         operation.result,

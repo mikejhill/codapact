@@ -9,6 +9,7 @@ acquire → translate → validate → shape → surface → commands → genera
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -21,6 +22,7 @@ from codapact.commands.derive import derive_commands
 from codapact.commands.model import CommandTree
 from codapact.core.diagnostics import Diagnostics, Severity
 from codapact.core.errors import ConfigError, PluginError, expect
+from codapact.core.naming import Name
 from codapact.model.api import Api
 from codapact.model.merge import Part, merge
 from codapact.model.validate import validate
@@ -76,7 +78,9 @@ class Pipeline:
         result.source = {
             "sources": listed,
             # One digest over every contract, so "is this output current?" stays one check.
-            "sha256": hashlib.sha256("".join(s["sha256"] for s in listed).encode()).hexdigest(),
+            "sha256": hashlib.sha256(
+                json.dumps(listed, sort_keys=True).encode()  # documents included
+            ).hexdigest(),
         }
         if len(parts) != len(config.sources) or result.diagnostics.has_errors:
             return None
@@ -150,6 +154,7 @@ class Pipeline:
             program=str(program) if program else None,
             env_prefix=str(prefix) if prefix else None,
             diagnostics=result.diagnostics,
+            reserved=frozenset({"persona"}) if config.cli.get("personas") else frozenset(),
         )
 
     def target(self, target: TargetConfig, base: Path) -> Target:
@@ -360,6 +365,11 @@ def resolve_personas(cli: Mapping[str, Any], api: Api) -> tuple[dict[str, dict[s
         if default is not None:
             raise ConfigError("cli.default_persona needs cli.personas")
         return {}, ""
+    clash = [s.name for s in api.auth_schemes if Name.parse(s.name).screaming == "PERSONA"]
+    if clash:
+        raise ConfigError(
+            f"auth scheme {clash[0]!r} reads <PREFIX>_PERSONA, which cli.personas uses; rename it"
+        )
     if not isinstance(raw, Mapping) or not raw:
         raise ConfigError("cli.personas must map persona names to settings")
     resolved: dict[str, dict[str, Any]] = {}
@@ -378,11 +388,14 @@ def resolve_personas(cli: Mapping[str, Any], api: Api) -> tuple[dict[str, dict[s
             raise ConfigError(f"{where}.include must list at least one selector")
         selector = {"include": spec.get("include"), "exclude": spec.get("exclude", [])}
         keep = selection(selector)
-        for key in ("include", "exclude"):
-            for entry in selector[key]:
-                if not any(selection({"include": [entry]})(op) for op in api.operations):
-                    raise ConfigError(f"{where}.{key}: {entry!r} matches no operation")
-        operations = sorted(op.name for op in api.operations if keep(op))
+        try:
+            for key in ("include", "exclude"):
+                for entry in selector[key]:
+                    if not any(selection({"include": [entry]})(op) for op in api.operations):
+                        raise ConfigError(f"{where}.{key}: {entry!r} matches no operation")
+            operations = sorted(op.name for op in api.operations if keep(op))
+        except ValueError as error:  # e.g. an unknown kind
+            raise ConfigError(f"{where}: {error}") from None
         if not operations:
             raise ConfigError(f"{where} shows no operation")
         resolved[name] = {"description": " ".join(description.split()), "operations": operations}

@@ -187,7 +187,11 @@ def _badges(api: Api, info: Package, settings: ReadmeSettings, name: str, versio
             f"[![Python](https://img.shields.io/pypi/pyversions/{info.distribution})]({pypi})"
         )
     if _has_source(settings) and api.version:
-        target = settings.docs or settings.upstream
+        target = (
+            settings.docs
+            or settings.upstream
+            or next((c.get("upstream") for c in settings.contracts if c.get("upstream")), None)
+        )
         available["api"] = f"[![{name}]({_shield(name, api.version)})]({target})"
     return " ".join(available[b] for b in settings.badges if b in available) + "\n"
 
@@ -330,7 +334,7 @@ def _development(info: Package, settings: ReadmeSettings, version: str) -> str:
     where = "this directory" if settings.package_dir == "." else f"`{settings.package_dir}/`"
     codapact = f"uvx codapact=={version}"
     lines = []
-    if settings.upstream:
+    if settings.upstream or any(c.get("upstream") for c in settings.contracts):
         lines.append(f"{codapact} sync --check   # has the provider published a new contract?")
         lines.append(f"{codapact} sync           # pull it into the pinned copy")
     lines.append(f"{codapact} generate       # run where codapact.yaml is")

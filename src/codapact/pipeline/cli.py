@@ -112,7 +112,7 @@ def _report_unchanged(config: ProjectConfig, err: TextIO) -> None:
 
 
 def _sync(config: ProjectConfig, args: argparse.Namespace, out: TextIO) -> int:
-    if config.merged:
+    if len(config.sources) > 1:
         if args.upstream:
             raise CodapactError("--from needs a project with one source; set sources[].upstream")
         chosen = [s for s in config.sources if s.upstream]
@@ -120,13 +120,10 @@ def _sync(config: ProjectConfig, args: argparse.Namespace, out: TextIO) -> int:
             raise CodapactError("no upstream: set sources[].upstream on at least one source")
     else:
         chosen = [config.source]
-    results = [
-        sync(config, upstream=args.upstream, write=not args.check, source=source)
-        for source in chosen
-    ]
     regenerate = False
     stale = False
-    for source, result in zip(chosen, results, strict=True):
+    for source in chosen:  # report each source as it is done, before a later one can fail
+        result = sync(config, upstream=args.upstream, write=not args.check, source=source)
         label = f"{source.name}: " if source.name else ""
         if result.written:
             print(
