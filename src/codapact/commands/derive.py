@@ -95,7 +95,7 @@ def _command(api: Api, method: Method, path: tuple[Name, ...], diagnostics: Diag
         flag = param.name
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
-        if (
+        while (
             flag.kebab in taken
             or flag.kebab in used
             or (negated and f"no-{flag.kebab}" in used | taken)

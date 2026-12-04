@@ -261,6 +261,15 @@ def _unknown_options() -> list[str]:
     return found
 
 
+def _option(parser: argparse.ArgumentParser, flag: str) -> argparse.Action | None:
+    """Return the action ``flag`` names on ``parser``, resolving a unique abbreviation."""
+    actions = parser._option_string_actions
+    if flag in actions or not flag.startswith("--") or not parser.allow_abbrev:
+        return actions.get(flag)
+    found = {actions[o] for o in actions if o.startswith(flag)}
+    return found.pop() if len(found) == 1 else None
+
+
 def selected(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argparse.ArgumentParser:
     """Return the innermost subcommand parser that ``args`` selected."""
     here = parser
@@ -969,7 +978,7 @@ class CliRuntime:
                 continue
             flag, eq, value = word.partition("=")
             if here is not None:
-                known = here._option_string_actions.get(flag)
+                known = _option(here, flag)
                 dest = known.dest if known is not None else None
                 following = words[index + 1] if index + 1 < len(words) else ""
                 # Skip only a value argparse would take, not a following option.

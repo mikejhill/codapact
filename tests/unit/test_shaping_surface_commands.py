@@ -183,7 +183,15 @@ def test_boolean_negation_does_not_collide() -> None:
     from codapact.model import Primitive, ScalarKind
 
     api = shape(
-        {"rename": {"params": {"list_pets.limit": "verbose", "list_pets.cursor": "no_verbose"}}}
+        {
+            "rename": {
+                "params": {
+                    "list_pets.limit": "verbose",
+                    "list_pets.cursor": "arg_no_verbose",
+                    "list_pets.status": "no_verbose",
+                }
+            }
+        }
     ).api
     op = api.operation("list_pets")
     flag = Primitive(ScalarKind.BOOLEAN)
@@ -199,7 +207,8 @@ def test_boolean_negation_does_not_collide() -> None:
     )
     tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
     command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
-    assert [a.flag.kebab for a in command.args][:2] == ["verbose", "arg-no-verbose"]
+    flags = [a.flag.kebab for a in command.args]
+    assert flags == ["verbose", "arg-no-verbose", "arg-arg-no-verbose"]
 
 
 def test_reserved_flags_are_prefixed() -> None:
