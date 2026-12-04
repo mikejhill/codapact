@@ -139,6 +139,16 @@ GLOBALS = {
         None,
         "_StoreAction",
     ),
+    ("--read-only",): (
+        "read_only",
+        "refuse every command that changes data (env ACME_READ_ONLY)",
+        None,
+        None,
+        SUPPRESS,
+        0,
+        None,
+        "_StoreTrueAction",
+    ),
     ("--allow-private",): (
         "allow_private",
         "allow plain HTTP and private hosts (env ACME_ALLOW_PRIVATE)",

@@ -22,11 +22,11 @@ from codapact.commands.derive import derive_commands
 from codapact.commands.model import CommandTree
 from codapact.core.diagnostics import Diagnostics, Severity
 from codapact.core.errors import ConfigError, PluginError, expect
-from codapact.core.naming import env_variable
-from codapact.model.api import Api, AuthKind
+from codapact.model.api import Api
 from codapact.model.merge import Part, merge
+from codapact.model.settings import check_setting_variables
 from codapact.model.validate import validate
-from codapact.pipeline import writer
+from codapact.pipeline import patch, writer
 from codapact.pipeline.config import ProjectConfig, SourceConfig, TargetConfig
 from codapact.plugins.external import ExternalTarget
 from codapact.plugins.protocol import GeneratedFile, GenerationRequest, Target
@@ -34,7 +34,7 @@ from codapact.plugins.registry import Registry
 from codapact.shaping.engine import Shaper
 from codapact.shaping.transforms import selection
 from codapact.sources.base import SourceInput
-from codapact.sources.loader import Fetcher
+from codapact.sources.loader import Fetcher, SourceDocument, parse_structured
 from codapact.surface.derive import SurfaceOptions, derive_surface
 from codapact.surface.model import Surface
 
@@ -110,6 +110,10 @@ class Pipeline:
             self.fetcher.fetch(d, base=config.base, max_bytes=limit) for d in source.documents
         )
         content, contents = document.content, [c.content for c in companions]
+        if source.patch:
+            where = f"sources[{source.name}].patch" if source.name else "source.patch"
+            patched = patch.apply(parse_structured(document), source.patch, where)
+            document = SourceDocument(document.uri, json.dumps(patched).encode())
         keep = selection(shape[0]["select"]) if _selects_first(shape) else None
         translated = reader.parse(SourceInput(document, companions, source.options, keep=keep))
         result.diagnostics.extend(translated.diagnostics)
@@ -195,7 +199,7 @@ class Pipeline:
                     "readme", _readme_context(config, result, target_config.output, package_output)
                 )
             if target.needs_commands:
-                for key in ("auth_plugin", "auth", "previous_programs", "extensions"):
+                for key in ("auth_plugin", "auth", "previous_programs", "extensions", "slim"):
                     if key in config.cli:
                         options.setdefault(key, config.cli[key])
                 if _skill_enabled(config):
@@ -365,18 +369,7 @@ def resolve_personas(cli: Mapping[str, Any], api: Api) -> tuple[dict[str, dict[s
         if default is not None:
             raise ConfigError("cli.default_persona needs cli.personas")
         return {}, ""
-    # The variable auth reads (env_variable: PerSona is _PERSONA, not _PER_SONA); basic
-    # reads _USERNAME and _PASSWORD after it, custom schemes none.
-    clash = [
-        s.name
-        for s in api.auth_schemes
-        if s.kind not in (AuthKind.BASIC, AuthKind.CUSTOM)
-        and env_variable("X", s.name) == "X_PERSONA"
-    ]
-    if clash:
-        raise ConfigError(
-            f"auth scheme {clash[0]!r} reads <PREFIX>_PERSONA, which cli.personas uses; rename it"
-        )
+    check_setting_variables(api, ("persona",), "cli.personas", cli.get("auth"))
     if not isinstance(raw, Mapping) or not raw:
         raise ConfigError("cli.personas must map persona names to settings")
     resolved: dict[str, dict[str, Any]] = {}

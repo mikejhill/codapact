@@ -38,6 +38,8 @@ GLOBAL_FLAGS = frozenset(
         "config",
         "allow-private",
         "response-validation",
+        "read-only",
+        "slim",
     }
 )
 """Global options an API parameter may shadow on its own command.

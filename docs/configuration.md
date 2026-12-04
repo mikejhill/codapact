@@ -19,6 +19,7 @@ source:
   upstream: https://api.example.com/openapi.yaml   # optional; remote copy `codapact sync` tracks
   documents: []              # companion documents, e.g. GraphQL operations
   options: {strict: true}
+  patch: []                  # optional; JSON Patch fixes to the contract (see below)
 shape:                       # ordered transforms; the model is re-validated after each
   - group: {by: tag}
   - paginate: {operations: [list_pets], next: next_cursor, items: items}
@@ -30,6 +31,7 @@ cli:
   auth_plugin: my_auth:provider   # optional; see Authentication
   auth: {sso: {client_id: petstore-cli, scopes: [read]}}
   skill: {description: "Manage pets ..."}   # optional; ship an agent skill (see Agent skill)
+  slim: [self, links]         # optional; boilerplate keys --slim drops from results
 readme:                      # optional; README of the Python package (see README)
   name: Petstore API
   docs: https://petstore.example.com/docs
@@ -53,6 +55,31 @@ manifest changes, so regenerating identical output leaves every file untouched.
 
 Targets that share an `output` directory share options. When `python-cli` shares the
 `python` directory, the library's `pyproject.toml` gains the CLI script entry.
+
+A generated file whose only change is CRLF line endings (Git's `core.autocrlf=true`, the
+Windows default) counts as unmodified, so `codapact generate` still overwrites it.
+
+### Fixing a contract (`patch:`)
+
+Provider contracts have bugs no shaping step reaches: a query parameter declared as an
+object, a response without a schema. `source.patch` (or `patch` on an entry of `sources:`) is
+a list of [JSON Patch](https://www.rfc-editor.org/rfc/rfc6902) operations applied to the parsed
+contract before translation, so the fix survives `codapact sync` replacing the pinned file:
+
+```yaml
+patch:
+  - op: test      # fails loudly once upstream changes what the fix assumes
+    path: /paths/~1board~1{boardId}~1sprint/get/parameters/3/name
+    value: state
+  - op: replace
+    path: /paths/~1board~1{boardId}~1sprint/get/parameters/3/schema
+    value: {type: string}
+```
+
+Operations are `add`, `remove`, `replace`, `move`, `copy`, and `test`. Paths are JSON Pointers
+(`~1` is `/`, `~0` is `~`, `-` appends to a list). A failing operation stops generation and
+names the source and the operation's index. Manifests record the contract as pinned, so
+`sync --check` compares the unpatched bytes with upstream.
 
 ## Sources
 
@@ -324,6 +351,8 @@ Precedence: flag, then environment, then settings file.
 | Credentials | none | `<PREFIX>_<SCHEME>`; basic uses `_USERNAME`/`_PASSWORD`; full chain under [Authentication](#authentication) | `auth_plugin`; secrets are never read from the file |
 | Option defaults | the option itself | none | `defaults: {plan_id: "…"}` (option names, `_` or `-`) |
 | Saved-login profile | `--profile NAME` | `<PREFIX>_PROFILE` | `profile`; otherwise the default from `auth use` ([Profiles](#profiles)) |
+| Read-only mode | `--read-only` | `<PREFIX>_READ_ONLY=1` | `read_only: true` |
+| Slim results | `--slim` (when `cli.slim` lists keys) | `<PREFIX>_SLIM=1` | `slim: true` |
 
 The settings file is `--config PATH` or `$XDG_CONFIG_HOME/<program>/config.json`.
 `<PREFIX>` is `cli.env_prefix` when set (upper snake case, e.g. `ACME`), else the program
@@ -395,6 +424,19 @@ command name, so a `version` parameter keeps `--version`.
 `tests/integration/test_cli_conformance.py` checks these conventions for every example
 contract (Petstore, Library, PokéAPI, YNAB, Countries), including a `--dry-run` of every
 command built from its own `describe` entry.
+
+Read-only mode refuses every command without the `read_only` trait (exit `2`, before any
+request); `--dry-run` still shows what it would send. Use it to keep an agent from changing
+data: personas only hide commands, they do not block them. It covers API commands; the local
+`auth` and `skill` commands are not API calls and keep working. Values are `1`/`true`/`yes`/`on`
+or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "off". An auth
+scheme whose variable would be `<PREFIX>_READ_ONLY` or `<PREFIX>_SLIM` is a generation error.
+
+`--slim` drops the keys listed in `cli.slim` from objects at any depth of the result (before
+`--query` and `--pick`), for APIs whose responses repeat links, avatars, and icons.
+
+`--allow-private` must be written in full: argparse would otherwise read `--all` before the
+command name, or on a command without paging, as `--allow-private`. Both are usage errors.
 
 Commands for HTTP `DELETE` operations, or operations named `delete_*`/`remove_*`/`destroy_*`/`purge_*`,
 ask for confirmation on a terminal and require `--yes` otherwise.

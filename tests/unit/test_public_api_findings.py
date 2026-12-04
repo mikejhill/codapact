@@ -732,7 +732,7 @@ def test_new_global_options_are_shadowable_flags() -> None:
 
     assert {"allow-private", "response-validation"} <= GLOBAL_FLAGS
     parser = argparse.ArgumentParser()
-    CliRuntime("acme", "ACME", {}).add_global_options(parser)
+    CliRuntime("acme", "ACME", {}, slim=("self",)).add_global_options(parser)
     plain = {
         s[2:]
         for a in parser._actions
