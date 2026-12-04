@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from codapact.core.errors import CodapactError
-from codapact.pipeline.config import ProjectConfig
+from codapact.pipeline.config import ProjectConfig, SourceConfig
 from codapact.pipeline.writer import read_manifest
 from codapact.sources.loader import Fetcher, SourceDocument, parse_structured
 
@@ -71,12 +71,14 @@ def sync(
     upstream: str | None = None,
     write: bool,
     fetcher: Fetcher | None = None,
+    source: SourceConfig | None = None,
 ) -> SyncResult:
     """Compare ``source.path`` with ``upstream`` (default ``source.upstream``).
 
+    ``source`` picks one of several ``sources`` (default: the first, or only, one).
     With ``write``, a stale or reformatted local copy is replaced by the upstream bytes.
     """
-    source = config.source
+    source = source or config.source
     url = upstream or source.upstream
     if not url:
         raise CodapactError("no upstream: set source.upstream or pass --from URL")
@@ -102,7 +104,11 @@ def sync(
     if written:
         _atomic(local, remote.content)
     digest = hashlib.sha256(local.read_bytes()).hexdigest() if local.is_file() else None
-    behind = tuple(root for root in _outputs(config) if _generated_from(root) not in (None, digest))
+    behind = tuple(
+        root
+        for root in _outputs(config)
+        if _generated_from(root, source.name) not in (None, digest)
+    )
     return SyncResult(state, local, url, old, new, added, removed, written, behind)
 
 
@@ -110,10 +116,18 @@ def _outputs(config: ProjectConfig) -> list[Path]:
     return list(dict.fromkeys(t.output for t in config.targets))
 
 
-def _generated_from(root: Path) -> str | None:
-    """The contract digest an output directory's manifest records, if any."""
+def _generated_from(root: Path, name: str = "") -> str | None:
+    """The digest an output directory's manifest records for a contract, if any.
+
+    ``name`` picks one contract of several (``sources:``).
+    """
     manifest = read_manifest(root) or {}
     source = manifest.get("source")
+    if name:
+        listed = source.get("sources") if isinstance(source, dict) else None
+        source = next(
+            (s for s in listed or () if isinstance(s, dict) and s.get("name") == name), None
+        )
     digest = source.get("sha256") if isinstance(source, dict) else None
     return digest if isinstance(digest, str) else None
 

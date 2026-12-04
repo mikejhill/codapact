@@ -72,6 +72,8 @@ def _namespace(
     diagnostics: Diagnostics,
 ) -> Namespace:
     methods = [_method(api, op, options, diagnostics) for op in tree.get(path, [])]
+    if options.trim_namespace and len(path) > 1:
+        methods = _drop_root(methods, Name.parse(path[0]).words)
     if options.conventional_names:
         methods = _unique(methods, [conventional(m.name) for m in methods])
     if options.trim_namespace and path:
@@ -117,6 +119,24 @@ def conventional(name: Name) -> Name:
         if noun_end > 1 and singular(last) != last:
             words[0] = "list"
     return Name(tuple(words))
+
+
+def _drop_root(methods: list[Method], root: tuple[str, ...]) -> list[Method]:
+    """Drop a leading top-level namespace from method names below it.
+
+    A merged API prefixes an operation name two sources share with the source name
+    (``jira_get_current_user`` in ``jira.myself``); the namespace already says it.
+    """
+    size = len(root)
+    return _unique(
+        methods,
+        [
+            Name(m.name.words[size:])
+            if m.name.words[:size] == root and len(m.name.words) > size
+            else m.name
+            for m in methods
+        ],
+    )
 
 
 def _trim(methods: list[Method], namespace: Name) -> list[Method]:

@@ -1,0 +1,632 @@
+"""``sources:``: several contracts merged into one API, and ``cli.personas``."""
+
+from __future__ import annotations
+
+import dataclasses
+import io
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any, cast, override
+
+import pytest
+
+from codapact.core.diagnostics import Diagnostics
+from codapact.core.errors import ConfigError
+from codapact.model.api import AuthKind, AuthScheme, Server
+from codapact.model.merge import Part, merge
+from codapact.pipeline.cli import main as codapact_main
+from codapact.pipeline.config import ProjectConfig
+from codapact.pipeline.defaults import default_registry
+from codapact.pipeline.pipeline import Pipeline, resolve_personas
+from codapact.pipeline.sync import sync
+from codapact.pipeline.writer import read_manifest
+from codapact.sources.loader import Fetcher, SourceDocument
+from tests.support import import_generated, openapi
+
+pytestmark = pytest.mark.unit
+
+BASIC = {"basic": {"type": "http", "scheme": "basic"}}
+
+
+def _get(op: str, tag: str, schema: str | None = None, **extra: Any) -> dict[str, Any]:
+    content = (
+        {"application/json": {"schema": {"$ref": f"#/components/schemas/{schema}"}}}
+        if schema
+        else {"application/json": {"schema": {"type": "object"}}}
+    )
+    return {
+        "get": {
+            "operationId": op,
+            "tags": [tag],
+            "responses": {"200": {"description": "ok", "content": content}},
+            **extra,
+        }
+    }
+
+
+ID = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}]
+
+TICKETS: dict[str, Any] = {
+    "openapi": "3.1.0",
+    "info": {"title": "Tickets", "version": "3"},
+    "servers": [{"url": "https://example.atlassian.net"}],
+    "components": {
+        "securitySchemes": BASIC,
+        "schemas": {
+            "User": {"type": "object", "properties": {"accountId": {"type": "string"}}},
+            "Ticket": {"type": "object", "properties": {"key": {"type": "string"}}},
+        },
+    },
+    "security": [{"basic": []}],
+    "paths": {
+        "/tickets": _get("listTickets", "Tickets", "Ticket"),
+        "/tickets/{id}": {
+            **_get("getTicket", "Tickets", "Ticket", parameters=ID),
+            "delete": {
+                "operationId": "deleteTicket",
+                "tags": ["Tickets"],
+                "parameters": ID,
+                "responses": {"204": {"description": "gone"}},
+            },
+        },
+        "/myself": _get("getCurrentUser", "Myself", "User"),
+    },
+}
+
+WIKI: dict[str, Any] = {
+    "openapi": "3.1.0",
+    "info": {"title": "Wiki", "version": "2"},
+    "servers": [{"url": "https://example.atlassian.net/wiki"}],
+    "components": {
+        "securitySchemes": BASIC,
+        "schemas": {
+            "User": {"type": "object", "properties": {"email": {"type": "string"}}},
+        },
+    },
+    "security": [{"basic": []}],
+    "paths": {
+        "/pages/{id}": _get("getPage", "Pages", parameters=ID),
+        "/user/current": _get("getCurrentUser", "Users", "User"),
+    },
+}
+
+PERSONAS = {
+    "tickets": {
+        "description": "Ticket work",
+        "include": [{"namespace": "tickets.*"}],
+        "exclude": [{"namespace": "tickets.tickets", "read_only": False}],
+    },
+    "wiki": {"description": "Pages", "include": [{"namespace": "wiki.*"}]},
+}
+
+
+def _write(tmp_path: Path) -> None:
+    (tmp_path / "tickets.json").write_text(json.dumps(TICKETS), encoding="utf-8")
+    (tmp_path / "wiki.json").write_text(json.dumps(WIKI), encoding="utf-8")
+
+
+def _data(**overrides: Any) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "version": 1,
+        "api": {"name": "Site"},
+        "sources": [
+            {
+                "name": "tickets",
+                "type": "openapi",
+                "path": "tickets.json",
+                "upstream": "https://example.com/tickets.json",
+                "shape": [{"group": {"by": "tag"}}],
+            },
+            {
+                "name": "wiki",
+                "type": "openapi",
+                "path": "wiki.json",
+                "upstream": "https://example.com/wiki.json",
+                "shape": [
+                    {"server": {"url": "https://example.atlassian.net", "prefix": "/wiki"}},
+                    {"group": {"by": "tag"}},
+                ],
+            },
+        ],
+        "cli": {"program": "site", "personas": PERSONAS, "default_persona": "tickets"},
+        "readme": {"name": "Site", "docs": "https://example.com/docs"},
+        "targets": [
+            {"name": "python", "output": "py", "options": {"package": "site_cli"}},
+            {"name": "python-cli", "output": "py"},
+            {"name": "python-readme", "output": "."},
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
+@pytest.fixture
+def generated(tmp_path: Path) -> tuple[Path, Any]:
+    _write(tmp_path)
+    config = ProjectConfig.from_data(_data(), base=tmp_path)
+    result = Pipeline(default_registry()).run(config)
+    assert not result.diagnostics.has_errors, [str(d) for d in result.diagnostics]
+    _, cli = import_generated(tmp_path / "py" / "src", "site_cli")
+    return tmp_path, cli
+
+
+def _run(cli: Any, *argv: str, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    runtime = dataclasses.replace(
+        cli.RUNTIME, environ={"XDG_CONFIG_HOME": "/nonexistent-codapact", **(env or {})}
+    )
+    cli.RUNTIME = runtime  # build_parser reads the module's RUNTIME
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        try:
+            code = runtime.main(
+                cli.build_parser, lambda o: cli.Client(**o), cli._api_model, list(argv),
+                stdout=out, stderr=err,
+            )  # fmt: skip
+        except SystemExit as exit_:  # --help
+            code = int(exit_.code or 0)
+    return code, out.getvalue(), err.getvalue()
+
+
+# ---------------------------------------------------------------- merge
+
+
+def test_merged_model_namespaces_prefixes_and_renames(generated: tuple[Path, Any]) -> None:
+    root, cli = generated
+    api = cli._api_model()
+    names = {op.name: op.namespace for op in api.operations}
+    assert names["tickets_get_current_user"] == ("tickets", "myself")
+    assert names["wiki_get_current_user"] == ("wiki", "users")
+    assert names["get_ticket"] == ("tickets", "tickets")
+    assert {"TicketsUser", "WikiUser", "Ticket"} <= {t.name for t in api.types}
+    assert api.name == "Site" and api.version == "tickets 3; wiki 2"
+    assert [s.url for s in api.servers] == ["https://example.atlassian.net"]
+    assert [s.name for s in api.auth_schemes] == ["basic"]
+    manifest = read_manifest(root / "py") or {}
+    listed = manifest["source"]["sources"]
+    assert [s["name"] for s in listed] == ["tickets", "wiki"]
+    assert len(manifest["source"]["sha256"]) == 64
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "Contract `tickets`" in readme and "Contract `wiki`" in readme
+    assert "pinned copy of <https://example.com/wiki.json>, SHA-256" in readme
+
+
+def test_commands_drop_the_source_prefix(generated: tuple[Path, Any]) -> None:
+    _, cli = generated
+    code, out, err = _run(
+        cli, "--persona", "all", "--base-url", "https://example.atlassian.net", "--dry-run",
+        "wiki", "users", "get",
+    )  # fmt: skip
+    assert code == 0, err
+    assert json.loads(out)["url"] == "https://example.atlassian.net/wiki/user/current"
+
+
+def test_merge_rules() -> None:
+    diagnostics = Diagnostics()
+    one = openapi(TICKETS).api
+    other = openapi(WIKI).api
+    assert one is not None and other is not None
+    other = dataclasses.replace(other, servers=(Server("https://elsewhere.example"),))
+    merged = merge(
+        [Part("a", one), Part("b", other, ("b",))],
+        diagnostics,
+        version="9",
+        docs="Both",
+    )
+    assert merged.version == "9" and merged.docs == "Both" and merged.name == "Tickets"
+    assert {op.namespace for op in merged.operations if op.name == "get_ticket"} == {()}
+    assert [d.code for d in diagnostics] == ["merge.servers"]
+
+    conflicting = dataclasses.replace(other, auth_schemes=(AuthScheme("basic", AuthKind.BEARER),))
+    diagnostics = Diagnostics()
+    merge([Part("a", one), Part("b", conflicting)], diagnostics)
+    assert [d.code for d in diagnostics if d.code.startswith("merge.auth")] == ["merge.auth"]
+    with pytest.raises(ValueError, match="at least one"):
+        merge([], Diagnostics())
+
+
+def test_a_source_that_fails_stops_the_merge(tmp_path: Path) -> None:
+    _write(tmp_path)
+    unsupported = {"get": {"responses": {"200": {"content": {"x/y": {}}}}}}
+    (tmp_path / "wiki.json").write_text(
+        json.dumps({**WIKI, "paths": {"/x": unsupported}}), encoding="utf-8"
+    )
+    data = _data()
+    data["sources"][1]["shape"] = []
+    result = Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    assert result.api is None or result.diagnostics.has_errors
+
+
+def test_merged_model_errors_stop_generation(tmp_path: Path) -> None:
+    _write(tmp_path)
+    data = _data()
+    data["sources"][1]["shape"] = [{"group": {"by": "tag"}}]  # same namespaces, other server
+    data["sources"][1]["namespace"] = ""
+    data["sources"][0]["namespace"] = ""
+    data["cli"] = {"program": "site"}
+    result = Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    assert "merge.servers" in {d.code for d in result.diagnostics}
+
+
+def test_a_selection_in_one_source_names_it(tmp_path: Path) -> None:
+    _write(tmp_path)
+    broken = json.loads(json.dumps(TICKETS))
+    broken["paths"]["/broken"] = {
+        "get": {
+            "operationId": "broken",
+            "responses": {
+                "200": {
+                    "description": "ok",
+                    "content": {"application/json": {"schema": {"$ref": "#/nope"}}},
+                }
+            },
+        }
+    }
+    (tmp_path / "tickets.json").write_text(json.dumps(broken), encoding="utf-8")
+    data = _data()
+    data["sources"][0]["shape"] = [{"select": {"exclude": ["broken"]}}, {"group": {"by": "tag"}}]
+    result = Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    messages = [d.message for d in result.diagnostics if d.code == "model.outside-selection"]
+    assert all("in source 'tickets'" in m for m in messages)
+
+
+def test_one_source_reports_its_shape_without_a_source_name(tmp_path: Path) -> None:
+    (tmp_path / "tickets.json").write_text(json.dumps(TICKETS), encoding="utf-8")
+    config = ProjectConfig.from_data(
+        {
+            "version": 1,
+            "source": {"type": "openapi", "path": "tickets.json"},
+            "shape": [{"group": {"by": "tag"}}],
+            "targets": [{"name": "python", "output": "py", "options": {"package": "t"}}],
+        },
+        base=tmp_path,
+    )
+    result = Pipeline(default_registry()).run(config, dry_run=True)
+    assert result.shape_report and "source" not in result.shape_report[0]
+    assert not config.merged and config.sources == (config.source,)
+
+
+# ---------------------------------------------------------------- config
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"source": {"type": "openapi", "path": "x"}}, "exactly one of 'source'"),
+        ({"sources": []}, "non-empty list"),
+        ({"api": {"title": "x"}}, "api takes name"),
+    ],
+)
+def test_sources_config_errors(change: dict[str, Any], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        ProjectConfig.from_data(_data(**change), base=Path())
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("name", "Tickets", "lower kebab case"),
+        ("namespace", 3, "namespace must be a string"),
+        ("shape", {}, "shape must be a list"),
+        ("bogus", 1, "unknown keys"),
+    ],
+)
+def test_source_entry_errors(key: str, value: Any, message: str) -> None:
+    data = _data()
+    data["sources"][0][key] = value
+    with pytest.raises(ConfigError, match=message):
+        ProjectConfig.from_data(data, base=Path())
+
+
+def test_source_names_are_distinct_and_api_needs_sources() -> None:
+    data = _data()
+    data["sources"][1]["name"] = "tickets"
+    with pytest.raises(ConfigError, match="distinct name"):
+        ProjectConfig.from_data(data, base=Path())
+    single = {k: v for k, v in _data().items() if k != "sources"}
+    single["source"] = {"type": "openapi", "path": "x"}
+    with pytest.raises(ConfigError, match="only applies with 'sources'"):
+        ProjectConfig.from_data(single, base=Path())
+    single.pop("api")
+    single["source"]["name"] = "x"
+    with pytest.raises(ConfigError, match="unknown keys"):
+        ProjectConfig.from_data(single, base=Path())
+
+
+def test_dotted_namespace() -> None:
+    data = _data()
+    data["sources"][1]["namespace"] = "docs.wiki"
+    config = ProjectConfig.from_data(data, base=Path())
+    assert config.sources[1].namespace == ("docs", "wiki")
+    assert config.merged
+
+
+# ---------------------------------------------------------------- sync
+
+
+class _Fetcher(Fetcher):
+    def __init__(self, remote: dict[str, bytes]) -> None:
+        super().__init__()
+        self.remote = remote
+
+    @override
+    def fetch(self, location: str, **kwargs: Any) -> SourceDocument:
+        if location in self.remote:
+            return SourceDocument(location, self.remote[location])
+        return super().fetch(location, **kwargs)
+
+
+def test_sync_checks_each_source(project_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = project_file.parent
+    config = ProjectConfig.from_data(_data(), base=root)
+    changed = json.dumps({**WIKI, "info": {"title": "Wiki", "version": "3"}}).encode()
+    fetcher = _Fetcher(
+        {
+            "https://example.com/tickets.json": (root / "tickets.json").read_bytes(),
+            "https://example.com/wiki.json": changed,
+        }
+    )
+    current = sync(config, write=False, fetcher=fetcher, source=config.sources[0])
+    assert current.describe().startswith("up to date") and not current.behind
+    stale = sync(config, write=True, fetcher=fetcher, source=config.sources[1])
+    assert stale.written and stale.behind == (root / "py", root)
+
+    import codapact.pipeline.cli as pipeline_cli
+
+    monkeypatch.setattr(
+        pipeline_cli, "sync", lambda config, **kw: sync(config, fetcher=fetcher, **kw)
+    )
+    out = io.StringIO()
+    code = codapact_main(["sync", "--check", "-c", str(root / "codapact.yaml")], out=out)
+    assert code == 3
+    lines = out.getvalue().splitlines()
+    assert lines[0].startswith("tickets: up to date") and lines[1].startswith("wiki: ")
+
+
+@pytest.fixture
+def project_file(generated: tuple[Path, Any]) -> Path:
+    import yaml
+
+    root, _ = generated
+    path = root / "codapact.yaml"
+    path.write_text(yaml.safe_dump(_data()), encoding="utf-8")
+    return path
+
+
+def test_sync_command_on_sources(project_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import codapact.pipeline.cli as pipeline_cli
+
+    root = project_file.parent
+    fetcher = _Fetcher(
+        {
+            "https://example.com/tickets.json": json.dumps({**TICKETS, "x": 1}).encode(),
+            "https://example.com/wiki.json": (root / "wiki.json").read_bytes(),
+        }
+    )
+    monkeypatch.setattr(
+        pipeline_cli, "sync", lambda config, **kw: sync(config, fetcher=fetcher, **kw)
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert codapact_main(["sync", "--check", "-c", str(project_file)], out=out, err=err) == 3
+    assert out.getvalue().startswith("tickets: out of date")
+    out = io.StringIO()
+    assert codapact_main(["sync", "-c", str(project_file)], out=out, err=err) == 0
+    assert "tickets: updated" in out.getvalue() and "regenerate" in out.getvalue()
+    err = io.StringIO()
+    code = codapact_main(["sync", "--from", "https://x.example", "-c", str(project_file)], err=err)
+    assert code == 1 and "--from needs a project with one source" in err.getvalue()
+
+    import yaml
+
+    data = _data()
+    for source in data["sources"]:
+        source.pop("upstream")
+    project_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    err = io.StringIO()
+    assert codapact_main(["sync", "-c", str(project_file)], err=err) == 1
+    assert "set sources[].upstream" in err.getvalue()
+
+
+# ---------------------------------------------------------------- personas: generation
+
+
+def test_personas_resolve_to_operations() -> None:
+    api = openapi(TICKETS).api
+    assert api is not None
+    resolved, default = resolve_personas(
+        {"personas": {"t": {"description": " Ticket\n work ", "include": ["*ticket*"]}}}, api
+    )
+    assert resolved == {
+        "t": {
+            "description": "Ticket work",
+            "operations": ["delete_ticket", "get_ticket", "list_tickets"],
+        }
+    }
+    assert default == ""
+    assert resolve_personas({}, api) == ({}, "")
+
+
+@pytest.mark.parametrize(
+    ("cli", "message"),
+    [
+        ({"default_persona": "x"}, "needs cli.personas"),
+        ({"personas": []}, "must map persona names"),
+        ({"personas": {"Bad": {}}}, "lower kebab case"),
+        ({"personas": {"all": {}}}, "reserved"),
+        ({"personas": {"x": {"other": 1}}}, "takes description"),
+        ({"personas": {"x": {"description": " "}}}, "non-empty string"),
+        ({"personas": {"x": {"description": "d"}}}, "at least one selector"),
+        ({"personas": {"x": {"description": "d", "include": ["nope"]}}}, "matches no operation"),
+        (
+            {"personas": {"x": {"description": "d", "include": ["*"], "exclude": ["*"]}}},
+            "shows no operation",
+        ),
+        (
+            {"personas": {"x": {"description": "d", "include": ["*"]}}, "default_persona": "y"},
+            "is not a persona",
+        ),
+    ],
+)
+def test_persona_config_errors(cli: dict[str, Any], message: str) -> None:
+    api = openapi(TICKETS).api
+    assert api is not None
+    with pytest.raises(ConfigError, match=message):
+        resolve_personas(cli, api)
+
+
+def test_cli_target_checks_resolved_personas() -> None:
+    from codapact.core.errors import PluginError
+    from codapact.plugins.protocol import GenerationRequest
+    from codapact.targets.python.cli import _personas
+
+    api = openapi(TICKETS).api
+    assert api is not None
+    request = GenerationRequest(
+        api=api, surface=cast(Any, None), commands=None, options={"personas": {"x": 1}}
+    )
+    with pytest.raises(PluginError, match="personas must map"):
+        _personas(request)
+
+
+# ---------------------------------------------------------------- personas: runtime
+
+
+def test_default_persona_hides_other_commands(generated: tuple[Path, Any]) -> None:
+    _, cli = generated
+    code, out, _ = _run(cli, "--help")
+    assert code == 0
+    assert "persona: tickets (3 of 6 commands shown)" in out
+    assert "\n    wiki " not in out and "\n    tickets " in out and "personas" in out
+    code, out, _ = _run(cli, "tickets", "--help")
+    assert "    tickets   get, list\n" in out  # delete is hidden: the title is rebuilt
+
+    _, out, _ = _run(cli, "__complete", "")
+    assert "wiki" not in out.split() and "tickets" in out.split()
+    _, out, _ = _run(cli, "describe", "--brief")
+    described = json.loads(out)
+    assert {c["command"] for c in described["commands"]} == {
+        "tickets myself get-current-user",
+        "tickets tickets get",
+        "tickets tickets list",
+    }
+    assert described["personas"]["active"] == ["tickets"]
+    assert described["personas"]["chosen_by"] == "default"
+    assert any("--persona NAME" in step for step in described["start"])
+    assert "SITE_PERSONA" in json.loads(_run(cli, "describe")[1])["environment"]
+
+
+def test_hidden_commands_still_run_and_describe(generated: tuple[Path, Any]) -> None:
+    _, cli = generated
+    base = ("--base-url", "https://example.atlassian.net", "--dry-run")
+    code, out, err = _run(cli, *base, "wiki", "pages", "get", "1")
+    assert code == 0, err
+    assert json.loads(out)["url"].endswith("/wiki/pages/1")
+    code, out, _ = _run(cli, "describe", "wiki", "pages", "get")
+    assert code == 0 and json.loads(out)["command"] == "wiki pages get"
+    code, out, _ = _run(cli, "describe", "tickets", "--brief")
+    assert {c["command"] for c in json.loads(out)} == {
+        "tickets myself get-current-user",
+        "tickets tickets get",
+        "tickets tickets list",
+    }
+
+
+def test_persona_precedence(generated: tuple[Path, Any], tmp_path: Path) -> None:
+    _, cli = generated
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"persona": "wiki"}), encoding="utf-8")
+
+    def active(*argv: str, env: dict[str, str] | None = None) -> tuple[list[str], str]:
+        _, out, _ = _run(cli, *argv, "personas", env=env)
+        data = json.loads(out)
+        return data["active"], data["chosen_by"]
+
+    assert active() == (["tickets"], "default")
+    assert active("--config", str(settings)) == (["wiki"], "settings file")
+    env = {"SITE_PERSONA": "tickets,wiki"}
+    assert active("--config", str(settings), env=env) == (["tickets", "wiki"], "SITE_PERSONA")
+    assert active("--persona", "all", env=env) == (["all"], "--persona")
+    code, out, _ = _run(cli, "--persona", "all", "--help")
+    assert "persona:" not in out and "\n    wiki " in out
+    code, _, err = _run(cli, "--persona", "nope", "personas")
+    assert code == 2 and "unknown persona nope (from --persona)" in err
+
+    runtime = dataclasses.replace(cli.RUNTIME, environ={}, default_persona="")
+    assert runtime.active_personas([]) == (["all"], "default")
+    runtime = dataclasses.replace(runtime, default_persona=",")
+    assert runtime.active_personas(["--config", "/nonexistent/x.json"]) == (["all"], "default")
+
+
+def test_personas_table(generated: tuple[Path, Any]) -> None:
+    _, cli = generated
+    code, out, _ = _run(cli, "personas", "-o", "table")
+    assert code == 0
+    assert out.splitlines()[0].split() == ["NAME", "DESCRIPTION", "COMMANDS", "ACTIVE"]
+    assert "active: tickets" in out
+
+
+def test_a_cli_without_personas(tmp_path: Path) -> None:
+    from codapact.runtime.cli import CliRuntime
+
+    runtime = CliRuntime(program="x", env_prefix="X", environ={})
+    assert runtime.active_personas() == (["all"], "none defined")
+
+
+# ---------------------------------------------------------------- contract quirks
+
+
+def test_lenient_mode_renames_a_reused_operation_id() -> None:
+    doc = json.loads(json.dumps(TICKETS))
+    doc["paths"]["/tickets/mine"] = _get("listTickets", "Tickets", "Ticket")
+    lenient = openapi(doc, strict=False)
+    assert lenient.api is not None
+    assert "get_tickets_mine" in {op.name for op in lenient.api.operations}
+    assert "openapi.duplicate-name" in {d.code for d in lenient.diagnostics}
+    strict = openapi(doc)
+    assert strict.api is None
+    assert any("duplicate operation name" in d.message for d in strict.diagnostics)
+
+
+def test_any_media_type_responses() -> None:
+    doc = json.loads(json.dumps(TICKETS))
+    doc["paths"]["/tickets"]["get"]["responses"]["200"]["content"] = {
+        "*/*": {"schema": {"$ref": "#/components/schemas/Ticket"}}
+    }
+    doc["paths"]["/myself"]["get"]["responses"]["200"]["content"] = {"*/*": {}}
+    api = openapi(doc).api
+    assert api is not None
+    from codapact.model.api import HttpBinding
+
+    media = {
+        op.name: next(r.media_type for r in b.responses if r.status == "200")
+        for op in api.operations
+        if (b := op.binding(HttpBinding)) is not None and op.name != "delete_ticket"
+    }
+    assert media["list_tickets"] == "application/json"
+    assert media["get_current_user"] == "application/octet-stream"
+
+
+def test_a_merge_that_breaks_the_model_stops(tmp_path: Path) -> None:
+    _write(tmp_path)
+    doc = json.loads(json.dumps(TICKETS))
+    doc["paths"]["/x"] = _get("ticketsGetCurrentUser", "Myself", "User")  # the merged name
+    (tmp_path / "tickets.json").write_text(json.dumps(doc), encoding="utf-8")
+    data = _data()
+    data["cli"] = {"program": "site"}
+    result = Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    assert result.api is None and result.diagnostics.has_errors
+
+
+def test_persona_helpers_on_plain_parsers() -> None:
+    import argparse
+
+    from codapact.runtime import cli_tools
+
+    assert cli_tools.apply_persona(argparse.ArgumentParser(), set()) == (0, 0)
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers()
+    for name in "abcdef":
+        commands.add_parser(name, help=name).set_defaults(handler=print, meta={"operation": name})
+    assert cli_tools.apply_persona(parser, set("abcde")) == (5, 6)
+    assert cli_tools.group_title(commands) == "a, b, c, … (5 commands)"
+    assert cli_tools.hidden_names(commands) == {"f"}

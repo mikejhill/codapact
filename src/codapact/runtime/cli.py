@@ -93,8 +93,10 @@ SETTINGS_KEYS = frozenset(
         "auth_plugin",
         "auth",
         "profile",
+        "persona",
     }
 )
+ALL_PERSONAS = "all"
 
 _error_format: ContextVar[str] = ContextVar("codapact_cli_error_format", default="text")
 _parse_state: ContextVar[tuple[argparse.ArgumentParser, tuple[str, ...]] | None] = ContextVar(
@@ -331,6 +333,12 @@ class CliRuntime:
     skill: str = ""
     """Package that ships an agent skill in ``skill/`` (``cli.skill``); enables the
     ``skill`` command. Empty when the CLI ships no skill."""
+    personas: Mapping[str, Mapping[str, Any]] | None = None
+    """Curated views of the commands (``cli.personas``): name to ``description`` and the
+    ``operations`` it shows. Commands outside the active personas are hidden, not removed."""
+    default_persona: str = ""
+    """Persona used when neither ``--persona``, the environment, nor the settings file
+    picks one (``cli.default_persona``); empty shows every command."""
 
     @staticmethod
     def secret_prompt(label: str) -> str:
@@ -515,6 +523,16 @@ class CliRuntime:
         group.add_argument(
             "--config", default=keep, metavar="FILE", help=text("settings file (default: XDG dir)")
         )
+        if self.personas:
+            group.add_argument(
+                "--persona",
+                default=keep,
+                metavar="NAME[,NAME]",
+                help=text(
+                    f"show only these personas' commands; {ALL_PERSONAS} shows every command "
+                    f"(env {e}_PERSONA; list: {self.program} personas)"
+                ),
+            )
         group.add_argument(
             "--allow-private",
             action="store_true",
@@ -607,6 +625,18 @@ class CliRuntime:
             sub.set_defaults(builtin="completion")
         if self.skill and "skill" not in taken:
             self._add_skill_commands(commands)
+        if self.personas and "personas" not in taken:
+            sub = commands.add_parser(
+                "personas",
+                help="list personas: curated views of the commands (choose with --persona)",
+                description="List the personas this CLI offers. Each shows the commands for "
+                "one kind of work and hides the rest from help, describe and completion; "
+                "hidden commands still run. Choose with --persona NAME[,NAME], "
+                f'{self.env_prefix}_PERSONA, or "persona" in the settings file; '
+                f"{ALL_PERSONAS} shows every command.",
+            )
+            self.add_global_options(sub, hidden=True)
+            sub.set_defaults(builtin="personas")
         if "auth" not in taken:
             cli_auth.add_auth_commands(
                 commands, self.program, lambda p: self.add_global_options(p, hidden=True)
@@ -916,7 +946,7 @@ class CliRuntime:
 
     def _pre_scan(self, argv: Sequence[str]) -> argparse.Namespace:
         """Find ``--config`` and ``--error-format`` without failing; the real parser validates."""
-        found: dict[str, str | None] = {"config": None, "error_format": None}
+        found: dict[str, str | None] = {"config": None, "error_format": None, "persona": None}
         words = list(argv)
         for index, word in enumerate(words):
             if word == "--":
@@ -997,6 +1027,77 @@ class CliRuntime:
             if (hasattr(args, dest) or dest in declared) and getattr(args, dest, None) is None:
                 setattr(args, dest, value)
 
+    # ------------------------------------------------------------ personas
+
+    def active_personas(self, words: Sequence[str] = ()) -> tuple[list[str], str]:
+        """Return the active persona names and where they were chosen.
+
+        ``--persona`` wins, then ``<PREFIX>_PERSONA``, the settings file's ``persona``,
+        and ``cli.default_persona``; with none of them every command shows.
+        """
+        if not self.personas:
+            return [ALL_PERSONAS], "none defined"
+        known = self._pre_scan(words)
+        try:
+            file_settings = self._file_settings(known.config)
+        except CodapactError:
+            file_settings = {}
+        for value, where in (
+            (known.persona, "--persona"),
+            (self.env.get(f"{self.env_prefix}_PERSONA"), f"{self.env_prefix}_PERSONA"),
+            (file_settings.get("persona"), "settings file"),
+            (self.default_persona, "default"),
+        ):
+            if value:
+                names = [n.strip() for n in str(value).split(",") if n.strip()]
+                unknown = [n for n in names if n != ALL_PERSONAS and n not in self.personas]
+                if unknown:
+                    choices = ", ".join([*self.personas, ALL_PERSONAS])
+                    raise CodapactError(
+                        f"unknown persona {', '.join(unknown)} (from {where}); choose from "
+                        f"{choices}, or run {self.program} personas"
+                    )
+                if names:
+                    return names, where
+        return [ALL_PERSONAS], "default"
+
+    def _apply_persona(self, parser: argparse.ArgumentParser, words: Sequence[str]) -> None:
+        """Hide commands outside the active personas and say so at the end of root help."""
+        if not self.personas:
+            return
+        names, _ = self.active_personas(words)
+        if ALL_PERSONAS in names:
+            return
+        operations = {str(op) for name in names for op in self.personas[name].get("operations", ())}
+        shown, total = cli_tools.apply_persona(parser, operations)
+        note = (
+            f"persona: {','.join(names)} ({shown} of {total} commands shown). Hidden commands "
+            f"still run. --persona {ALL_PERSONAS} shows every command; {self.program} personas "
+            "lists the others."
+        )
+        parser.epilog = f"{note}\n\n{parser.epilog}" if parser.epilog else note
+
+    def persona_summary(self, words: Sequence[str] = ()) -> dict[str, Any]:
+        """The personas and which are active, for ``personas`` and ``describe``."""
+        names, where = self.active_personas(words)
+        return {
+            "active": names,
+            "chosen_by": where,
+            "available": [
+                {
+                    "name": name,
+                    "description": str(spec.get("description", "")),
+                    "commands": len(spec.get("operations", ())),
+                    "active": name in names or ALL_PERSONAS in names,
+                }
+                for name, spec in (self.personas or {}).items()
+            ],
+            "usage": (
+                f"--persona NAME[,NAME] or {self.env_prefix}_PERSONA picks personas; "
+                f"{ALL_PERSONAS} shows every command. Commands outside them still run."
+            ),
+        }
+
     # ------------------------------------------------------------ execution
 
     def _report_mismatches(self, caught: list[warnings.WarningMessage], err: TextIO) -> None:
@@ -1032,12 +1133,17 @@ class CliRuntime:
                 parser = build_parser()
             except ConfigError as error:  # a cli.extensions module that will not load
                 return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
+            try:
+                self._apply_persona(parser, words)
+            except CodapactError as error:
+                return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
             if words[:1] == ["__complete"]:
                 for candidate in cli_tools.complete(parser, words[1:]):
                     print(candidate, file=out)
                 return EXIT_OK
             args = self.parse(parser, words)
             args.command_words = " ".join(selected(parser, args).prog.split()[1:])
+            args.argv_words = tuple(words)
             builtin = getattr(args, "builtin", None)
             if builtin is not None:
                 return self._builtin(builtin, args, parser, load_model, out, err)
@@ -1064,6 +1170,14 @@ class CliRuntime:
             if name == "skill":
                 return self._skill(args, out, err)
             fmt = self.output_format(args)
+            if name == "personas":
+                summary = self.persona_summary(getattr(args, "argv_words", ()))
+                if fmt == "table":
+                    render(summary["available"], fmt, out)
+                    out.write(f"\nactive: {','.join(summary['active'])}\n{summary['usage']}\n")
+                else:
+                    render(summary, fmt, out, compact=self.compact_json(args, out))
+                return EXIT_OK
             if name == "auth":
                 return self._auth(args, load_model(), fmt, out, err)
             if name == "describe":
@@ -1113,8 +1227,19 @@ class CliRuntime:
                 }
                 if api.auth_schemes:
                     header["auth"] = self._auth_summary(api)
+                if self.personas:
+                    header["personas"] = self.persona_summary(getattr(args, "argv_words", ()))
                 if getattr(args, "brief", False):
-                    keep = ("program", "version", "api", "usage", "start", "auth", "exit_codes")
+                    keep = (
+                        "program",
+                        "version",
+                        "api",
+                        "usage",
+                        "personas",
+                        "start",
+                        "auth",
+                        "exit_codes",
+                    )
                     header = {k: header[k] for k in (*keep, "notes") if k in header}
                 result = cli_tools.describe(
                     parser,
@@ -1232,6 +1357,12 @@ class CliRuntime:
                 f"read from. {p} auth status shows what is configured; "
                 f"{p} auth profiles lists saved accounts (choose one with --profile NAME)."
             )
+        if self.personas:
+            steps.append(
+                f"Pick the personas that fit the task ({p} personas lists them) and pass "
+                f"--persona NAME[,NAME] or set {self.env_prefix}_PERSONA; describe and help "
+                f"then show only their commands. --persona {ALL_PERSONAS} shows everything."
+            )
         steps += [
             (
                 f"{p} describe --brief lists command groups; find a command with "
@@ -1302,6 +1433,10 @@ class CliRuntime:
             f"{e}_JSON_STYLE": "auto (indent on a terminal), pretty, or compact",
             f"{e}_ERROR_FORMAT": "text or json",
         }
+        if self.personas:
+            found[f"{e}_PERSONA"] = (
+                f"personas whose commands show (comma-separated; {ALL_PERSONAS}: every command)"
+            )
         auth = EnvAuth(e, {})
         if api.auth_schemes:
             found[f"{e}_AUTH_PLUGIN"] = "package.module:factory returning an AuthProvider"

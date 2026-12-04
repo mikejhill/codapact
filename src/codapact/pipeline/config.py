@@ -12,7 +12,7 @@ shape:                     # ordered L3 transforms
   - group: {by: tag}
   - paginate: {operations: [list_pets], items: items, next: next_cursor}
 surface: {flatten_body: true, trim_namespace: true}
-cli: {program: petstore}
+cli: {program: petstore}   # also personas: curated command views (docs/configuration.md)
 readme:                    # README of the generated Python package / coda repository
   name: Petstore API
   docs: https://petstore.example.com/docs
@@ -25,6 +25,9 @@ targets:
   - {name: python-cli, output: out/python}
   - {plugin: [./my-plugin], output: out/custom}
 ```
+
+``sources:`` (a list of named sources, each with its own ``shape``) replaces ``source:``
+to merge several contracts into one API; see ``codapact.model.merge``.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from codapact.core.errors import ConfigError
+from codapact.core.naming import Name
 from codapact.sources.loader import Fetcher, parse_structured
 from codapact.targets.python.readme import BADGES as README_BADGES
 
@@ -54,6 +58,12 @@ class SourceConfig:
     options: Mapping[str, Any] = field(default_factory=dict)
     max_bytes: int | None = None
     upstream: str | None = None
+    name: str = ""
+    """Source name (``sources:`` only): the namespace and collision prefix of its parts."""
+    namespace: tuple[str, ...] = ()
+    """Namespace its operations move under when merged (default: the source name)."""
+    shape: tuple[Mapping[str, Any], ...] = ()
+    """Shaping steps applied to this contract alone, before the merge."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +88,10 @@ class ProjectConfig:
     e2e: Mapping[str, Any] = field(default_factory=dict)
     readme: Mapping[str, Any] = field(default_factory=dict)
     base: Path = field(default_factory=Path.cwd)
+    sources: tuple[SourceConfig, ...] = ()
+    """Every contract; ``(source,)`` for a one-contract project."""
+    api: Mapping[str, Any] = field(default_factory=dict)
+    """Name, version and docs of a merged API (``sources:`` only)."""
     digest: str | None = None
     """SHA-256 of the project file, when loaded from one (recorded in output manifests)."""
 
@@ -87,6 +101,16 @@ class ProjectConfig:
         document = Fetcher().fetch(str(path))
         config = cls.from_data(parse_structured(document), base=path.parent)
         return dataclasses.replace(config, digest=hashlib.sha256(document.content).hexdigest())
+
+    def __post_init__(self) -> None:
+        """A one-contract configuration built in code lists its source in ``sources``."""
+        if not self.sources:
+            object.__setattr__(self, "sources", (self.source,))
+
+    @property
+    def merged(self) -> bool:
+        """Whether the API is merged from several named contracts."""
+        return bool(self.sources[0].name)
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any], *, base: Path) -> ProjectConfig:
@@ -100,39 +124,35 @@ class ProjectConfig:
             "e2e",
             "readme",
             "targets",
+            "sources",
+            "api",
         }
         if unknown:
             raise ConfigError(f"unknown configuration keys {sorted(unknown)}")
         if data.get("version") != CONFIG_VERSION:
             raise ConfigError(f"configuration 'version' must be {CONFIG_VERSION}")
-        source = _mapping(data.get("source"), "source")
-        location = source.get("path") or source.get("url")
-        if not isinstance(source.get("type"), str) or not isinstance(location, str):
-            raise ConfigError("source needs 'type' and 'path' (or 'url')")
-        documents = source.get("documents", [])
-        if not isinstance(documents, list) or not all(isinstance(d, str) for d in documents):
-            raise ConfigError("source.documents must be a list of paths")
-        extra_source = set(source) - {
-            "type",
-            "path",
-            "url",
-            "documents",
-            "options",
-            "max_bytes",
-            "upstream",
-        }
-        if extra_source:
-            raise ConfigError(f"source: unknown keys {sorted(extra_source)}")
-        max_bytes = source.get("max_bytes")
-        if max_bytes is not None and (
-            not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0
+        if ("source" in data) == ("sources" in data):
+            raise ConfigError("set exactly one of 'source' (one contract) or 'sources' (several)")
+        if "source" in data:
+            sources = (_source(data["source"], "source", named=False),)
+            if "api" in data:
+                raise ConfigError("'api' (name, version, docs) only applies with 'sources'")
+        else:
+            raw_sources = data["sources"]
+            if not isinstance(raw_sources, list) or not raw_sources:
+                raise ConfigError("sources must be a non-empty list")
+            sources = tuple(
+                _source(raw, f"sources[{index}]", named=True)
+                for index, raw in enumerate(raw_sources)
+            )
+            names = [s.name for s in sources]
+            if len(set(names)) != len(names):
+                raise ConfigError("sources: every source needs a distinct name")
+        api = _mapping(data.get("api", {}), "api")
+        if set(api) - {"name", "version", "docs"} or not all(
+            isinstance(v, str) and v.strip() for v in api.values()
         ):
-            raise ConfigError("source.max_bytes must be a positive integer")
-        upstream = source.get("upstream")
-        if upstream is not None and (
-            not isinstance(upstream, str) or not upstream.startswith(("https://", "http://"))
-        ):
-            raise ConfigError("source.upstream must be an http(s) URL")
+            raise ConfigError("api takes name, version and docs (non-empty strings)")
         shape = data.get("shape", [])
         if not isinstance(shape, list):
             raise ConfigError("shape must be a list of steps")
@@ -171,14 +191,9 @@ class ProjectConfig:
         ):
             raise ConfigError("cli.env_prefix must be upper snake case, e.g. ACME or MY_TOOL")
         return cls(
-            source=SourceConfig(
-                type=source["type"],
-                location=location,
-                documents=tuple(documents),
-                options=_mapping(source.get("options", {}), "source.options"),
-                max_bytes=max_bytes,
-                upstream=upstream,
-            ),
+            source=sources[0],
+            sources=sources,
+            api=api,
             targets=tuple(targets),
             shape=tuple(shape),
             surface=_mapping(data.get("surface", {}), "surface"),
@@ -187,6 +202,56 @@ class ProjectConfig:
             readme=_readme(data.get("readme", {})),
             base=base,
         )
+
+
+_SOURCE_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+
+
+def _source(value: Any, where: str, *, named: bool) -> SourceConfig:
+    """Validate one ``source`` mapping (or one entry of ``sources``)."""
+    source = _mapping(value, where)
+    location = source.get("path") or source.get("url")
+    if not isinstance(source.get("type"), str) or not isinstance(location, str):
+        raise ConfigError(f"{where} needs 'type' and 'path' (or 'url')")
+    documents = source.get("documents", [])
+    if not isinstance(documents, list) or not all(isinstance(d, str) for d in documents):
+        raise ConfigError(f"{where}.documents must be a list of paths")
+    allowed = {"type", "path", "url", "documents", "options", "max_bytes", "upstream"}
+    if named:
+        allowed |= {"name", "namespace", "shape"}
+    extra = set(source) - allowed
+    if extra:
+        raise ConfigError(f"{where}: unknown keys {sorted(extra)}")
+    max_bytes = source.get("max_bytes")
+    if max_bytes is not None and (
+        not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0
+    ):
+        raise ConfigError(f"{where}.max_bytes must be a positive integer")
+    upstream = source.get("upstream")
+    if upstream is not None and (
+        not isinstance(upstream, str) or not upstream.startswith(("https://", "http://"))
+    ):
+        raise ConfigError(f"{where}.upstream must be an http(s) URL")
+    name = source.get("name", "")
+    if named and (not isinstance(name, str) or not _SOURCE_NAME.fullmatch(name)):
+        raise ConfigError(f"{where}.name must be lower kebab case, e.g. jira or service-desk")
+    namespace = source.get("namespace", name)
+    if not isinstance(namespace, str):
+        raise ConfigError(f"{where}.namespace must be a string ('' for none)")
+    shape = source.get("shape", [])
+    if not isinstance(shape, list):
+        raise ConfigError(f"{where}.shape must be a list of steps")
+    return SourceConfig(
+        type=source["type"],
+        location=location,
+        documents=tuple(documents),
+        options=_mapping(source.get("options", {}), f"{where}.options"),
+        max_bytes=max_bytes,
+        upstream=upstream,
+        name=name,
+        namespace=tuple(Name.parse(p).snake for p in namespace.split(".") if p),
+        shape=tuple(shape),
+    )
 
 
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")

@@ -70,18 +70,89 @@ def subcommands(
     )
 
 
-def leaves(parser: argparse.ArgumentParser, words: tuple[str, ...] = ()) -> Iterator[Leaf]:
-    """Yield every command below ``parser`` that runs a generated handler."""
+def leaves(
+    parser: argparse.ArgumentParser, words: tuple[str, ...] = (), *, hidden: bool = False
+) -> Iterator[Leaf]:
+    """Yield every command below ``parser`` that runs a generated handler.
+
+    Commands the active persona hides are left out unless ``hidden``.
+    """
     action = subcommands(parser)
     if action is None:
         return
-    helps = {choice.dest: str(choice.help or "") for choice in action._choices_actions}
+    helps = {
+        **getattr(action, _HIDDEN, {}),
+        **{choice.dest: str(choice.help or "") for choice in action._choices_actions},
+    }
+    skip = set() if hidden else hidden_names(action)
     for name, child in action.choices.items():
+        if name in skip:
+            continue
         here = (*words, name)
         if subcommands(child) is not None:
-            yield from leaves(child, here)
+            yield from leaves(child, here, hidden=hidden)
         elif child.get_default("handler") is not None:
             yield Leaf(here, child, helps.get(name, ""))
+
+
+_HIDDEN = "_codapact_hidden"
+
+
+def group_title(action: argparse._SubParsersAction[Any]) -> str:
+    """A group's one-line summary from the names it shows (as the generator writes it)."""
+    visible = [n for n in action.choices if n not in hidden_names(action)]
+    names = sorted(n for n in visible if subcommands(action.choices[n]) is None)
+    names += sorted(f"{n} …" for n in visible if subcommands(action.choices[n]) is not None)
+    if len(names) <= 4:
+        return ", ".join(names)
+    return f"{', '.join(names[:3])}, … ({len(names)} commands)"
+
+
+def hidden_names(action: argparse._SubParsersAction[Any]) -> set[str]:
+    """Names under ``action`` that the active persona hides (they still run)."""
+    return set(getattr(action, _HIDDEN, ()))
+
+
+def apply_persona(parser: argparse.ArgumentParser, operations: set[str]) -> tuple[int, int]:
+    """Hide every generated command whose operation is not in ``operations``.
+
+    Hidden commands leave help, ``describe`` and completion but keep parsing, so a
+    persona trims what is shown without blocking anything. A group is hidden when it
+    shows no command. Returns how many commands are shown, and how many exist.
+    """
+    action = subcommands(parser)
+    if action is None:
+        return 0, 0
+    shown = total = 0
+    hide: set[str] = set()
+    titles: dict[str, str] = {}
+    for name, child in action.choices.items():
+        inner = subcommands(child)
+        if inner is not None:
+            here, count = apply_persona(child, operations)
+            if count and not here:
+                hide.add(name)
+            elif hidden_names(inner):
+                titles[name] = group_title(inner)
+        elif child.get_default("handler") is not None:
+            meta = child.get_default("meta") or {}
+            here, count = int(meta.get("operation") in operations), 1
+            if not here:
+                hide.add(name)
+        else:
+            continue
+        shown += here
+        total += count
+    for choice in action._choices_actions:
+        if choice.dest in titles:
+            choice.help = titles[choice.dest]
+    if hide:
+        # Keep the hidden commands' summaries for describe COMMAND.
+        kept = getattr(action, _HIDDEN, {})
+        kept.update({a.dest: str(a.help or "") for a in action._choices_actions if a.dest in hide})
+        setattr(action, _HIDDEN, kept)
+        action._choices_actions = [a for a in action._choices_actions if a.dest not in hide]
+    return shown, total
 
 
 # ---------------------------------------------------------------- describe
@@ -246,6 +317,11 @@ def describe(
     """
     prefix = tuple(words)
     found = [leaf for leaf in leaves(parser) if leaf.words[: len(prefix)] == prefix]
+    if prefix and not found:
+        # Naming a command or group describes it even when the active persona hides it.
+        found = [
+            leaf for leaf in leaves(parser, hidden=True) if leaf.words[: len(prefix)] == prefix
+        ]
     if prefix and not found:
         raise CodapactError(f"no command matches {' '.join(prefix)!r}")
     single = bool(prefix) and len(found) == 1 and found[0].words == prefix
@@ -424,7 +500,7 @@ def complete(parser: argparse.ArgumentParser, words: Sequence[str]) -> list[str]
         ]
     else:
         sub = subcommands(here)
-        candidates = list(sub.choices) if sub is not None else []
+        candidates = list(set(sub.choices) - hidden_names(sub)) if sub is not None else []
     return sorted({c for c in candidates if c.startswith(current)})
 
 

@@ -238,6 +238,16 @@ class _Translator:
                     operation = self.operation(path, method, item, item[method], where)
                 except Unsupported:
                     continue
+                if operation.name in used and not self.strict:
+                    # A contract bug (one operationId on two paths): name the later one
+                    # after its method and path, as if it had no operationId.
+                    derived = _derive_operation_name(method, path)
+                    self.diagnostics.warning(
+                        "openapi.duplicate-name",
+                        f"operation name {operation.name!r} is taken; named {derived!r}",
+                        where,
+                    )
+                    operation = dataclasses.replace(operation, name=derived)
                 if operation.name in used:
                     raise ContractError(f"{where}: duplicate operation name {operation.name!r}")
                 used.add(operation.name)
@@ -519,6 +529,13 @@ class _Translator:
                 return media, {"type": "string"}
             if media == "application/octet-stream":
                 return media, {"type": "string", "format": "binary"}
+        if "*/*" in content:
+            # Any media type: a schema with structure is JSON, anything else raw bytes.
+            schema = (content["*/*"] or {}).get("schema", {})
+            resolved = self.deref(schema, where) if isinstance(schema, dict) else schema
+            if resolved in ({}, True, None) or _is_binary(resolved):
+                return "application/octet-stream", {"type": "string", "format": "binary"}
+            return "application/json", schema
         return None, None
 
     def pick_request_content(self, content: Any, where: str) -> tuple[str | None, Any]:
