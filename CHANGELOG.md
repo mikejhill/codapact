@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.20.0](https://github.com/mikejhill/codapact/compare/v0.19.1...v0.20.0) (2026-12-04)
+
+
+### Features
+
+* merge several contracts (sources:) and curate commands (cli.personas) ([#101](https://github.com/mikejhill/codapact/issues/101)) ([2d8b19d](https://github.com/mikejhill/codapact/commit/2d8b19d389638f4d093a283bfd59c827a2828a33))
+
 ## [0.19.1](https://github.com/mikejhill/codapact/compare/v0.19.0...v0.19.1) (2026-12-01)
 
 
