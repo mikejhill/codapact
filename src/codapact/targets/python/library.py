@@ -118,7 +118,8 @@ def _init(api: Api) -> str:
 
 def render_types(api: Api) -> str:
     """Render ``types.py``: TypedDicts for records, aliases for everything else."""
-    body = "\n".join(_definition(definition) for definition in api.types)
+    names = frozenset(type_name(d.name) for d in api.types)
+    body = "\n".join(_definition(definition, names) for definition in api.types)
     lines = [
         '"""Types generated from the semantic model. Do not edit."""\n',
         "# ruff: noqa: E501, UP013",
@@ -132,7 +133,16 @@ def render_types(api: Api) -> str:
     return "\n".join(lines)
 
 
-def _definition(definition: TypeDef) -> str:
+def _quoted(ann: str, names: frozenset[str]) -> str:
+    """Quote ``ann`` only when it names a generated type, which may come later in the file.
+
+    Unquoted, imports such as ``PathLike`` are visibly used, so code scanning does not
+    report them as unused.
+    """
+    return f'"{ann}"' if names.intersection(re.findall(r"\w+", ann)) else ann
+
+
+def _definition(definition: TypeDef, names: frozenset[str]) -> str:
     name = type_name(definition.name)
     docs = docstring(definition.docs, "")
     trailer = docs.rstrip() + "\n" if docs else ""
@@ -140,7 +150,8 @@ def _definition(definition: TypeDef) -> str:
         entries = []
         for f in definition.fields:
             ann = annotation(f.type)
-            ann = f'"{ann}"' if f.required else f'NotRequired["{ann}"]'
+            ann = _quoted(ann, names)
+            ann = ann if f.required else f"NotRequired[{ann}]"
             entries.append(f"    {f.name!r}: {ann},")
         body = "\n".join(entries)
         return f"{name} = TypedDict(\n    {name!r},\n    {{\n{body}\n    }},\n)\n" + trailer
