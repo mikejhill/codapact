@@ -94,6 +94,8 @@ SETTINGS_KEYS = frozenset(
         "auth",
         "profile",
         "persona",
+        "read_only",
+        "slim",
     }
 )
 ALL_PERSONAS = "all"
@@ -339,6 +341,9 @@ class CliRuntime:
     default_persona: str = ""
     """Persona used when neither ``--persona``, the environment, nor the settings file
     picks one (``cli.default_persona``); empty shows every command."""
+    slim: tuple[str, ...] = ()
+    """Boilerplate keys ``--slim`` drops from results at any depth (``cli.slim``): links,
+    avatars, icons. Empty leaves ``--slim`` without effect."""
 
     @staticmethod
     def secret_prompt(label: str) -> str:
@@ -551,6 +556,22 @@ class CliRuntime:
                 ),
             )
         option(
+            "--read-only",
+            action="store_true",
+            default=keep,
+            help=text(f"refuse every command that changes data (env {e}_READ_ONLY)"),
+        )
+        if self.slim:
+            option(
+                "--slim",
+                action="store_true",
+                default=keep,
+                help=text(
+                    f"drop boilerplate fields ({', '.join(self.slim[:4])}"
+                    f"{', ...' if len(self.slim) > 4 else ''}) from results (env {e}_SLIM)"
+                ),
+            )
+        option(
             "--allow-private",
             action="store_true",
             default=keep,
@@ -747,6 +768,25 @@ class CliRuntime:
         answer = input(f"Run {label}? [y/N] ")
         if answer.strip().lower() not in {"y", "yes"}:
             raise CodapactError("cancelled")
+
+    def _switch(self, args: argparse.Namespace, key: str) -> bool:
+        """An on/off setting: the flag, then ``<PREFIX>_<KEY>``, then the settings file."""
+        file_settings = self._file_settings(getattr(args, "config", None))
+        value, _ = self._setting(args, file_settings, key)
+        return value in (True, "1", "true", "yes", "on")
+
+    def _guard_read_only(self, args: argparse.Namespace) -> None:
+        """Refuse a command that changes data when read-only mode is on (dry runs pass)."""
+        meta = getattr(args, "meta", None) or {}
+        if meta.get("read_only", True) or getattr(args, "dry_run", False):
+            return
+        if self._switch(args, "read_only"):
+            words = getattr(args, "command_words", "") or meta.get("operation", "")
+            raise CodapactError(
+                f"{words} changes data and read-only mode is on (--read-only, "
+                f"{self.env_prefix}_READ_ONLY or read_only in the settings file); "
+                "--dry-run shows the request without sending it"
+            )
 
     def add_paging_options(self, parser: argparse.ArgumentParser) -> None:
         """Add options for paginated commands."""
@@ -1028,9 +1068,11 @@ class CliRuntime:
                 if action.required and action.dest in dests:
                     action.required = False
             args, extras = parser.parse_known_args(words)
+            command = selected(parser, args)
             if extras:
                 # Report leftovers against the command they were given to, not the root.
-                selected(parser, args).error(f"unrecognized arguments: {' '.join(extras)}")
+                command.error(f"unrecognized arguments: {' '.join(extras)}")
+            _no_abbreviated_switches(command, words)
             return args
         finally:
             _error_format.reset(mode)
@@ -1506,7 +1548,10 @@ class CliRuntime:
             f"{e}_OUTPUT": "default output format",
             f"{e}_JSON_STYLE": "auto (indent on a terminal), pretty, or compact",
             f"{e}_ERROR_FORMAT": "text or json",
+            f"{e}_READ_ONLY": "1 refuses every command that changes data",
         }
+        if self.slim:
+            found[f"{e}_SLIM"] = f"1 drops {', '.join(self.slim)} from results"
         if self.personas:
             found[f"{e}_PERSONA"] = (
                 f"personas whose commands show (comma-separated; {ALL_PERSONAS}: every command)"
@@ -1654,6 +1699,8 @@ class CliRuntime:
         try:
             self.apply_defaults(args)
             fmt = self.output_format(args)
+            self._guard_read_only(args)
+            slim = self.slim if self._switch(args, "slim") else ()
             client = make_client(self._client_options(args, err))
             query = getattr(args, "query", None)
             fields = getattr(args, "pick", None)
@@ -1670,7 +1717,7 @@ class CliRuntime:
                             if fmt == "jsonl" and not query:
                                 streamed = True
                                 for item in result:
-                                    value = pick(item, fields)
+                                    value = pick(drop_keys(item, slim), fields)
                                     out.write(json.dumps(value, ensure_ascii=False, default=str))
                                     out.write("\n")
                                     out.flush()
@@ -1683,6 +1730,7 @@ class CliRuntime:
                 self._report_mismatches(caught, err)
             if streamed:
                 return EXIT_OK
+            result = drop_keys(result, slim)
             if query:
                 result = select(result, query, strict=True)
             elif fields:
@@ -2080,6 +2128,41 @@ def _pick_target(value: Any, fields: str) -> Any:
             return value
         current = nested[0]
     return value
+
+
+GUARDED_SWITCHES = ("--allow-private",)
+"""Options argparse must not take abbreviated: ``--all`` on a command without paging
+would otherwise turn on ``--allow-private``."""
+
+
+def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[str]) -> None:
+    for word in words:
+        if word == "--":
+            return
+        name = word.partition("=")[0]
+        if not name.startswith("--") or name in parser._option_string_actions:
+            continue
+        for switch in GUARDED_SWITCHES:
+            if switch.startswith(name) and name != switch:
+                if switch.startswith("--all") and name == "--all":
+                    parser.error("--all: this command is not paginated")
+                parser.error(f"{name}: write {switch} in full")
+
+
+def drop_keys(value: Any, keys: Sequence[str]) -> Any:
+    """``value`` without ``keys`` in any object, at any depth (``--slim``)."""
+    if not keys:
+        return value
+    drop = frozenset(keys)
+
+    def walk(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {k: walk(v) for k, v in item.items() if k not in drop}
+        if isinstance(item, list):
+            return [walk(v) for v in item]
+        return item
+
+    return walk(value)
 
 
 def pick(value: Any, fields: str | None) -> Any:

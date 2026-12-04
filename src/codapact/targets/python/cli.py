@@ -64,6 +64,7 @@ class PythonCliTarget:
                     skill=options.package if request.options.get("skill") else "",
                     personas=_personas(request),
                     default_persona=str(request.options.get("default_persona") or ""),
+                    slim=_slim(request),
                 ),
             ),
             *_skill_files(request, root, tree.program.kebab, options.distribution),
@@ -193,6 +194,14 @@ def _previous_programs(request: GenerationRequest) -> tuple[str, ...]:
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name):
             raise PluginError(f"cli.previous_programs: invalid program name {name!r}")
     return names
+
+
+def _slim(request: GenerationRequest) -> tuple[str, ...]:
+    """``cli.slim``: boilerplate keys ``--slim`` drops from results (links, avatars)."""
+    raw = request.options.get("slim") or ()
+    if not isinstance(raw, list | tuple) or not all(isinstance(k, str) and k for k in raw):
+        raise PluginError("cli.slim must be a list of response keys, e.g. [self, avatarUrls]")
+    return tuple(dict.fromkeys(raw))
 
 
 def _auth_config(request: GenerationRequest) -> dict[str, dict[str, object]]:
@@ -359,6 +368,7 @@ def render_cli(
     skill: str = "",
     personas: dict[str, dict[str, object]] | None = None,
     default_persona: str = "",
+    slim: tuple[str, ...] = (),
 ) -> str:
     """Render the argparse module.
 
@@ -382,6 +392,7 @@ def render_cli(
         + (f", skill={skill!r}" if skill else "")
         + (f", personas={personas!r}" if personas else "")
         + (f", default_persona={default_persona!r}" if default_persona else "")
+        + (f", slim={slim!r}" if slim else "")
         + ")"
     )
     head = [

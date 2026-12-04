@@ -50,6 +50,19 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _lf(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n")
+
+
+def _pristine(current: bytes, digest: str | None) -> bool:
+    """Whether ``current`` is the generated file, perhaps checked out with CRLF endings.
+
+    Git's ``core.autocrlf=true`` (the Windows default) rewrites line endings on
+    checkout; that is not an edit.
+    """
+    return digest is not None and digest in (_digest(current), _digest(_lf(current)))
+
+
 def _owned(root: Path) -> dict[str, str]:
     path = root / MANIFEST
     if path.is_symlink():
@@ -95,14 +108,14 @@ def plan(root: Path, files: tuple[GeneratedFile, ...]) -> WritePlan:
             create.append(relative)
             continue
         current = path.read_bytes() if path.is_file() else None
-        if current is None or relative not in owned or _digest(current) != owned[relative]:
+        if current is None or not _pristine(current, owned.get(relative)):
             raise OwnershipError(f"{relative}: exists but is not an unmodified generated file")
-        (unchanged if current == data else update).append(relative)
+        (unchanged if _lf(current) == _lf(data) else update).append(relative)
     delete = []
     for relative in sorted(set(owned) - set(encoded)):
         path = _target(root, relative)
         if path.exists():
-            if not path.is_file() or _digest(path.read_bytes()) != owned[relative]:
+            if not path.is_file() or not _pristine(path.read_bytes(), owned[relative]):
                 raise OwnershipError(f"{relative}: obsolete file was modified; remove it manually")
             delete.append(relative)
     return WritePlan(root, tuple(create), tuple(update), tuple(unchanged), tuple(delete), encoded)

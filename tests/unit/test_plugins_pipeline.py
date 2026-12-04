@@ -120,6 +120,20 @@ def test_writer_plans_and_owns(tmp_path: Path) -> None:
         writer.plan(tmp_path, files)
 
 
+def test_writer_accepts_crlf_checkouts(tmp_path: Path) -> None:
+    files = (GeneratedFile("a.txt", "one\ntwo\n"), GeneratedFile("b.txt", "gone\n"))
+    writer.write(writer.plan(tmp_path, files), generator="test")
+    for name in ("a.txt", "b.txt"):  # git core.autocrlf=true on checkout
+        path = tmp_path / name
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    plan = writer.plan(tmp_path, files[:1])
+    assert plan.unchanged == ("a.txt",) and plan.delete == ("b.txt",)
+    assert writer.plan(tmp_path, (GeneratedFile("a.txt", "new\n"),)).update == ("a.txt",)
+    (tmp_path / "a.txt").write_bytes(b"one\r\nedited\r\n")
+    with pytest.raises(OwnershipError, match="not an unmodified"):
+        writer.plan(tmp_path, files[:1])
+
+
 def test_writer_rejects_symlinks_and_collisions(tmp_path: Path) -> None:
     (tmp_path / "real").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "real")

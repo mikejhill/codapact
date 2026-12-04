@@ -43,6 +43,7 @@ from typing import Any
 
 from codapact.core.errors import ConfigError
 from codapact.core.naming import Name
+from codapact.pipeline import patch
 from codapact.sources.loader import Fetcher, parse_structured
 from codapact.targets.python.readme import BADGES as README_BADGES
 
@@ -65,6 +66,8 @@ class SourceConfig:
     """Namespace its operations move under when merged (default: the source name)."""
     shape: tuple[Mapping[str, Any], ...] = ()
     """Shaping steps applied to this contract alone, before the merge."""
+    patch: tuple[Mapping[str, Any], ...] = ()
+    """JSON Patch operations applied to the parsed contract before translation."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +233,7 @@ def _source(value: Any, where: str, *, named: bool) -> SourceConfig:
     documents = source.get("documents", [])
     if not isinstance(documents, list) or not all(isinstance(d, str) for d in documents):
         raise ConfigError(f"{where}.documents must be a list of paths")
-    allowed = {"type", "path", "url", "documents", "options", "max_bytes", "upstream"}
+    allowed = {"type", "path", "url", "documents", "options", "max_bytes", "upstream", "patch"}
     if named:
         allowed |= {"name", "namespace", "shape"}
     extra = set(source) - allowed
@@ -269,6 +272,7 @@ def _source(value: Any, where: str, *, named: bool) -> SourceConfig:
         name=name,
         namespace=segments,
         shape=tuple(shape),
+        patch=patch.check(source.get("patch", []), f"{where}.patch"),
     )
 
 

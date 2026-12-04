@@ -1,0 +1,211 @@
+"""``--read-only``, ``--slim``, guarded switches, and ``patch:`` on a source."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from codapact.core.errors import ConfigError
+from codapact.pipeline import patch
+from codapact.pipeline.config import ProjectConfig
+from codapact.pipeline.defaults import default_registry
+from codapact.pipeline.pipeline import Pipeline
+from codapact.runtime.cli import drop_keys
+from tests.support import import_generated
+from tests.unit.test_multi_source import TICKETS, _data, _run, _write
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def cli(tmp_path: Path) -> Any:
+    _write(tmp_path)
+    data = _data()
+    data["cli"]["slim"] = ["self", "avatarUrls"]
+    data["cli"]["default_persona"] = None
+    del data["cli"]["default_persona"]
+    data["sources"][0]["patch"] = [
+        {"op": "add", "path": "/paths/~1tickets/get/parameters", "value": [
+            {"name": "state", "in": "query", "schema": {"type": "object"}}
+        ]},
+        {"op": "replace", "path": "/paths/~1tickets/get/parameters/0/schema",
+         "value": {"type": "string"}},
+    ]  # fmt: skip
+    result = Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    assert not result.diagnostics.has_errors, [str(d) for d in result.diagnostics]
+    _, module = import_generated(tmp_path / "py" / "src", "site_cli")
+    return module
+
+
+def test_patch_fixes_a_parameter_type(cli: Any) -> None:
+    code, out, _ = _run(cli, "--dry-run", "tickets", "tickets", "list", "--state", "active")
+    assert code == 0 and "state=active" in out
+
+
+def test_read_only_refuses_writes(cli: Any, tmp_path: Path) -> None:
+    code, _, err = _run(cli, "--read-only", "tickets", "tickets", "delete", "1", "--yes")
+    assert code == 2 and "read-only mode is on" in err
+    code, _, err = _run(
+        cli, "tickets", "tickets", "delete", "1", "--yes", env={"SITE_READ_ONLY": "1"}
+    )
+    assert code == 2 and "tickets tickets delete changes data" in err
+    settings = tmp_path / "s.json"
+    settings.write_text(json.dumps({"read_only": True}), encoding="utf-8")
+    code, _, err = _run(cli, "--config", str(settings), "tickets", "tickets", "delete", "1", "-y")
+    assert code == 2
+    code, out, _ = _run(cli, "--read-only", "--dry-run", "tickets", "tickets", "delete", "1")
+    assert code == 0 and "DELETE" in out
+    code, out, _ = _run(cli, "--read-only", "--dry-run", "tickets", "tickets", "list")
+    assert code == 0
+    code, _, _ = _run(
+        cli, "--dry-run", "tickets", "tickets", "delete", "1", env={"SITE_READ_ONLY": "0"}
+    )
+    assert code == 0
+
+
+def test_slim_option_and_environment(cli: Any) -> None:
+    code, out, _ = _run(cli, "--help")
+    assert "--slim" in out and "--read-only" in out
+    code, out, _ = _run(cli, "describe", "--brief")
+    env = json.loads(out)
+    assert code == 0 and env
+
+
+def test_slim_drops_keys_at_any_depth() -> None:
+    value = {"self": "u", "fields": {"assignee": {"avatarUrls": {}, "name": "a"}}, "list": [
+        {"self": "x", "id": 1}
+    ]}  # fmt: skip
+    assert drop_keys(value, ("self", "avatarUrls")) == {
+        "fields": {"assignee": {"name": "a"}},
+        "list": [{"id": 1}],
+    }
+    assert drop_keys(value, ()) is value
+
+
+def test_slim_applies_to_results(cli: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Tickets:
+        def list(self, **_: Any) -> dict[str, Any]:
+            return {"key": "T-1", "self": "https://x", "user": {"avatarUrls": {"a": 1}, "n": 1}}
+
+    class Client:
+        def __init__(self, **_: Any) -> None:
+            self.tickets = type("NS", (), {"tickets": Tickets()})()
+
+    monkeypatch.setattr(cli, "Client", Client)
+    code, out, err = _run(cli, "--slim", "tickets", "tickets", "list")
+    assert code == 0, err
+    assert json.loads(out) == {"key": "T-1", "user": {"n": 1}}
+    code, out, _ = _run(cli, "tickets", "tickets", "list")
+    assert "self" in json.loads(out)
+    code, out, _ = _run(cli, "-o", "jsonl", "tickets", "tickets", "list", env={"SITE_SLIM": "1"})
+    assert json.loads(out) == {"key": "T-1", "user": {"n": 1}}
+
+
+def test_abbreviated_allow_private_is_refused(cli: Any) -> None:
+    code, _, err = _run(cli, "tickets", "tickets", "get", "1", "--all")
+    assert code == 2 and "not paginated" in err
+    code, _, err = _run(cli, "--allow", "tickets", "tickets", "get", "1")
+    assert code == 2 and "write --allow-private in full" in err
+    code, _, _ = _run(cli, "--allow-private", "--dry-run", "tickets", "tickets", "get", "1")
+    assert code == 0
+    code, _, _ = _run(cli, "--dry-run", "tickets", "tickets", "get", "1", "--", "--all")
+    assert code == 2  # an extra positional, not the switch
+
+
+# ---------------------------------------------------------------- patch
+
+
+def test_patch_operations() -> None:
+    doc = {"a": {"b": [1, 2]}, "c~/d": 3}
+    ops = patch.check(
+        [
+            {"op": "test", "path": "/c~0~1d", "value": 3},
+            {"op": "add", "path": "/a/b/-", "value": 3},
+            {"op": "add", "path": "/a/b/0", "value": 0},
+            {"op": "remove", "path": "/a/b/1"},
+            {"op": "replace", "path": "/c~0~1d", "value": 4},
+            {"op": "copy", "from": "/a", "path": "/e"},
+            {"op": "move", "from": "/e/b", "path": "/f"},
+        ],
+        "patch",
+    )
+    assert patch.apply(doc, ops) == {"a": {"b": [0, 2, 3]}, "c~/d": 4, "e": {}, "f": [0, 2, 3]}
+    assert doc == {"a": {"b": [1, 2]}, "c~/d": 3}  # unchanged
+    assert patch.apply(doc, patch.check([{"op": "replace", "path": "", "value": 1}], "p")) == 1
+    assert patch.apply(doc, patch.check([{"op": "add", "path": "", "value": 2}], "p")) == 2
+
+
+@pytest.mark.parametrize(
+    ("op", "message"),
+    [
+        ({"op": "test", "path": "/a", "value": 2}, "value differs"),
+        ({"op": "remove", "path": "/x"}, "'x' is not there"),
+        ({"op": "replace", "path": "/x", "value": 1}, "'x' is not there"),
+        ({"op": "add", "path": "/l/9", "value": 1}, "out of range"),
+        ({"op": "remove", "path": "/l/01"}, "not a list index"),
+        ({"op": "remove", "path": "/l/1"}, "out of range"),
+        ({"op": "add", "path": "/a/b", "value": 1}, "below a int"),
+        ({"op": "add", "path": "/a/b/c", "value": 1}, "below a int"),
+        ({"op": "remove", "path": "/a/b"}, "below a int"),
+        ({"op": "move", "from": "/m", "path": "/m/n"}, "into itself"),
+        ({"op": "remove", "path": ""}, "whole document"),
+    ],
+)
+def test_patch_failures(op: dict[str, Any], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        patch.apply({"a": 1, "l": [0], "m": {}}, patch.check([op], "p"))
+
+
+@pytest.mark.parametrize(
+    ("ops", "message"),
+    [
+        ({}, "must be a list"),
+        ([{"op": "nope"}], "op must be one of"),
+        ([{"op": "add", "path": "/a"}], "add needs path, value"),
+        ([{"op": "move", "path": "/a"}], "move needs from, path"),
+        ([{"op": "remove", "path": "a"}], "must be a JSON Pointer"),
+    ],
+)
+def test_patch_shape_errors(ops: Any, message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        patch.check(ops, "p")
+
+
+def test_a_failing_patch_names_its_source(tmp_path: Path) -> None:
+    _write(tmp_path)
+    data = _data()
+    data["sources"][1]["patch"] = [{"op": "remove", "path": "/nope"}]
+    with pytest.raises(ConfigError, match=r"sources\[wiki\].patch\[0\]"):
+        Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    (tmp_path / "one.json").write_text(json.dumps(TICKETS), encoding="utf-8")
+    single = {"version": 1, "source": {"type": "openapi", "path": "one.json", "patch": [
+        {"op": "remove", "path": "/nope"}
+    ]}, "targets": [{"name": "python", "output": "o", "options": {"package": "one"}}]}  # fmt: skip
+    with pytest.raises(ConfigError, match=r"source.patch\[0\]"):
+        Pipeline(default_registry()).run(ProjectConfig.from_data(single, base=tmp_path))
+
+
+def test_slim_config_is_checked(tmp_path: Path) -> None:
+    from codapact.core.errors import PluginError
+
+    _write(tmp_path)
+    data = _data()
+    data["cli"]["slim"] = "self"
+    result_error = None
+    try:
+        Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    except PluginError as error:
+        result_error = error
+    assert result_error is not None and "cli.slim" in str(result_error)
+
+
+def test_a_bad_settings_file_and_double_dash(cli: Any, tmp_path: Path) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text("{", encoding="utf-8")
+    code, _, err = _run(cli, "--config", str(bad), "--slim", "tickets", "tickets", "get", "1")
+    assert code == 2 and "bad.json" in err
+    code, out, _ = _run(cli, "--dry-run", "tickets", "tickets", "get", "--", "1")
+    assert code == 0 and "/tickets/1" in out
