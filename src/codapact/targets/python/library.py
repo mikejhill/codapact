@@ -11,10 +11,11 @@ from codapact.core.errors import PluginError
 from codapact.core.naming import Name
 from codapact.model.api import Api
 from codapact.model.serialize import dumps
-from codapact.model.types import Enum, Record, TypeDef, Union
+from codapact.model.types import Enum, Record, ScalarKind, TypeDef, Union
 from codapact.plugins.protocol import GeneratedFile, GenerationRequest, GenerationResponse
 from codapact.surface.model import Method, Namespace, SurfaceParam, required_sources
 from codapact.targets.python.naming import (
+    SCALARS,
     annotation,
     default_package,
     docstring,
@@ -118,8 +119,17 @@ def _init(api: Api) -> str:
 
 def render_types(api: Api) -> str:
     """Render ``types.py``: TypedDicts for records, aliases for everything else."""
-    names = frozenset(type_name(d.name) for d in api.types)
-    body = "\n".join(_definition(definition, names) for definition in api.types)
+    body = "\n".join(_definition(definition) for definition in api.types)
+    exported = [type_name(d.name) for d in api.types]
+    files = SCALARS[ScalarKind.BYTES]
+    if files in body:
+        # Field annotations are strings, where code scanning cannot see PathLike used;
+        # one alias written as code uses it (and names the type for callers).
+        alias = "FileContent"
+        while alias in exported:
+            alias += "_"
+        body = f"type {alias} = {files}\n\n" + body.replace(files, alias)
+        exported.insert(0, alias)
     lines = [
         '"""Types generated from the semantic model. Do not edit."""\n',
         "# ruff: noqa: E501, UP013",
@@ -127,22 +137,13 @@ def render_types(api: Api) -> str:
         *used_imports("os", ["PathLike"], body),
         *used_imports("typing", ["Any", "Literal", "NotRequired", "TypedDict"], body),
         "",
-        "__all__ = [" + ", ".join(repr(type_name(d.name)) for d in api.types) + "]\n",
+        "__all__ = [" + ", ".join(repr(n) for n in exported) + "]\n",
         body,
     ]
     return "\n".join(lines)
 
 
-def _quoted(ann: str, names: frozenset[str]) -> str:
-    """Quote ``ann`` only when it names a generated type, which may come later in the file.
-
-    Unquoted, imports such as ``PathLike`` are visibly used, so code scanning does not
-    report them as unused.
-    """
-    return f'"{ann}"' if names.intersection(re.findall(r"\w+", ann)) else ann
-
-
-def _definition(definition: TypeDef, names: frozenset[str]) -> str:
+def _definition(definition: TypeDef) -> str:
     name = type_name(definition.name)
     docs = docstring(definition.docs, "")
     trailer = docs.rstrip() + "\n" if docs else ""
@@ -150,8 +151,7 @@ def _definition(definition: TypeDef, names: frozenset[str]) -> str:
         entries = []
         for f in definition.fields:
             ann = annotation(f.type)
-            ann = _quoted(ann, names)
-            ann = ann if f.required else f"NotRequired[{ann}]"
+            ann = f'"{ann}"' if f.required else f'NotRequired["{ann}"]'
             entries.append(f"    {f.name!r}: {ann},")
         body = "\n".join(entries)
         return f"{name} = TypedDict(\n    {name!r},\n    {{\n{body}\n    }},\n)\n" + trailer

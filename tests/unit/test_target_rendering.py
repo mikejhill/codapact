@@ -290,24 +290,36 @@ def test_typescript_library_writes_metadata_files() -> None:
     assert next(f.content for f in named if f.path == "README.md").startswith("# @acme/pets\n")
 
 
-def test_types_quote_only_annotations_that_name_generated_types(tmp_path: Path) -> None:
+def test_types_name_file_content_so_its_import_is_used(tmp_path: Path) -> None:
     upload = t.Record(
         "Upload",
         (
             t.Field("file", t.Primitive(t.ScalarKind.BYTES)),
             t.Field("owner", t.Ref("Owner"), required=False),
-            t.Field("note", t.Primitive(t.ScalarKind.STRING), required=False),
+            t.Field("value", t.Nullable(t.Literal(None)), required=False),
         ),
     )
     owner = t.Record("Owner", (t.Field("name", t.Primitive(t.ScalarKind.STRING)),))
     text = render_types(Api("Files", "1", (), types=(upload, owner)))
     assert "from os import PathLike\n" in text
-    assert "    'file': str | bytes | PathLike[str],\n" in text
-    assert "    'owner': NotRequired[\"Owner\"],\n" in text
-    assert "    'note': NotRequired[str],\n" in text
+    assert "__all__ = ['FileContent', 'Upload', 'Owner']\n" in text
+    assert "type FileContent = str | bytes | PathLike[str]\n" in text
+    assert "    'file': \"FileContent\",\n" in text
     (tmp_path / "files_types.py").write_text(text, encoding="utf-8")
     spec = importlib.util.spec_from_file_location("files_types", tmp_path / "files_types.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # the unquoted annotations evaluate at import
+    spec.loader.exec_module(module)
     assert module.Upload.__required_keys__ == {"file"}
+
+
+def test_types_file_content_alias_steps_aside_for_a_generated_type() -> None:
+    taken = t.Record("FileContent", (t.Field("data", t.Primitive(t.ScalarKind.BYTES)),))
+    text = render_types(Api("Files", "1", (), types=(taken,)))
+    assert "type FileContent_ = str | bytes | PathLike[str]\n" in text
+    assert "    'data': \"FileContent_\",\n" in text
+
+
+def test_types_without_bytes_import_nothing_from_os() -> None:
+    text = render_types(Api("Files", "1", (), types=(t.Record("A", ()),)))
+    assert "PathLike" not in text and "FileContent" not in text
