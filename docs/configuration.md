@@ -352,7 +352,7 @@ Precedence: flag, then environment, then settings file.
 | Option defaults | the option itself | none | `defaults: {plan_id: "…"}` (option names, `_` or `-`) |
 | Saved-login profile | `--profile NAME` | `<PREFIX>_PROFILE` | `profile`; otherwise the default from `auth use` ([Profiles](#profiles)) |
 | Read-only mode | `--read-only` | `<PREFIX>_READ_ONLY=1` | `read_only: true` |
-| Slim results | `--slim` (when `cli.slim` is set) | `<PREFIX>_SLIM=1` | `slim: true` |
+| Slim results | `--slim` (when `cli.slim` lists keys) | `<PREFIX>_SLIM=1` | `slim: true` |
 
 The settings file is `--config PATH` or `$XDG_CONFIG_HOME/<program>/config.json`.
 `<PREFIX>` is `cli.env_prefix` when set (upper snake case, e.g. `ACME`), else the program
@@ -427,14 +427,16 @@ command built from its own `describe` entry.
 
 Read-only mode refuses every command without the `read_only` trait (exit `2`, before any
 request); `--dry-run` still shows what it would send. Use it to keep an agent from changing
-data: personas only hide commands, they do not block them.
+data: personas only hide commands, they do not block them. It covers API commands; the local
+`auth` and `skill` commands are not API calls and keep working. Values are `1`/`true`/`yes`/`on`
+or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "off". An auth
+scheme whose variable would be `<PREFIX>_READ_ONLY` or `<PREFIX>_SLIM` is a generation error.
 
 `--slim` drops the keys listed in `cli.slim` from objects at any depth of the result (before
 `--query` and `--pick`), for APIs whose responses repeat links, avatars, and icons.
 
-`--allow-private` must be written in full: argparse would otherwise read `--all` on a command
-without paging as `--allow-private`. `--all` there is a usage error that says the command is
-not paginated.
+`--allow-private` must be written in full: argparse would otherwise read `--all` before the
+command name, or on a command without paging, as `--allow-private`. Both are usage errors.
 
 Commands for HTTP `DELETE` operations, or operations named `delete_*`/`remove_*`/`destroy_*`/`purge_*`,
 ask for confirmation on a terminal and require `--yes` otherwise.

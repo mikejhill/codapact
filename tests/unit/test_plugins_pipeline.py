@@ -129,6 +129,10 @@ def test_writer_accepts_crlf_checkouts(tmp_path: Path) -> None:
     plan = writer.plan(tmp_path, files[:1])
     assert plan.unchanged == ("a.txt",) and plan.delete == ("b.txt",)
     assert writer.plan(tmp_path, (GeneratedFile("a.txt", "new\n"),)).update == ("a.txt",)
+    other = tmp_path / "lf"
+    writer.write(writer.plan(other, (GeneratedFile("c.txt", "x\n"),)), generator="test")
+    plan = writer.plan(other, (GeneratedFile("c.txt", "x\r\n"),))
+    assert plan.update == ("c.txt",)  # output that asks for CRLF is written as CRLF
     (tmp_path / "a.txt").write_bytes(b"one\r\nedited\r\n")
     with pytest.raises(OwnershipError, match="not an unmodified"):
         writer.plan(tmp_path, files[:1])

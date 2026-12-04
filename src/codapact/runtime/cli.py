@@ -562,14 +562,14 @@ class CliRuntime:
             help=text(f"refuse every command that changes data (env {e}_READ_ONLY)"),
         )
         if self.slim:
+            listed = ", ".join(self.slim[:4]) + (", ..." if len(self.slim) > 4 else "")
             option(
                 "--slim",
                 action="store_true",
                 default=keep,
                 help=text(
-                    f"drop boilerplate fields ({', '.join(self.slim[:4])}"
-                    f"{', ...' if len(self.slim) > 4 else ''}) from results (env {e}_SLIM)"
-                ),
+                    f"drop boilerplate fields ({listed}) from results (env {e}_SLIM)"
+                ).replace("%", "%%"),
             )
         option(
             "--allow-private",
@@ -772,13 +772,20 @@ class CliRuntime:
     def _switch(self, args: argparse.Namespace, key: str) -> bool:
         """An on/off setting: the flag, then ``<PREFIX>_<KEY>``, then the settings file."""
         file_settings = self._file_settings(getattr(args, "config", None))
-        value, _ = self._setting(args, file_settings, key)
-        return value in (True, "1", "true", "yes", "on")
+        value, where = self._setting(args, file_settings, key)
+        if value is None or value is False or value is True:
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"", "0", "false", "no", "off"}:
+            return False
+        raise CodapactError(f"{key} ({where}) must be true or false")
 
     def _guard_read_only(self, args: argparse.Namespace) -> None:
         """Refuse a command that changes data when read-only mode is on (dry runs pass)."""
         meta = getattr(args, "meta", None) or {}
-        if meta.get("read_only", True) or getattr(args, "dry_run", False):
+        if meta.get("read_only", False) or getattr(args, "dry_run", False):
             return
         if self._switch(args, "read_only"):
             words = getattr(args, "command_words", "") or meta.get("operation", "")
@@ -1072,7 +1079,7 @@ class CliRuntime:
             if extras:
                 # Report leftovers against the command they were given to, not the root.
                 command.error(f"unrecognized arguments: {' '.join(extras)}")
-            _no_abbreviated_switches(command, words)
+            _no_abbreviated_switches(parser, words)
             return args
         finally:
             _error_format.reset(mode)
@@ -2136,17 +2143,24 @@ would otherwise turn on ``--allow-private``."""
 
 
 def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[str]) -> None:
+    """Refuse an abbreviated guarded switch on the parser that reads it (root or command)."""
+    here = parser
     for word in words:
         if word == "--":
             return
         name = word.partition("=")[0]
-        if not name.startswith("--") or name in parser._option_string_actions:
+        if not name.startswith("--"):
+            sub = cli_tools.subcommands(here)
+            if sub is not None and word in sub.choices:
+                here = sub.choices[word]
+            continue
+        if name in here._option_string_actions:
             continue
         for switch in GUARDED_SWITCHES:
             if switch.startswith(name) and name != switch:
-                if switch.startswith("--all") and name == "--all":
-                    parser.error("--all: this command is not paginated")
-                parser.error(f"{name}: write {switch} in full")
+                if name == "--all":
+                    here.error("--all: give it after a paginated command's name")
+                here.error(f"{name}: write {switch} in full")
 
 
 def drop_keys(value: Any, keys: Sequence[str]) -> Any:

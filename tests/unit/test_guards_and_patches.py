@@ -106,7 +106,9 @@ def test_slim_applies_to_results(cli: Any, monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_abbreviated_allow_private_is_refused(cli: Any) -> None:
     code, _, err = _run(cli, "tickets", "tickets", "get", "1", "--all")
-    assert code == 2 and "not paginated" in err
+    assert code == 2 and "after a paginated command" in err
+    code, _, err = _run(cli, "--all", "tickets", "tickets", "list")
+    assert code == 2 and "after a paginated command" in err
     code, _, err = _run(cli, "--allow", "tickets", "tickets", "get", "1")
     assert code == 2 and "write --allow-private in full" in err
     code, _, _ = _run(cli, "--allow-private", "--dry-run", "tickets", "tickets", "get", "1")
@@ -136,6 +138,11 @@ def test_patch_operations() -> None:
     assert doc == {"a": {"b": [1, 2]}, "c~/d": 3}  # unchanged
     assert patch.apply(doc, patch.check([{"op": "replace", "path": "", "value": 1}], "p")) == 1
     assert patch.apply(doc, patch.check([{"op": "add", "path": "", "value": 2}], "p")) == 2
+    same = [
+        {"op": "move", "from": "", "path": ""},
+        {"op": "test", "path": "/a/b", "value": [1.0, 2]},
+    ]
+    assert patch.apply(doc, patch.check(same, "p")) == doc
 
 
 @pytest.mark.parametrize(
@@ -152,11 +159,16 @@ def test_patch_operations() -> None:
         ({"op": "remove", "path": "/a/b"}, "below a int"),
         ({"op": "move", "from": "/m", "path": "/m/n"}, "into itself"),
         ({"op": "remove", "path": ""}, "whole document"),
+        ({"op": "test", "path": "/f", "value": 0}, "value differs"),
+        ({"op": "test", "path": "/n", "value": [True]}, "value differs"),
+        ({"op": "test", "path": "/m", "value": {"x": 1}}, "value differs"),
+        ({"op": "test", "path": "/a", "value": "1"}, "value differs"),
+        ({"op": "remove", "path": "/l/\u0660"}, "not a list index"),
     ],
 )
 def test_patch_failures(op: dict[str, Any], message: str) -> None:
     with pytest.raises(ConfigError, match=message):
-        patch.apply({"a": 1, "l": [0], "m": {}}, patch.check([op], "p"))
+        patch.apply({"a": 1, "l": [0], "m": {}, "f": False, "n": [1]}, patch.check([op], "p"))
 
 
 @pytest.mark.parametrize(
@@ -167,6 +179,8 @@ def test_patch_failures(op: dict[str, Any], message: str) -> None:
         ([{"op": "add", "path": "/a"}], "add needs path, value"),
         ([{"op": "move", "path": "/a"}], "move needs from, path"),
         ([{"op": "remove", "path": "a"}], "must be a JSON Pointer"),
+        ([{"op": "remove", "path": "/a~2"}], "must be a JSON Pointer"),
+        ([{"op": [], "path": ""}], "op must be one of"),
     ],
 )
 def test_patch_shape_errors(ops: Any, message: str) -> None:
@@ -209,3 +223,49 @@ def test_a_bad_settings_file_and_double_dash(cli: Any, tmp_path: Path) -> None:
     assert code == 2 and "bad.json" in err
     code, out, _ = _run(cli, "--dry-run", "tickets", "tickets", "get", "--", "1")
     assert code == 0 and "/tickets/1" in out
+
+
+def test_switch_values_are_strict(cli: Any) -> None:
+    code, _, err = _run(cli, "--dry-run", "tickets", "tickets", "list", env={"SITE_SLIM": "ture"})
+    assert code == 2 and "slim" in err and "true or false" in err
+    code, _, _ = _run(cli, "--dry-run", "tickets", "tickets", "list", env={"SITE_SLIM": "OFF"})
+    assert code == 0
+
+
+def test_handlers_without_traits_count_as_writes(cli: Any) -> None:
+    import argparse
+
+    args = argparse.Namespace(read_only=True, meta={}, command_words="x")
+    with pytest.raises(Exception, match="read-only mode is on"):
+        cli.RUNTIME._guard_read_only(args)
+
+
+def test_schemes_may_not_read_setting_variables(tmp_path: Path) -> None:
+    from codapact.model.api import AuthKind, AuthScheme
+    from codapact.pipeline.pipeline import check_setting_variables
+    from tests.support import openapi
+
+    api = openapi(TICKETS).api
+    assert api is not None
+    import dataclasses
+
+    api = dataclasses.replace(api, auth_schemes=(AuthScheme("Read-Only", AuthKind.API_KEY),))
+    with pytest.raises(ConfigError, match="<PREFIX>_READ_ONLY"):
+        check_setting_variables(api, ("read_only", "slim"), "the generated CLI")
+
+
+def test_slim_help_escapes_percent_and_empty_config_is_checked(tmp_path: Path) -> None:
+    import argparse
+
+    from codapact.runtime.cli import CliRuntime
+
+    parser = argparse.ArgumentParser()
+    CliRuntime("acme", "ACME", {}, slim=("discount%",)).add_global_options(parser)
+    assert "discount%" in parser.format_help()
+    _write(tmp_path)
+    data = _data()
+    data["cli"]["slim"] = {}
+    from codapact.core.errors import PluginError
+
+    with pytest.raises(PluginError, match="cli.slim"):
+        Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))

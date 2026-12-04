@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from codapact.core.errors import ConfigError
 
 OPERATIONS = frozenset({"add", "remove", "replace", "move", "copy", "test"})
+_POINTER = re.compile(r"(/([^~/]|~[01])*)*")
+"""RFC 6901: ``~`` only as ``~0`` or ``~1``."""
+_INDEX = re.compile(r"0|[1-9][0-9]*", re.ASCII)
 
 
 def check(ops: Any, where: str) -> tuple[dict[str, Any], ...]:
@@ -32,14 +36,18 @@ def check(ops: Any, where: str) -> tuple[dict[str, Any], ...]:
     checked = []
     for index, op in enumerate(ops):
         at = f"{where}[{index}]"
-        if not isinstance(op, Mapping) or op.get("op") not in OPERATIONS:
+        if (
+            not isinstance(op, Mapping)
+            or not isinstance(op.get("op"), str)
+            or op["op"] not in OPERATIONS
+        ):
             raise ConfigError(f"{at}: op must be one of {', '.join(sorted(OPERATIONS))}")
         needs = {"path"} | ({"value"} if op["op"] in {"add", "replace", "test"} else set())
         needs |= {"from"} if op["op"] in {"move", "copy"} else set()
         if needs - set(op):
             raise ConfigError(f"{at}: {op['op']} needs {', '.join(sorted(needs))}")
         for key in {"path", "from"} & needs:
-            if not isinstance(op[key], str) or (op[key] and not op[key].startswith("/")):
+            if not isinstance(op[key], str) or not _POINTER.fullmatch(op[key]):
                 raise ConfigError(f"{at}: {key} must be a JSON Pointer such as /paths/~1pets")
         checked.append(dict(op))
     return tuple(checked)
@@ -60,11 +68,13 @@ def apply(document: Any, ops: Sequence[Mapping[str, Any]], where: str = "patch")
 def _apply(document: Any, op: Mapping[str, Any]) -> Any:
     kind = op["op"]
     if kind == "test":
-        if _get(document, op["path"]) != op["value"]:
+        if not _same(_get(document, op["path"]), op["value"]):
             raise ValueError("value differs")
         return document
     if kind in {"move", "copy"}:
         value = copy.deepcopy(_get(document, op["from"]))
+        if kind == "move" and op["from"] == op["path"]:
+            return document
         if kind == "move":
             if (op["path"] + "/").startswith(op["from"] + "/") and op["path"] != op["from"]:
                 raise ValueError("cannot move a value into itself")
@@ -80,6 +90,19 @@ def _apply(document: Any, op: Mapping[str, Any]) -> Any:
     return _add(document, op["path"], copy.deepcopy(op["value"]))
 
 
+def _same(one: Any, other: Any) -> bool:
+    """JSON equality: ``false`` is not ``0``, ``1`` is ``1.0`` (RFC 6902 ``test``)."""
+    if isinstance(one, bool) or isinstance(other, bool):
+        return isinstance(one, bool) and isinstance(other, bool) and one == other
+    if isinstance(one, int | float) and isinstance(other, int | float):
+        return one == other
+    if isinstance(one, dict) and isinstance(other, dict):
+        return one.keys() == other.keys() and all(_same(one[k], other[k]) for k in one)
+    if isinstance(one, list) and isinstance(other, list):
+        return len(one) == len(other) and all(_same(a, b) for a, b in zip(one, other, strict=True))
+    return type(one) is type(other) and one == other
+
+
 def _tokens(pointer: str) -> list[str]:
     if pointer == "":
         return []
@@ -89,7 +112,7 @@ def _tokens(pointer: str) -> list[str]:
 def _index(container: list[Any], step: str, *, append: bool = False) -> int:
     if append and step == "-":
         return len(container)
-    if not step.isdigit() or (step != "0" and step.startswith("0")):
+    if not _INDEX.fullmatch(step):
         raise ValueError(f"{step!r} is not a list index")
     index = int(step)
     if index > len(container) or (index == len(container) and not append):

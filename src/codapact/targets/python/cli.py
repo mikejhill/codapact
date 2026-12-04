@@ -198,7 +198,7 @@ def _previous_programs(request: GenerationRequest) -> tuple[str, ...]:
 
 def _slim(request: GenerationRequest) -> tuple[str, ...]:
     """``cli.slim``: boilerplate keys ``--slim`` drops from results (links, avatars)."""
-    raw = request.options.get("slim") or ()
+    raw = request.options.get("slim", ())
     if not isinstance(raw, list | tuple) or not all(isinstance(k, str) and k for k in raw):
         raise PluginError("cli.slim must be a list of response keys, e.g. [self, avatarUrls]")
     return tuple(dict.fromkeys(raw))

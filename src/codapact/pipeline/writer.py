@@ -110,7 +110,8 @@ def plan(root: Path, files: tuple[GeneratedFile, ...]) -> WritePlan:
         current = path.read_bytes() if path.is_file() else None
         if current is None or not _pristine(current, owned.get(relative)):
             raise OwnershipError(f"{relative}: exists but is not an unmodified generated file")
-        (unchanged if _lf(current) == _lf(data) else update).append(relative)
+        # A CRLF checkout of the same LF output is unchanged; any other difference is written.
+        (unchanged if current == data or _lf(current) == data else update).append(relative)
     delete = []
     for relative in sorted(set(owned) - set(encoded)):
         path = _target(root, relative)
