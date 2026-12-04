@@ -96,7 +96,6 @@ SETTINGS_KEYS = frozenset(
     }
 )
 
-GLOBAL_ALIAS_PREFIX = cli_tools.GLOBAL_ALIAS_PREFIX
 _error_format: ContextVar[str] = ContextVar("codapact_cli_error_format", default="text")
 _parse_state: ContextVar[tuple[argparse.ArgumentParser, tuple[str, ...]] | None] = ContextVar(
     "codapact_cli_parse_state", default=None
@@ -457,9 +456,9 @@ class CliRuntime:
         the subcommand's parser; readers use ``getattr`` with a fallback. ``hidden``
         keeps them working on subcommands without repeating them in every help page.
 
-        Every option also answers to ``--cli-NAME``. ``shadow`` names options whose
-        plain ``--NAME`` belongs to an API parameter of the command being built; there
-        only the short form (if any) and ``--cli-NAME`` remain.
+        ``shadow`` names options whose ``--NAME`` belongs to an API parameter of the
+        command being built; there the global option is given before the command name
+        (its short form, if any, still works after it).
         """
         e = self.env_prefix
         shadowed = frozenset(shadow)
@@ -476,9 +475,6 @@ class CliRuntime:
             strings = list(shorts) if name in shadowed else [flag, *shorts]
             if strings:
                 group.add_argument(*strings, dest=dest, **kwargs)
-            alias = f"--{GLOBAL_ALIAS_PREFIX}-{name}"
-            kwargs["help"] = argparse.SUPPRESS
-            group.add_argument(alias, dest=dest, **kwargs)
 
         option(
             "--output",
@@ -560,8 +556,7 @@ class CliRuntime:
             "--dry-run, -v/--verbose, "
             "--error-format {text,json}, --base-url URL, --timeout SECONDS, --profile NAME, "
             "--config FILE, "
-            "--allow-private, --response-validation {strict,warn,off}; "
-            f"each also works as --{GLOBAL_ALIAS_PREFIX}-NAME"
+            "--allow-private, --response-validation {strict,warn,off}"
         )
         body = textwrap.fill(
             options,
@@ -581,11 +576,11 @@ class CliRuntime:
         lines = ["examples:", *(f"  {example}" for example in examples), ""] if examples else []
         if shadows:
             mine = ", ".join(f"--{name}" for name in shadows)
-            theirs = ", ".join(f"--{GLOBAL_ALIAS_PREFIX}-{name}" for name in shadows)
+            one = len(shadows) == 1
             note = (
-                f"{mine} {'is an API parameter' if len(shadows) == 1 else 'are API parameters'} "
-                f"of this command; for the global option use {theirs}, or give it before "
-                "the command name."
+                f"{mine} {'is an API parameter' if one else 'are API parameters'} of this "
+                f"command; give the global {'option' if one else 'options'} before the "
+                "command name."
             )
             lines += [textwrap.fill(note, width=78, break_on_hyphens=False), ""]
         return "\n".join([*lines, self.global_help()])
@@ -978,8 +973,7 @@ class CliRuntime:
                 dest = known.dest if known is not None else None
                 skip = known is not None and known.nargs != 0 and not eq
             else:
-                name = flag.removeprefix(f"--{GLOBAL_ALIAS_PREFIX}-").removeprefix("--")
-                dest = name.replace("-", "_") if flag.startswith("--") else None
+                dest = flag.removeprefix("--").replace("-", "_") if flag.startswith("--") else None
             if dest in found:
                 if eq:
                     found[dest] = value
@@ -1154,8 +1148,8 @@ class CliRuntime:
                         "JSON arguments accept inline JSON, @file, or @- for stdin.",
                         "--dry-run prints the HTTP request without sending it.",
                         (
-                            f"Every global option also works as --{GLOBAL_ALIAS_PREFIX}-NAME; "
-                            "a command's shadowed_globals lists flags its API parameters take."
+                            "A command's shadowed_globals lists global options whose flag "
+                            "is one of its API parameters; give those before the command name."
                         ),
                         *(
                             [

@@ -728,11 +728,9 @@ def test_page_pagination_sends_its_start_page_first() -> None:
 
 
 def test_new_global_options_are_shadowable_flags() -> None:
-    from codapact.commands.derive import GLOBAL_ALIAS_PREFIX, GLOBAL_FLAGS
-    from codapact.runtime import cli_tools
+    from codapact.commands.derive import GLOBAL_FLAGS
 
     assert {"allow-private", "response-validation"} <= GLOBAL_FLAGS
-    assert GLOBAL_ALIAS_PREFIX == cli_tools.GLOBAL_ALIAS_PREFIX
     parser = argparse.ArgumentParser()
     CliRuntime("acme", "ACME", {}).add_global_options(parser)
     plain = {

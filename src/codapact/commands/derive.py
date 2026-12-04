@@ -42,10 +42,9 @@ GLOBAL_FLAGS = frozenset(
 )
 """Global options an API parameter may shadow on its own command.
 
-The parameter keeps the plain ``--name``; the global stays available before the
-command name and as ``--cli-name`` (see ``CliRuntime.add_global_options``).
+The parameter keeps ``--name``; the global option is then given before the command
+name (see ``CliRuntime.add_global_options``).
 """
-GLOBAL_ALIAS_PREFIX = "cli"
 PAGING_FLAGS = frozenset({"all", "max-items"})
 RESERVED_FLAGS = frozenset({"help"})
 """Flags no parameter may take on any command; such parameters become ``--arg-name``."""
@@ -94,11 +93,7 @@ def _command(api: Api, method: Method, path: tuple[Name, ...], diagnostics: Diag
     positions = _path_positions(api, method)
     for param in method.params:
         flag = param.name
-        if (
-            flag.kebab in taken
-            or flag.kebab in used
-            or flag.kebab.startswith(GLOBAL_ALIAS_PREFIX + "-")
-        ):
+        if flag.kebab in taken or flag.kebab in used:
             flag = Name(("arg",) + flag.words)
         used.add(flag.kebab)
         if flag.kebab in GLOBAL_FLAGS:

@@ -60,10 +60,6 @@ class Leaf:
     help: str
 
 
-GLOBAL_ALIAS_PREFIX = "cli"
-"""Every global option also answers to ``--cli-NAME``, even where an API parameter takes it."""
-
-
 def subcommands(
     parser: argparse.ArgumentParser,
 ) -> argparse._SubParsersAction[argparse.ArgumentParser] | None:
@@ -170,8 +166,8 @@ def describe_command(
         entry["description"] = "\n\n".join(" ".join(p.split()) for p in paragraphs)
     if extras:
         entry["options"] = extras
-    if shadowed := shadowed_globals(leaf.parser):
-        entry["shadowed_globals"] = shadowed
+    if meta.get("shadows"):
+        entry["shadowed_globals"] = ["--" + name for name in meta["shadows"]]
     if meta.get("requires_one_of"):
         entry["requires_one_of"] = [list(group) for group in meta["requires_one_of"]]
     operation = meta.get("operation")
@@ -428,9 +424,6 @@ def complete(parser: argparse.ArgumentParser, words: Sequence[str]) -> list[str]
             for option, action in here._option_string_actions.items()
             if action.help != argparse.SUPPRESS or option.startswith("--")
         ]
-        alias = f"--{GLOBAL_ALIAS_PREFIX}-"
-        if not current.startswith(alias):  # offer --cli-NAME only once asked for
-            candidates = [c for c in candidates if not c.startswith(alias)]
     else:
         sub = subcommands(here)
         candidates = list(sub.choices) if sub is not None else []
@@ -956,15 +949,3 @@ class Doctor:
             # A redirect proves the server answers; API calls are not redirected.
             detail += f", redirects to {location} (not followed)"
         return Check("connectivity", "ok", detail)
-
-
-def shadowed_globals(parser: argparse.ArgumentParser) -> dict[str, str]:
-    """Map each plain flag an API parameter takes from a global option to that option's alias."""
-    found = {}
-    actions = parser._option_string_actions
-    for flag, action in actions.items():
-        alias = actions.get(f"--{GLOBAL_ALIAS_PREFIX}-{flag.removeprefix('--')}")
-        if flag.startswith("--") and action.dest.startswith("p_") and alias is not None:
-            if not alias.dest.startswith("p_"):
-                found[flag] = alias.option_strings[0]
-    return dict(sorted(found.items()))

@@ -179,7 +179,6 @@ def test_global_option_names_stay_and_are_shadowed() -> None:
 
 def test_reserved_flags_are_prefixed() -> None:
     assert _flags({"list_pets.limit": "help"})[0][0] == "arg-help"
-    assert _flags({"list_pets.limit": "cli-query"})[0][0] == "arg-cli-query"
     assert _flags({"list_pets.limit": "all"})[0][0] == "all"
     assert _flags({"list_pets.limit": "all"}, PAGINATE)[0][0] == "arg-all"
 

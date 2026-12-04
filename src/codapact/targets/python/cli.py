@@ -599,6 +599,8 @@ def _command_parser(
     }
     if command.requires_one_of:
         meta["requires_one_of"] = [list(group) for group in command.requires_one_of]
+    if command.shadows:
+        meta["shadows"] = list(command.shadows)
     lines.append(
         f"    {var}.set_defaults(handler={_handler_name(command)}, flags={flags!r}, meta={meta!r})"
     )
