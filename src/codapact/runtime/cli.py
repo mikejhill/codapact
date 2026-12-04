@@ -1033,15 +1033,20 @@ class CliRuntime:
 
     # ------------------------------------------------------------ personas
 
-    def active_personas(self, words: Sequence[str] = ()) -> tuple[list[str], str]:
+    def active_personas(
+        self, words: Sequence[str] = (), parser: argparse.ArgumentParser | None = None
+    ) -> tuple[list[str], str]:
         """Return the active persona names and where they were chosen.
 
         ``--persona`` wins, then ``<PREFIX>_PERSONA``, the settings file's ``persona``,
-        and ``cli.default_persona``; with none of them every command shows.
+        and ``cli.default_persona``; with none of them every command shows. With
+        ``parser``, ``--persona`` is found the way argparse finds it.
         """
         if not self.personas:
             return [ALL_PERSONAS], "none defined"
         known = self._pre_scan(words)
+        if parser is not None:
+            known.persona = cli_tools.option_value(parser, words, "--persona")
         try:
             file_settings = self._file_settings(known.config)
         except CodapactError:
@@ -1072,7 +1077,7 @@ class CliRuntime:
         """Hide commands outside the active personas and say so at the end of root help."""
         if not self.personas:
             return
-        names, _ = self.active_personas(words)
+        names, _ = self.active_personas(words, parser)
         if ALL_PERSONAS in names:
             return
         operations = {str(op) for name in names for op in self.personas[name].get("operations", ())}
@@ -1092,9 +1097,11 @@ class CliRuntime:
         )
         parser.epilog = f"{note}\n\n{parser.epilog}" if parser.epilog else note
 
-    def persona_summary(self, words: Sequence[str] = ()) -> dict[str, Any]:
+    def persona_summary(
+        self, words: Sequence[str] = (), parser: argparse.ArgumentParser | None = None
+    ) -> dict[str, Any]:
         """The personas and which are active, for ``personas`` and ``describe``."""
-        names, where = self.active_personas(words)
+        names, where = self.active_personas(words, parser)
         return {
             "active": names,
             "chosen_by": where,
@@ -1186,7 +1193,7 @@ class CliRuntime:
                 return self._skill(args, out, err)
             fmt = self.output_format(args)
             if name == "personas":
-                summary = self.persona_summary(getattr(args, "argv_words", ()))
+                summary = self.persona_summary(getattr(args, "argv_words", ()), parser)
                 if fmt == "table":
                     render(summary["available"], fmt, out)
                     out.write(f"\nactive: {','.join(summary['active'])}\n{summary['usage']}\n")
@@ -1243,7 +1250,9 @@ class CliRuntime:
                 if api.auth_schemes:
                     header["auth"] = self._auth_summary(api)
                 if self.personas:
-                    header["personas"] = self.persona_summary(getattr(args, "argv_words", ()))
+                    header["personas"] = self.persona_summary(
+                        getattr(args, "argv_words", ()), parser
+                    )
                 if getattr(args, "brief", False):
                     keep = (
                         "program",
@@ -1555,7 +1564,9 @@ class CliRuntime:
 
     def _secrets(self) -> tuple[str, ...]:
         """Return credential values from the environment, to mask in logs."""
-        settings = {f"{self.env_prefix}_{key.upper()}" for key in SETTINGS_KEYS}
+        # Without personas, <PREFIX>_PERSONA may be an older CLI's credential.
+        keys = SETTINGS_KEYS if self.personas else SETTINGS_KEYS - {"persona"}
+        settings = {f"{self.env_prefix}_{key.upper()}" for key in keys}
         return tuple(
             value
             for key, value in self.env.items()

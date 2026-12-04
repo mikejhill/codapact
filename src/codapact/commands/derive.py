@@ -98,7 +98,7 @@ def _command(
     positions = _path_positions(api, method)
     for param in method.params:
         flag = param.name
-        if flag.kebab in taken or flag.kebab in used:
+        while flag.kebab in taken or flag.kebab in used:
             flag = Name(("arg",) + flag.words)
         used.add(flag.kebab)
         kind, scalar, choices = classify(api, param.type)

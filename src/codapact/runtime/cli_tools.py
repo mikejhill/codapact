@@ -172,6 +172,41 @@ def apply_persona(parser: argparse.ArgumentParser, operations: set[str]) -> tupl
 # ---------------------------------------------------------------- describe
 
 
+def option_value(parser: argparse.ArgumentParser, words: Sequence[str], flag: str) -> str | None:
+    """The value ``words`` give ``flag``, read the way argparse reads them.
+
+    Each word is matched against the options of the command it follows: an exact option
+    wins (a command's own ``--person``), then a unique abbreviation (``--pe``).
+    """
+    here, found = parser, None
+    words = list(words)
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word == "--":
+            break
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            options = here._option_string_actions
+            action = options.get(name)
+            if action is None and here.allow_abbrev:
+                matches = {options[o] for o in options if o.startswith(name) and o[1] == "-"}
+                action = matches.pop() if len(matches) == 1 else None
+            if action is None or action.nargs == 0:
+                continue
+            if not eq:
+                value = words[index] if index < len(words) else ""
+                index += 1
+            if flag in action.option_strings:
+                found = value
+            continue
+        sub = subcommands(here)
+        if sub is not None and word in sub.choices:
+            here = sub.choices[word]
+    return found
+
+
 def _type_name(action: argparse.Action) -> str:
     if isinstance(action, argparse.BooleanOptionalAction) or action.nargs == 0:
         return "boolean"

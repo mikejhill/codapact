@@ -809,3 +809,177 @@ def test_readme_badge_uses_a_contract_upstream(tmp_path: Path) -> None:
     assert not result.diagnostics.has_errors
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
     assert "(https://example.com/wiki.json)" in readme and "sync --check" in readme
+
+
+# ---------------------------------------------------------------- review pass 2
+
+
+def test_aliased_paths_with_different_upstreams_conflict() -> None:
+    data = _data()
+    data["sources"][1]["path"] = "./tickets.json"
+    with pytest.raises(ConfigError, match="listed twice with different upstreams"):
+        ProjectConfig.from_data(data, base=Path())
+
+
+def test_a_bad_namespace_is_a_config_error() -> None:
+    data = _data()
+    data["sources"][1]["namespace"] = "docs.---"
+    with pytest.raises(ConfigError, match=r"sources\[1\].namespace"):
+        ProjectConfig.from_data(data, base=Path())
+
+
+def test_persona_env_is_masked_without_personas(generated: tuple[Path, Any]) -> None:
+    _, cli = generated
+    plain = dataclasses.replace(cli.RUNTIME, personas={}, environ={"SITE_PERSONA": "k"})
+    assert "k" in plain._secrets()
+    assert "k" not in dataclasses.replace(plain, personas=cli.RUNTIME.personas)._secrets()
+
+
+def test_replacement_flags_never_collide(tmp_path: Path) -> None:
+    _write(tmp_path)
+    doc = json.loads(json.dumps(TICKETS))
+    doc["paths"]["/tickets"]["get"]["parameters"] = [
+        {"name": name, "in": "query", "schema": {"type": "string"}}
+        for name in ("arg_persona", "persona")
+    ]
+    (tmp_path / "tickets.json").write_text(json.dumps(doc), encoding="utf-8")
+    result = Pipeline(default_registry()).run(
+        ProjectConfig.from_data(_data(), base=tmp_path), dry_run=True
+    )
+    assert result.commands is not None
+    listed = next(
+        c
+        for g in result.commands.root.groups
+        for sub in g.groups
+        for c in sub.commands
+        if c.operation == "list_tickets"
+    )
+    flags = [a.flag.kebab for a in listed.args]
+    assert len(flags) == len(set(flags)) and "arg-arg-persona" in flags
+
+
+def test_fallback_names_never_take_an_explicit_id() -> None:
+    doc = json.loads(json.dumps(TICKETS))
+    doc["paths"] = {
+        "/one": _get("listA", "T"),
+        "/two": _get("listA", "T"),
+        "/three": _get("getTwo", "T"),
+    }
+    api = openapi(doc, strict=False).api
+    assert api is not None
+    from codapact.model.api import HttpBinding
+
+    paths = {op.name: op.binding(HttpBinding).path for op in api.operations}  # type: ignore[union-attr]
+    assert paths["get_two"] == "/three" and paths["get_two_2"] == "/two"
+
+
+def test_persona_flag_is_read_like_argparse(generated: tuple[Path, Any]) -> None:
+    import argparse
+
+    from codapact.runtime import cli_tools
+
+    _, cli = generated
+    for flag in ("--pe", "--per"):
+        _, out, _ = _run(cli, flag, "wiki", "personas")
+        assert json.loads(out)["active"] == ["wiki"]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--persona")
+    parser.add_argument("--verbose", action="store_true")
+    command = parser.add_subparsers().add_parser("run")
+    command.add_argument("--person")
+    assert cli_tools.option_value(parser, ["run", "--person", "x"], "--persona") is None
+    assert cli_tools.option_value(parser, ["--verbose", "--pe=a", "run"], "--persona") == "a"
+    assert (
+        cli_tools.option_value(parser, ["--nope", "x", "--", "--persona", "b"], "--persona") is None
+    )
+    assert cli_tools.option_value(parser, ["--persona"], "--persona") == ""
+
+
+def test_scheme_named_like_the_persona_variable() -> None:
+    api = openapi(TICKETS).api
+    assert api is not None
+    api = dataclasses.replace(api, auth_schemes=(AuthScheme("PerSona", AuthKind.BEARER),))
+    with pytest.raises(ConfigError, match="reads <PREFIX>_PERSONA"):
+        resolve_personas({"personas": PERSONAS}, api)
+
+
+def test_text_binding_decodes_a_json_string() -> None:
+    from codapact.core.net import HttpResponse
+    from codapact.model.api import HttpResponse as Bound
+    from codapact.runtime.protocols.http import HttpAdapter
+
+    adapter = HttpAdapter.__new__(HttpAdapter)
+    bound = Bound("200", "result", "text/plain")
+
+    def payload(body: bytes, kind: str) -> Any:
+        response = HttpResponse(200, {"Content-Type": kind}, body)
+        return adapter._payload(cast(Any, None), response, bound, None, "")
+
+    assert payload(b'"ready"', "application/json") == "ready"
+    assert payload(b"[1]", "application/json") == "[1]"
+    assert payload(b"ready", "application/json") == "ready"
+    assert payload(b'"ready"', "text/plain") == '"ready"'
+
+
+def test_sync_sees_reordered_or_removed_sources(project_file: Path) -> None:
+    from codapact.pipeline.sync import _generated_from
+
+    root = project_file.parent / "py"
+    digest = _generated_from(root, "tickets", ("tickets", "wiki"))
+    assert digest
+    assert _generated_from(root, "tickets", ("wiki", "tickets")) == ""
+    assert _generated_from(root, "tickets", ("tickets",)) == ""
+
+
+def test_shared_namespace_keeps_merged_names() -> None:
+    from codapact.surface.derive import SurfaceOptions, derive_surface
+
+    one, two = openapi(TICKETS).api, openapi(WIKI).api
+    assert one is not None and two is not None
+    api = merge([Part("a", one), Part("b", two)], Diagnostics())
+    surface = derive_surface(api, SurfaceOptions(), Diagnostics())
+    names = {m.name.snake for m in surface.root.methods}
+    assert {"a_get_current_user", "b_get_current_user"} <= names
+
+
+def test_renamed_merged_operations_take_their_new_names() -> None:
+    from codapact.shaping.transforms import Rename
+    from codapact.surface.derive import SurfaceOptions, derive_surface
+
+    one, two = openapi(TICKETS).api, openapi(WIKI).api
+    assert one is not None and two is not None
+    api = merge([Part("a", one, ("a",)), Part("b", two, ("b",))], Diagnostics())
+    renames = {"operations": {"a_get_current_user": "fetch", "list_tickets": "a_get_current_user"}}
+    api = Rename().apply(api, renames, Diagnostics()).api
+    surface = derive_surface(api, SurfaceOptions(trim_namespace=False), Diagnostics())
+    tickets = next(n for n in surface.root.children if n.name is not None and n.name.snake == "a")
+    assert {"fetch", "a_get_current_user"} <= {m.name.snake for m in tickets.methods}
+    wiki = next(n for n in surface.root.children if n.name is not None and n.name.snake == "b")
+    assert "get_current_user" in {m.name.snake for m in wiki.methods}
+
+
+def test_merge_ignores_scope_order_and_warns_on_serverless_parts() -> None:
+    from codapact.model.api import OAuthFlow, OAuthFlowKind
+
+    one = openapi(TICKETS).api
+    assert one is not None
+
+    def oauth(*scopes: str) -> Api:
+        flows = (
+            OAuthFlow(OAuthFlowKind.DEVICE_CODE, token_url="https://t", scopes=scopes),
+            OAuthFlow(OAuthFlowKind.CLIENT_CREDENTIALS, token_url="https://t"),
+        )
+        if scopes[0] == "write":
+            flows = flows[::-1]
+        return dataclasses.replace(
+            one, auth_schemes=(AuthScheme("o", AuthKind.OAUTH2, flows=flows),)
+        )
+
+    diagnostics = Diagnostics()
+    merge([Part("a", oauth("read", "write")), Part("b", oauth("write", "read"))], diagnostics)
+    assert "merge.auth" not in {d.code for d in diagnostics}
+
+    based = dataclasses.replace(one, servers=(Server("https://site.example/core"),))
+    diagnostics = Diagnostics()
+    merge([Part("a", based), Part("b", dataclasses.replace(one, servers=()))], diagnostics)
+    assert "declares no server" in " ".join(d.message for d in diagnostics)

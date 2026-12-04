@@ -22,7 +22,7 @@ from codapact.commands.derive import derive_commands
 from codapact.commands.model import CommandTree
 from codapact.core.diagnostics import Diagnostics, Severity
 from codapact.core.errors import ConfigError, PluginError, expect
-from codapact.core.naming import Name
+from codapact.core.naming import env_variable
 from codapact.model.api import Api
 from codapact.model.merge import Part, merge
 from codapact.model.validate import validate
@@ -365,7 +365,8 @@ def resolve_personas(cli: Mapping[str, Any], api: Api) -> tuple[dict[str, dict[s
         if default is not None:
             raise ConfigError("cli.default_persona needs cli.personas")
         return {}, ""
-    clash = [s.name for s in api.auth_schemes if Name.parse(s.name).screaming == "PERSONA"]
+    # The variable auth reads (env_variable: PerSona is _PERSONA, not _PER_SONA).
+    clash = [s.name for s in api.auth_schemes if env_variable("X", s.name) == "X_PERSONA"]
     if clash:
         raise ConfigError(
             f"auth scheme {clash[0]!r} reads <PREFIX>_PERSONA, which cli.personas uses; rename it"

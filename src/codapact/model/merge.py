@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
@@ -71,7 +72,13 @@ def merge(
     first = parts[0].api
     urls = [s.url for s in first.servers]
     for part in parts[1:]:
-        if part.api.servers and [s.url for s in part.api.servers] != urls:
+        if not part.api.servers and urls and urlsplit(urls[0]).path.strip("/"):
+            diagnostics.warning(
+                "merge.servers",
+                f"source {part.name!r} declares no server; its paths will be sent under "
+                f"{urls[0]} (shape it with server:)",
+            )
+        elif part.api.servers and [s.url for s in part.api.servers] != urls:
             diagnostics.warning(
                 "merge.servers",
                 f"source {part.name!r} has other servers than {parts[0].name!r}; its "
@@ -110,7 +117,30 @@ def _schemes(parts: Sequence[Part], diagnostics: Diagnostics) -> tuple[AuthSchem
 
 
 def _same_scheme(one: AuthScheme, other: AuthScheme) -> bool:
-    """Equal schemes; docs only matter for custom schemes, where they are the identity."""
+    """Equal schemes; docs only matter for custom schemes, where they are the identity.
+
+    The order of OAuth flows and of their scopes does not matter.
+    """
     if one.kind is AuthKind.CUSTOM:
         return one == other
-    return dataclasses.replace(one, docs="") == dataclasses.replace(other, docs="")
+    return _canonical(one) == _canonical(other)
+
+
+def _canonical(scheme: AuthScheme) -> AuthScheme:
+    flows = sorted(
+        (dataclasses.replace(f, scopes=tuple(sorted(set(f.scopes)))) for f in scheme.flows),
+        key=lambda f: f.kind.value,
+    )
+    return dataclasses.replace(scheme, docs="", flows=tuple(flows))
+
+
+def forget_merged_names(api: Api, names: Iterable[str]) -> Api:
+    """Drop ``names`` from the merge's record: a shape step renamed those operations."""
+    gone = set(names)
+    extensions = tuple(
+        (key, {k: v for k, v in value.items() if k not in gone})
+        if key == MERGED_NAMES and isinstance(value, dict)
+        else (key, value)
+        for key, value in api.extensions
+    )
+    return dataclasses.replace(api, extensions=extensions)

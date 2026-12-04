@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import posixpath
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -153,11 +154,13 @@ class ProjectConfig:
                     )
             upstreams: dict[str, str | None] = {}
             for s in sources:
-                if s.location in upstreams and upstreams[s.location] != s.upstream:
+                # a.json and ./a.json are one file: compare the path sync writes to.
+                key = posixpath.normpath(s.location.replace("\\", "/"))
+                if key in upstreams and upstreams[key] != s.upstream:
                     raise ConfigError(
                         f"sources: {s.location} is listed twice with different upstreams"
                     )
-                upstreams[s.location] = s.upstream
+                upstreams[key] = s.upstream
         api = _mapping(data.get("api", {}), "api")
         if set(api) - {"name", "version", "docs"} or not all(
             isinstance(v, str) and v.strip() for v in api.values()
@@ -248,6 +251,10 @@ def _source(value: Any, where: str, *, named: bool) -> SourceConfig:
     namespace = source.get("namespace", name)
     if not isinstance(namespace, str):
         raise ConfigError(f"{where}.namespace must be a string ('' for none)")
+    try:
+        segments = tuple(Name.parse(p).snake for p in namespace.split(".") if p)
+    except ValueError:
+        raise ConfigError(f"{where}.namespace: {namespace!r} is not a dotted name") from None
     shape = source.get("shape", [])
     if not isinstance(shape, list):
         raise ConfigError(f"{where}.shape must be a list of steps")
@@ -259,7 +266,7 @@ def _source(value: Any, where: str, *, named: bool) -> SourceConfig:
         max_bytes=max_bytes,
         upstream=upstream,
         name=name,
-        namespace=tuple(Name.parse(p).snake for p in namespace.split(".") if p),
+        namespace=segments,
         shape=tuple(shape),
     )
 

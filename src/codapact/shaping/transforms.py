@@ -29,6 +29,7 @@ from codapact.model.api import (
     Server,
 )
 from codapact.model.authspec import scheme_from_config
+from codapact.model.merge import forget_merged_names
 from codapact.model.rewrite import reachable_types, rename_types, unwrap
 from codapact.model.types import (
     ListOf,
@@ -187,6 +188,8 @@ class Rename:
                 for op in api.operations
             ),
         )
+        # A renamed operation takes the name it is given, not a merged source's name.
+        api = forget_merged_names(api, [*operations, *map(str, operations.values())])
         changes += [{"operation": old, "to": new} for old, new in operations.items()]
 
         for key, new in dict(config.get("fields", {})).items():

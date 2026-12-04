@@ -220,6 +220,7 @@ class _Translator:
         schemes = self.security_schemes(components)
         operations: list[m.Operation] = []
         used: set[str] = set()
+        found: list[tuple[m.Operation, str, str, str]] = []
         skipped = 0
         for path, item in paths.items():
             if not isinstance(item, dict):
@@ -238,23 +239,28 @@ class _Translator:
                     operation = self.operation(path, method, item, item[method], where)
                 except Unsupported:
                     continue
-                if operation.name in used and not self.strict:
-                    # A contract bug (one operationId on two paths): name the later one
-                    # after its method and path, as if it had no operationId.
-                    derived = base = _derive_operation_name(method, path)
-                    number = 2
-                    while derived in used:
-                        derived, number = f"{base}_{number}", number + 1
-                    self.diagnostics.warning(
-                        "openapi.duplicate-name",
-                        f"operation name {operation.name!r} is taken; named {derived!r}",
-                        where,
-                    )
-                    operation = dataclasses.replace(operation, name=derived)
-                if operation.name in used:
-                    raise ContractError(f"{where}: duplicate operation name {operation.name!r}")
-                used.add(operation.name)
-                operations.append(operation)
+                found.append((operation, method, path, where))
+        # Names the contract gives are reserved first, so repairing a duplicate never
+        # takes a name another operation owns.
+        reserved = {operation.name for operation, *_ in found}
+        for operation, method, path, where in found:
+            if operation.name in used and not self.strict:
+                # A contract bug (one operationId on two paths): name the later one
+                # after its method and path, as if it had no operationId.
+                derived = base = _derive_operation_name(method, path)
+                number = 2
+                while derived in used or derived in reserved:
+                    derived, number = f"{base}_{number}", number + 1
+                self.diagnostics.warning(
+                    "openapi.duplicate-name",
+                    f"operation name {operation.name!r} is taken; named {derived!r}",
+                    where,
+                )
+                operation = dataclasses.replace(operation, name=derived)
+            if operation.name in used:
+                raise ContractError(f"{where}: duplicate operation name {operation.name!r}")
+            used.add(operation.name)
+            operations.append(operation)
         if not operations:
             self.diagnostics.warning("openapi.empty", "contract declares no supported operations")
         api = m.Api(

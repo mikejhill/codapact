@@ -104,10 +104,11 @@ def sync(
     if written:
         _atomic(local, remote.content)
     digest = hashlib.sha256(local.read_bytes()).hexdigest() if local.is_file() else None
+    order = tuple(s.name for s in config.sources) if config.merged else ()
     behind = tuple(
         root
         for root in _outputs(config)
-        if _generated_from(root, source.name) not in (None, digest)
+        if _generated_from(root, source.name, order) not in (None, digest)
     )
     return SyncResult(state, local, url, old, new, added, removed, written, behind)
 
@@ -116,10 +117,12 @@ def _outputs(config: ProjectConfig) -> list[Path]:
     return list(dict.fromkeys(t.output for t in config.targets))
 
 
-def _generated_from(root: Path, name: str = "") -> str | None:
+def _generated_from(root: Path, name: str = "", order: tuple[str, ...] = ()) -> str | None:
     """The digest an output directory's manifest records for a contract, if any.
 
-    ``name`` picks one contract of several (``sources:``).
+    ``name`` picks one contract of several (``sources:``); ``order`` is the configured
+    list of sources, and output generated from another list (reordered, a source
+    removed) is behind whatever its digests say.
     """
     manifest = read_manifest(root) or {}
     source = manifest.get("source")
@@ -127,6 +130,9 @@ def _generated_from(root: Path, name: str = "") -> str | None:
         listed = source.get("sources") if isinstance(source, dict) else None
         if not isinstance(listed, list):
             return None if not manifest else ""  # generated before this source was added
+        names = [s.get("name") for s in listed if isinstance(s, dict)]
+        if order and tuple(names) != order:
+            return ""  # merged from another list of sources: regenerate
         source = next((s for s in listed if isinstance(s, dict) and s.get("name") == name), None)
         if source is None:
             return ""  # the output has no trace of this source: behind
