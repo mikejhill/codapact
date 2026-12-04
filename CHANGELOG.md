@@ -2,6 +2,18 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.21.0](https://github.com/mikejhill/codapact/compare/v0.20.0...v0.21.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** generated --arg-query/--arg-config/--arg-version (and similar) flags are now --query/--config/--version on those commands; regenerate codas.
+
+### Features
+
+* **cli:** API parameters keep global option names ([#102](https://github.com/mikejhill/codapact/issues/102)) ([378ff03](https://github.com/mikejhill/codapact/commit/378ff03740af146d25b7f23033fe35339ec2eae4))
+* contract patches, read-only mode, --slim, and CRLF-safe generation ([#106](https://github.com/mikejhill/codapact/issues/106)) ([a859384](https://github.com/mikejhill/codapact/commit/a859384dfbce7cc33e8b36847f7a16c238a7d47d))
+
 ## [0.20.0](https://github.com/mikejhill/codapact/compare/v0.19.1...v0.20.0) (2026-12-04)
 
 
