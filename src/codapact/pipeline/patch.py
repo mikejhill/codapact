@@ -86,7 +86,12 @@ def _apply(document: Any, op: Mapping[str, Any]) -> Any:
         _get(document, op["path"])  # must exist
         if op["path"] == "":
             return copy.deepcopy(op["value"])
-        document = _remove(document, op["path"])
+        parent, last = _parent(document, op["path"])
+        # In place: object member order can matter to the translator (media types).
+        parent[_index(parent, last) if isinstance(parent, list) else last] = copy.deepcopy(
+            op["value"]
+        )
+        return document
     return _add(document, op["path"], copy.deepcopy(op["value"]))
 
 

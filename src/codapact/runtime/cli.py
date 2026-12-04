@@ -778,16 +778,17 @@ class CliRuntime:
         text = str(value).strip().lower()
         if text in {"1", "true", "yes", "on"}:
             return True
-        if text in {"", "0", "false", "no", "off"}:
+        if text in {"0", "false", "no", "off"}:
             return False
         raise CodapactError(f"{key} ({where}) must be true or false")
 
     def _guard_read_only(self, args: argparse.Namespace) -> None:
         """Refuse a command that changes data when read-only mode is on (dry runs pass)."""
         meta = getattr(args, "meta", None) or {}
+        on = self._switch(args, "read_only")  # a bad value fails even for reads
         if meta.get("read_only", False) or getattr(args, "dry_run", False):
             return
-        if self._switch(args, "read_only"):
+        if on:
             words = getattr(args, "command_words", "") or meta.get("operation", "")
             raise CodapactError(
                 f"{words} changes data and read-only mode is on (--read-only, "
@@ -1707,7 +1708,7 @@ class CliRuntime:
             self.apply_defaults(args)
             fmt = self.output_format(args)
             self._guard_read_only(args)
-            slim = self.slim if self._switch(args, "slim") else ()
+            slim = self.slim if self.slim and self._switch(args, "slim") else ()
             client = make_client(self._client_options(args, err))
             query = getattr(args, "query", None)
             fields = getattr(args, "pick", None)
@@ -2145,16 +2146,29 @@ would otherwise turn on ``--allow-private``."""
 def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[str]) -> None:
     """Refuse an abbreviated guarded switch on the parser that reads it (root or command)."""
     here = parser
+    skip = False
     for word in words:
+        if skip:  # the value of the option before it, not a command name
+            skip = False
+            continue
         if word == "--":
             return
-        name = word.partition("=")[0]
-        if not name.startswith("--"):
+        name, eq, _ = word.partition("=")
+        if not name.startswith("-") or name == "-":
             sub = cli_tools.subcommands(here)
             if sub is not None and word in sub.choices:
                 here = sub.choices[word]
             continue
-        if name in here._option_string_actions:
+        options = here._option_string_actions
+        if name.startswith("--") and name not in options:
+            found = {options[o] for o in options if o.startswith(name)}
+            action = found.pop() if len(found) == 1 else None
+        else:
+            action = options.get(name[:2] if not name.startswith("--") else name)
+            if action is not None and not name.startswith("--") and len(name) > 2:
+                eq = "="  # -ojson carries its value
+        skip = action is not None and action.nargs != 0 and not eq
+        if name in options or not name.startswith("--"):
             continue
         for switch in GUARDED_SWITCHES:
             if switch.startswith(name) and name != switch:

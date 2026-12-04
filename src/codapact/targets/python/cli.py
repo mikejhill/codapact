@@ -16,6 +16,7 @@ from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.errors import PluginError, expect
 from codapact.core.naming import Name, env_variable
 from codapact.model.api import Api, AuthKind, login_check_problem
+from codapact.model.settings import check_setting_variables
 from codapact.model.types import ListOf, Nullable, Record, Ref, ScalarKind, TypeExpr
 from codapact.plugins.protocol import GeneratedFile, GenerationRequest, GenerationResponse
 from codapact.targets.python.e2e import render_suite
@@ -43,6 +44,7 @@ class PythonCliTarget:
             raise PluginError("python-cli needs a command tree")
         options = PythonOptions.from_request(request)
         tree = request.commands
+        _settings_free(request)
         root = f"src/{options.package}"
         files = (
             GeneratedFile(
@@ -194,6 +196,14 @@ def _previous_programs(request: GenerationRequest) -> tuple[str, ...]:
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name):
             raise PluginError(f"cli.previous_programs: invalid program name {name!r}")
     return names
+
+
+def _settings_free(request: GenerationRequest) -> None:
+    """The runtime's own settings must not share a variable with a credential."""
+    settings = ("read_only", "slim") if request.options.get("slim") else ("read_only",)
+    check_setting_variables(
+        request.api, settings, "the generated CLI", request.options.get("auth") or {}
+    )
 
 
 def _slim(request: GenerationRequest) -> tuple[str, ...]:

@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,9 +22,9 @@ from codapact.commands.derive import derive_commands
 from codapact.commands.model import CommandTree
 from codapact.core.diagnostics import Diagnostics, Severity
 from codapact.core.errors import ConfigError, PluginError, expect
-from codapact.core.naming import env_variable
-from codapact.model.api import Api, AuthKind
+from codapact.model.api import Api
 from codapact.model.merge import Part, merge
+from codapact.model.settings import check_setting_variables
 from codapact.model.validate import validate
 from codapact.pipeline import patch, writer
 from codapact.pipeline.config import ProjectConfig, SourceConfig, TargetConfig
@@ -202,7 +202,6 @@ class Pipeline:
                 for key in ("auth_plugin", "auth", "previous_programs", "extensions", "slim"):
                     if key in config.cli:
                         options.setdefault(key, config.cli[key])
-                check_setting_variables(api, ("read_only", "slim"), "the generated CLI")
                 if _skill_enabled(config):
                     options.setdefault("skill", _skill_option(config))
                 personas, default = resolve_personas(config.cli, api)
@@ -348,24 +347,6 @@ PERSONA_KEYS = frozenset({"description", "include", "exclude"})
 _PERSONA_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 
 
-def check_setting_variables(api: Api, settings: Sequence[str], user: str) -> None:
-    """Fail when an auth scheme reads ``<PREFIX>_<SETTING>``, which ``user`` needs.
-
-    Matches the variable auth reads (``env_variable``: PerSona is _PERSONA, not
-    _PER_SONA); basic reads _USERNAME and _PASSWORD after it, custom schemes none.
-    """
-    for setting in settings:
-        wanted = env_variable("X", setting)
-        for scheme in api.auth_schemes:
-            if scheme.kind in (AuthKind.BASIC, AuthKind.CUSTOM):
-                continue
-            if env_variable("X", scheme.name) == wanted:
-                variable = wanted.replace("X_", "<PREFIX>_", 1)
-                raise ConfigError(
-                    f"auth scheme {scheme.name!r} reads {variable}, which {user} uses; rename it"
-                )
-
-
 def resolve_personas(cli: Mapping[str, Any], api: Api) -> tuple[dict[str, dict[str, Any]], str]:
     """Resolve ``cli.personas`` to the operations each persona shows.
 
@@ -388,7 +369,7 @@ def resolve_personas(cli: Mapping[str, Any], api: Api) -> tuple[dict[str, dict[s
         if default is not None:
             raise ConfigError("cli.default_persona needs cli.personas")
         return {}, ""
-    check_setting_variables(api, ("persona",), "cli.personas")
+    check_setting_variables(api, ("persona",), "cli.personas", cli.get("auth"))
     if not isinstance(raw, Mapping) or not raw:
         raise ConfigError("cli.personas must map persona names to settings")
     resolved: dict[str, dict[str, Any]] = {}

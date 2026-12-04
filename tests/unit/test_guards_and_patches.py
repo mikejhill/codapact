@@ -242,7 +242,7 @@ def test_handlers_without_traits_count_as_writes(cli: Any) -> None:
 
 def test_schemes_may_not_read_setting_variables(tmp_path: Path) -> None:
     from codapact.model.api import AuthKind, AuthScheme
-    from codapact.pipeline.pipeline import check_setting_variables
+    from codapact.model.settings import check_setting_variables
     from tests.support import openapi
 
     api = openapi(TICKETS).api
@@ -269,3 +269,59 @@ def test_slim_help_escapes_percent_and_empty_config_is_checked(tmp_path: Path) -
 
     with pytest.raises(PluginError, match="cli.slim"):
         Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+
+
+def test_review_two_runtime_fixes(cli: Any) -> None:
+    # an option value that names a command is not that command
+    code, _, err = _run(cli, "--dry-run", "--query", "describe", "tickets", "tickets", "get", "1")
+    assert "after a paginated command" not in err
+    code, _, err = _run(cli, "-o", "json", "--all", "tickets", "tickets", "list")
+    assert code == 2 and "after a paginated command" in err
+    code, out, err = _run(cli, "-ojson", "--dry-run", "tickets", "tickets", "list")
+    assert code == 0 and "GET" in out, err
+    code, _, err = _run(cli, "--dry-run", "tickets", "tickets", "list", env={"SITE_READ_ONLY": " "})
+    assert code == 2 and "true or false" in err  # blank is not "off", even for a read
+    code, _, _ = _run(
+        cli, "--dry-run", "tickets", "tickets", "list", env={"SITE_READ_ONLY": "treu"}
+    )
+    assert code == 2
+
+
+def test_slim_setting_is_ignored_without_keys(tmp_path: Path) -> None:
+    _write(tmp_path)
+    data = _data()
+    del data["cli"]["default_persona"]
+    result = Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
+    assert not result.diagnostics.has_errors
+    _, plain = import_generated(tmp_path / "py" / "src", "site_cli")
+    code, _, _ = _run(plain, "--dry-run", "tickets", "tickets", "list", env={"SITE_SLIM": "x"})
+    assert code == 0
+
+
+def test_credential_fields_may_not_read_setting_variables() -> None:
+    import dataclasses
+
+    from codapact.model.api import AuthKind, AuthScheme
+    from codapact.model.settings import check_setting_variables
+    from tests.support import openapi
+
+    api = openapi(TICKETS).api
+    assert api is not None
+    api = dataclasses.replace(api, auth_schemes=(AuthScheme("read", AuthKind.CUSTOM),))
+    auth = {"read": {"fields": {"only": {}}}}
+    with pytest.raises(ConfigError, match="credential field read.only"):
+        check_setting_variables(api, ("read_only",), "the generated CLI", auth)
+    check_setting_variables(api, ("read_only",), "the generated CLI", {"read": "x"})
+
+
+def test_replace_keeps_member_order() -> None:
+    doc = {"a": 1, "b": 2, "l": [1, 2]}
+    ops = patch.check(
+        [
+            {"op": "replace", "path": "/a", "value": 3},
+            {"op": "replace", "path": "/l/0", "value": 9},
+        ],
+        "p",
+    )
+    out = patch.apply(doc, ops)
+    assert list(out) == ["a", "b", "l"] and out == {"a": 3, "b": 2, "l": [9, 2]}
