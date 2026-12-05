@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.22.0](https://github.com/mikejhill/codapact/compare/v0.21.1...v0.22.0) (2026-12-05)
+
+
+### Features
+
+* safe live e2e, agent output guidance, server error reasons, compact jsonl ([#110](https://github.com/mikejhill/codapact/issues/110)) ([14f33cb](https://github.com/mikejhill/codapact/commit/14f33cb1e01aeac2d93ea357dcc9febb5432451b))
+
 ## [0.21.1](https://github.com/mikejhill/codapact/compare/v0.21.0...v0.21.1) (2026-12-04)
 
 
