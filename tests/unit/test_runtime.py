@@ -329,6 +329,8 @@ def test_next_page_links_yield_their_cursor() -> None:
     assert _cursor(api, "/p?cursor=a&cursor=b", op, "cursor") is None  # ambiguous: stop
     assert _cursor(api, "/p?cursor=a&cursor=a", op, "cursor") == "a"  # repeats agree
     assert _cursor(api, "/p?cursor=a&cursor=", op, "cursor") is None  # a blank: stop
+    assert _cursor(api, "./p?cursor=%20", op, "cursor") is None
+    assert _cursor(api, "HTTP://[broken/p?cursor=7", op, "cursor") is None  # malformed
     assert _cursor(api, "./p?cursor=a", op, "cursor") == "a"
     assert _cursor(api, "HTTPS://x.example/p?cursor=a", op, "cursor") == "a"
     assert _cursor(api, "abc==", op, "cursor") == "abc=="  # a bare cursor is used as is
@@ -354,7 +356,15 @@ def test_link_cursors_decode_to_an_integer_param() -> None:
     )
     numbered = dataclasses.replace(op, params=params)
     assert _cursor(api, "/pets?cursor=7", numbered, "cursor") == 7
-    assert _cursor(api, "/pets?cursor=x7", numbered, "cursor") == "x7"
+    assert _cursor(api, "/pets?cursor=x7", numbered, "cursor") is None  # not a number: stop
     assert _cursor(api, "/pets?cursor=-7", numbered, "cursor") == -7
     assert _cursor(api, "/pets?cursor=0", numbered, "cursor") == 0
-    assert _cursor(api, "/pets?cursor=%C2%B2", numbered, "cursor") == "\u00b2"  # not int()
+    assert _cursor(api, "/pets?cursor=%C2%B2", numbered, "cursor") is None
+    assert _cursor(api, "./p?cursor=-" + "9" * 5000, numbered, "cursor") is None  # too long
+
+
+def test_empty_cursors_end_paging_but_zero_does_not() -> None:
+    from codapact.runtime.client import _ended
+
+    assert all(_ended(c) for c in (None, False, "", [], {}))
+    assert not any(_ended(c) for c in (0, 0.0, "0", "a", [1]))

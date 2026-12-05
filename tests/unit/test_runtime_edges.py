@@ -211,7 +211,7 @@ def test_error_bodies_outside_the_contract_are_kept_short() -> None:
     assert body(b'{"errorMessages": ["bad JQL"]}', "application/json") == {
         "errorMessages": ["bad JQL"]
     }
-    assert body(b"x" * (ERROR_TEXT_LIMIT + 5)) == "x" * ERROR_TEXT_LIMIT + "..."
+    assert body(b"x" * (ERROR_TEXT_LIMIT + 5)) == "x" * (ERROR_TEXT_LIMIT - 5) + "..."  # quotes fit
     assert body(b"  \n") is None
 
 
@@ -230,7 +230,9 @@ def test_error_bodies_outside_the_contract_hide_credentials() -> None:
         "why": "Basic ***",
     }
     big = body(b'{"reason": "' + b"x" * (ERROR_TEXT_LIMIT * 2) + b'"}', "application/json")
-    assert isinstance(big, str) and len(big) == ERROR_TEXT_LIMIT + 3
+    assert isinstance(big, str) and len(json.dumps(big)) <= ERROR_TEXT_LIMIT
+    quoted = body(json.dumps(["a"] * 400).encode(), "application/json")
+    assert isinstance(quoted, str) and len(json.dumps(quoted)) <= ERROR_TEXT_LIMIT
 
 
 def test_redaction_covers_every_cookie_and_shared_names() -> None:
@@ -238,6 +240,9 @@ def test_redaction_covers_every_cookie_and_shared_names() -> None:
 
     assert _redact_text("Cookie: theme=dark; sid=EXAMPLE\nnext") == "Cookie: ***\nnext"
     assert _redact_text("passwd=EXAMPLE session=abc") == "passwd=*** session=***"
+    assert _redact_text("session_id=example; page=2") == "session_id=***; page=2"
+    assert _redact_text("upstream: Cookie: theme=dark; sid=x") == "upstream: Cookie: ***"
+    assert _redact_text("Cookie:\nreason: bad query") == "Cookie:\nreason: bad query"
 
 
 def test_undeclared_json_errors_are_redacted_and_bounded() -> None:

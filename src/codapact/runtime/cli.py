@@ -816,6 +816,8 @@ class CliRuntime:
     def _guard_saved_state(self, builtin: str, args: argparse.Namespace) -> None:
         """Refuse built-ins that change saved logins or files when read-only mode is on."""
         action = getattr(args, f"{builtin}_action", None)
+        if builtin == "skill" and getattr(args, "dry_run", False):
+            return  # skill install --dry-run only shows what it would write
         if (builtin, action) in MUTATING_BUILTINS and self._switch(args, "read_only"):
             raise CodapactError(
                 f"{builtin} {action} changes saved state and read-only mode is on "
@@ -1290,10 +1292,6 @@ class CliRuntime:
             args.argv_words = tuple(words)
             builtin = getattr(args, "builtin", None)
             if builtin is not None:
-                try:
-                    self._guard_saved_state(builtin, args)
-                except CodapactError as error:
-                    return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
                 return self._builtin(builtin, args, parser, load_model, out, err)
             return self.run(args, make_client, args.handler, stdout=out, stderr=err)
         except KeyboardInterrupt:
@@ -1312,6 +1310,10 @@ class CliRuntime:
     ) -> int:
         token = _error_format.set(self._args_error_mode(args))
         try:
+            try:
+                self._guard_saved_state(name, args)
+            except CodapactError as error:
+                return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
             if name == "completion":
                 out.write(cli_tools.completion_script(self.program, args.shell))
                 return EXIT_OK

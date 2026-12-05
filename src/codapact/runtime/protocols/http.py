@@ -270,17 +270,24 @@ _HIDDEN_KEYS = (
     r"id[_-]?token|client[_-]?secret|password|passwd|secret|session|token"
 )
 _SECRET_NAMES = re.compile(rf"{_HIDDEN_KEYS}|cookie", re.IGNORECASE)
-_SECRET_COOKIES = re.compile(r"(?im)^(\s*(?:set-)?cookie\s*:\s*).+$")
-_SECRET_PAIRS = re.compile(
-    rf"(?i)({_HIDDEN_KEYS}|cookie)(\"?\s*[:=]\s*)"
-    r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)\s+)?[^\s,;&}]+)"
+_SECRET_COOKIES = re.compile(r"(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)(?=\S)[^\r\n]+")
+_PAIRS = re.compile(
+    r"([A-Za-z][\w.-]*)(\"?[ \t]*[:=][ \t]*)"
+    r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)[ \t]+)?[^\s,;&}]+)",
+    re.IGNORECASE,
 )
 _SECRET_SCHEMES = re.compile(r"(?i)\b(bearer|basic|digest|token)\s+[A-Za-z0-9._~+/=-]{6,}")
 
 
+def _hide_pair(match: re.Match[str]) -> str:
+    key, separator, _ = match.groups()
+    return f"{key}{separator}***" if _SECRET_NAMES.search(key) else match.group(0)
+
+
 def _redact_text(text: str) -> str:
-    text = _SECRET_COOKIES.sub(r"\1***", text)  # every cookie on the line, not the first
-    text = _SECRET_PAIRS.sub(r"\1\2***", text)
+    """Mask credentials in text with the same key test as JSON objects (``session_id``)."""
+    text = _SECRET_COOKIES.sub(r"\1***", text)  # every cookie in the header, not the first
+    text = _PAIRS.sub(_hide_pair, text)
     return _SECRET_SCHEMES.sub(r"\1 ***", text)
 
 
@@ -305,11 +312,30 @@ def _raw_error(response: HttpResponse, operation: str) -> Any:
     try:
         value = _redact(parse_json(response, operation))
         text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
-        shown = json.dumps(value, ensure_ascii=False, indent=2, default=str)  # as printed
-        if len(shown) <= ERROR_TEXT_LIMIT:
+        if len(text) <= ERROR_TEXT_LIMIT and _printed_size(value) <= ERROR_TEXT_LIMIT:
             return value
     except Exception:  # noqa: BLE001 - any body that is not JSON is shown as text
         text = _redact_text(response.body.decode("utf-8", errors="replace").strip())
-    if len(text) > ERROR_TEXT_LIMIT:
-        text = text[:ERROR_TEXT_LIMIT] + "..."
-    return text or None
+    return _shortened(text) or None
+
+
+def _printed_size(value: Any) -> int:
+    """Return how many characters ``emit_error`` prints for ``value`` (indented JSON).
+
+    Called only once the compact form fits the limit, so the indented copy stays small.
+    """
+    return len(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+
+
+def _shortened(text: str) -> str:
+    """Cut ``text`` so that, printed as a JSON string with its escapes, it fits the limit."""
+    if len(json.dumps(text, ensure_ascii=False)) <= ERROR_TEXT_LIMIT:
+        return text
+    low, high = 0, min(len(text), ERROR_TEXT_LIMIT)
+    while low < high:  # the longest prefix that fits, escapes included
+        middle = (low + high + 1) // 2
+        if len(json.dumps(text[:middle] + "...", ensure_ascii=False)) <= ERROR_TEXT_LIMIT:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low] + "..."

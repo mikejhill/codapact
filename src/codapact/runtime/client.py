@@ -159,7 +159,7 @@ class RuntimeClient:
                 cursor = _cursor(
                     self.api, _dig(page, strategy.next_cursor), operation, strategy.cursor_param
                 )
-                if cursor is None or cursor == "" or cursor is False or not items:
+                if _ended(cursor) or not items:
                     return
                 arguments[strategy.cursor_param] = cursor
             elif isinstance(strategy, PagePagination):
@@ -222,14 +222,29 @@ def _cursor(api: Api, value: Any, operation: Operation, param: str) -> Any:
     placed = operation.binding(HttpBinding)
     params = placed.params if placed else ()
     wire = next((b.wire_name for b in params if b.param == param), param)
-    found = parse_qs(urlsplit(value).query, keep_blank_values=True).get(wire, [])
-    if not found or "" in found or len(set(found)) != 1:
+    try:
+        query = urlsplit(value).query
+    except ValueError:  # a malformed link: no next page we can request
+        return None
+    found = parse_qs(query, keep_blank_values=True).get(wire, [])
+    if not found or any(not v.strip() for v in found) or len(set(found)) != 1:
         return None
     cursor = found[0]
     declared = next((p.type for p in operation.params if p.name == param), None)
     target = unwrap(api, declared) if declared is not None else None
-    integer = isinstance(target, Primitive) and target.scalar is ScalarKind.INTEGER
-    return int(cursor) if integer and _INTEGER.fullmatch(cursor) else cursor
+    if isinstance(target, Primitive) and target.scalar is ScalarKind.INTEGER:
+        try:
+            return int(cursor) if _INTEGER.fullmatch(cursor) else None
+        except ValueError:  # too many digits to convert
+            return None
+    return cursor
+
+
+def _ended(cursor: Any) -> bool:
+    """Whether a next cursor means "no more pages": missing, false, or empty (but not 0)."""
+    if cursor is None or cursor is False:
+        return True
+    return not cursor and not isinstance(cursor, int | float)
 
 
 def _dig(value: Any, path: tuple[str, ...]) -> Any:

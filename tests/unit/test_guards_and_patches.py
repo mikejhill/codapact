@@ -357,3 +357,20 @@ def test_read_only_refuses_builtins_that_change_saved_state(cli: Any) -> None:
     assert code == 2 and "auth logout changes saved state" in err
     code, _, _ = _run(cli, "--read-only", "auth", "status")  # reading is fine
     assert code == 0
+    code, _, err = _run(cli, "--read-only", "--error-format", "json", "auth", "logout")
+    assert code == 2 and json.loads(err)["error"]["type"] == "usage"
+
+
+def test_skill_install_previews_pass_the_read_only_guard() -> None:
+    import argparse
+
+    from codapact.core.errors import CodapactError
+    from codapact.runtime.cli import CliRuntime
+
+    runtime = CliRuntime("acme", "ACME", {})
+    preview = argparse.Namespace(skill_action="install", dry_run=True, read_only=True)
+    runtime._guard_saved_state("skill", preview)  # shows what it would write: allowed
+    with pytest.raises(CodapactError, match="skill install changes saved state"):
+        runtime._guard_saved_state(
+            "skill", argparse.Namespace(skill_action="install", read_only=True)
+        )
