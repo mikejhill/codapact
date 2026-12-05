@@ -231,3 +231,23 @@ def test_error_bodies_outside_the_contract_hide_credentials() -> None:
     }
     big = body(b'{"reason": "' + b"x" * (ERROR_TEXT_LIMIT * 2) + b'"}', "application/json")
     assert isinstance(big, str) and len(big) == ERROR_TEXT_LIMIT + 3
+
+
+def test_redaction_covers_every_cookie_and_shared_names() -> None:
+    from codapact.runtime.protocols.http import _redact_text
+
+    assert _redact_text("Cookie: theme=dark; sid=EXAMPLE\nnext") == "Cookie: ***\nnext"
+    assert _redact_text("passwd=EXAMPLE session=abc") == "passwd=*** session=***"
+
+
+def test_undeclared_json_errors_are_redacted_and_bounded() -> None:
+    from codapact.runtime.protocols.http import ERROR_TEXT_LIMIT
+
+    c, _ = client(lambda r: json_response(502, {"password": "p", "why": "x" * 50}))
+    with pytest.raises(ApiError) as caught:
+        c.call("list_things", {})
+    assert caught.value.payload == {"password": "***", "why": "x" * 50}
+    c, _ = client(lambda r: json_response(502, [0] * ERROR_TEXT_LIMIT))
+    with pytest.raises(ApiError) as caught:
+        c.call("list_things", {})
+    assert isinstance(caught.value.payload, str)  # pretty-printed it would not fit

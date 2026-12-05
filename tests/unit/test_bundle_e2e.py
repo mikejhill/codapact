@@ -318,7 +318,6 @@ def test_render_suite_for_graphql() -> None:
         ({"scenarios": [{"run": ["a"], "expect": {"status": 1}}]}, "expect allows"),
         ({"scenarios": [{"run": ["a"], "env": []}]}, "env must map"),
         ({"scenarios": [{"run": ["a"], "destructive": "yes"}]}, "destructive must be true"),
-        ({"scenarios": [{"run": ["auth", "logout"]}]}, "auth logout changes saved state"),
     ],
 )
 def test_e2e_config_is_validated(config: dict[str, Any], message: str) -> None:
@@ -581,7 +580,6 @@ def test_a_write_in_an_unmarked_scenario_says_to_mark_it(tmp_path: Path) -> None
 
 def test_generated_suites_are_version_2_so_older_runners_refuse_them() -> None:
     assert suite_for(library_api())["suite_version"] == 2
-    assert e2e._validated({"scenarios": [{"run": ["auth", "logout"], "destructive": True}]})
 
 
 def test_the_credential_probe_runs_read_only(tmp_path: Path) -> None:

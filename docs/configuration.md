@@ -427,8 +427,9 @@ command built from its own `describe` entry.
 
 Read-only mode refuses every command without the `read_only` trait (exit `2`, before any
 request); `--dry-run` still shows what it would send. Use it to keep an agent from changing
-data: personas only hide commands, they do not block them. It covers API commands; the local
-`auth` and `skill` commands are not API calls and keep working. Values are `1`/`true`/`yes`/`on`
+data: personas only hide commands, they do not block them. It also refuses the local commands
+that change saved state (`auth login`, `logout`, `renew`, `use` and `skill install`); `auth
+status`, `auth profiles` and `skill show` keep working. Values are `1`/`true`/`yes`/`on`
 or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "off". An auth
 scheme whose variable would be `<PREFIX>_READ_ONLY` or `<PREFIX>_SLIM` is a generation error.
 

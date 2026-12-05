@@ -96,7 +96,7 @@ class HttpAdapter:
             payload = (
                 self._payload(operation, response, bound, case.type, f"$error.{error_name}")
                 if case is not None and bound is not None
-                else parse_json(response, operation.name)
+                else None
             )
         except Exception:  # noqa: BLE001 - an undecodable error body must not hide the status
             payload = None
@@ -265,20 +265,21 @@ def _quoted(text: str) -> str:
 ERROR_TEXT_LIMIT = 2000
 """Characters of an error body outside the contract kept for the error message."""
 
-_SECRET_NAMES = re.compile(
-    r"authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|"
-    r"client[_-]?secret|password|passwd|secret|token|session",
-    re.IGNORECASE,
+_HIDDEN_KEYS = (
+    r"(?:proxy-)?authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|client[_-]?secret|password|passwd|secret|session|token"
 )
+_SECRET_NAMES = re.compile(rf"{_HIDDEN_KEYS}|cookie", re.IGNORECASE)
+_SECRET_COOKIES = re.compile(r"(?im)^(\s*(?:set-)?cookie\s*:\s*).+$")
 _SECRET_PAIRS = re.compile(
-    r"(?i)((?:proxy-)?authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|"
-    r"refresh[_-]?token|client[_-]?secret|password|secret|token)(\"?\s*[:=]\s*)"
+    rf"(?i)({_HIDDEN_KEYS}|cookie)(\"?\s*[:=]\s*)"
     r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)\s+)?[^\s,;&}]+)"
 )
 _SECRET_SCHEMES = re.compile(r"(?i)\b(bearer|basic|digest|token)\s+[A-Za-z0-9._~+/=-]{6,}")
 
 
 def _redact_text(text: str) -> str:
+    text = _SECRET_COOKIES.sub(r"\1***", text)  # every cookie on the line, not the first
     text = _SECRET_PAIRS.sub(r"\1\2***", text)
     return _SECRET_SCHEMES.sub(r"\1 ***", text)
 
@@ -304,7 +305,8 @@ def _raw_error(response: HttpResponse, operation: str) -> Any:
     try:
         value = _redact(parse_json(response, operation))
         text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
-        if len(text) <= ERROR_TEXT_LIMIT:
+        shown = json.dumps(value, ensure_ascii=False, indent=2, default=str)  # as printed
+        if len(shown) <= ERROR_TEXT_LIMIT:
             return value
     except Exception:  # noqa: BLE001 - any body that is not JSON is shown as text
         text = _redact_text(response.body.decode("utf-8", errors="replace").strip())

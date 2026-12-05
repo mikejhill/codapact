@@ -74,6 +74,16 @@ EXIT_CODES = {
 }
 OUTPUT_FORMATS = ("json", "jsonl", "yaml", "table", "raw")
 JSON_STYLES = ("auto", "pretty", "compact")
+MUTATING_BUILTINS = frozenset(
+    {
+        ("auth", "login"),
+        ("auth", "logout"),
+        ("auth", "renew"),
+        ("auth", "use"),
+        ("skill", "install"),
+    }
+)
+"""Built-ins refused in read-only mode: they change saved logins or write files."""
 ERROR_FORMATS = ("text", "json")
 VALIDATION_MODES = ("strict", "warn", "off")
 BUILTINS = ("describe", "doctor", "completion", "auth")
@@ -803,6 +813,15 @@ class CliRuntime:
                 "--dry-run shows the request without sending it"
             )
 
+    def _guard_saved_state(self, builtin: str, args: argparse.Namespace) -> None:
+        """Refuse built-ins that change saved logins or files when read-only mode is on."""
+        action = getattr(args, f"{builtin}_action", None)
+        if (builtin, action) in MUTATING_BUILTINS and self._switch(args, "read_only"):
+            raise CodapactError(
+                f"{builtin} {action} changes saved state and read-only mode is on "
+                f"(--read-only, {self.env_prefix}_READ_ONLY or read_only in the settings file)"
+            )
+
     def add_paging_options(self, parser: argparse.ArgumentParser) -> None:
         """Add options for paginated commands."""
         parser.add_argument("--all", action="store_true", help="fetch every page")
@@ -1271,6 +1290,10 @@ class CliRuntime:
             args.argv_words = tuple(words)
             builtin = getattr(args, "builtin", None)
             if builtin is not None:
+                try:
+                    self._guard_saved_state(builtin, args)
+                except CodapactError as error:
+                    return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
                 return self._builtin(builtin, args, parser, load_model, out, err)
             return self.run(args, make_client, args.handler, stdout=out, stderr=err)
         except KeyboardInterrupt:

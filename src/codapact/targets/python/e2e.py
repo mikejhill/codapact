@@ -48,14 +48,6 @@ from codapact.plugins.protocol import GeneratedFile
 from codapact.surface.model import Surface
 
 SUITE_VERSION = 2
-MUTATING_BUILTINS = (
-    ("auth", "login"),
-    ("auth", "logout"),
-    ("auth", "renew"),
-    ("auth", "use"),
-    ("skill", "install"),
-)
-"""Built-in commands that change local state; ``--read-only`` guards only API calls."""
 DEFAULT_SMOKE_LIMIT = 25
 SCENARIO_KEYS = {
     "name",
@@ -221,11 +213,6 @@ def _validated(config: Mapping[str, Any]) -> dict[str, Any]:
             raise ConfigError(f"{where}.expect allows {sorted(EXPECT_KEYS)}")
         if not isinstance(scenario.get("destructive", False), bool):
             raise ConfigError(f"{where}.destructive must be true or false")
-        words = tuple(str(w) for w in run[:2])
-        if words in MUTATING_BUILTINS and not scenario.get("destructive"):
-            raise ConfigError(
-                f"{where}: {' '.join(words)} changes saved state; mark it destructive: true"
-            )
         env = scenario.get("env", {})
         if not isinstance(env, Mapping):
             raise ConfigError(f"{where}.env must map variables to values")
