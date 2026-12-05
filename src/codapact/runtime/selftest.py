@@ -257,7 +257,7 @@ class Suite:
         guard = [] if destructive else ["--read-only"]
         argv = [*guard, "--response-validation", validation, *data["run"]]
         if destructive:
-            print(f"DESTRUCTIVE scenario {case.name!r}: it changes data", file=sys.stderr)
+            sys.stderr.write(f"DESTRUCTIVE scenario {case.name!r}: it changes data\n")
         result = self.invoke(argv, environ, data.get("stdin"))
         expect = data.get("expect") or {}
         code = int(expect.get("exit", 0))
