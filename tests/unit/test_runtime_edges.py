@@ -123,7 +123,7 @@ def test_outcomes() -> None:
     c, _ = client(lambda r: Wire(500, {}, b"not json"))
     with pytest.raises(ApiError) as caught:
         c.call("list_things", {})
-    assert caught.value.payload is None
+    assert caught.value.payload == "not json"  # shown as text: the server's only reason
     c, _ = client(lambda r: Wire(201, {}, b"\x00\x01"))
     assert c.call("list_things", {}) == b"\x00\x01"
     c, _ = client(lambda r: Wire(204, {}, b""))
@@ -200,3 +200,59 @@ def test_run_error_mapping_and_render() -> None:
     render(None, "json", out)
     assert out.getvalue().startswith("text\n")
     assert "a: 1" in out.getvalue()
+
+
+def test_error_bodies_outside_the_contract_are_kept_short() -> None:
+    from codapact.runtime.protocols.http import ERROR_TEXT_LIMIT, _raw_error
+
+    def body(data: bytes, kind: str = "text/plain") -> object:
+        return _raw_error(Wire(400, {"Content-Type": kind}, data), "op")
+
+    assert body(b'{"errorMessages": ["bad JQL"]}', "application/json") == {
+        "errorMessages": ["bad JQL"]
+    }
+    assert body(b"x" * (ERROR_TEXT_LIMIT + 5)) == "x" * (ERROR_TEXT_LIMIT - 5) + "..."  # quotes fit
+    assert body(b"  \n") is None
+
+
+def test_error_bodies_outside_the_contract_hide_credentials() -> None:
+    from codapact.runtime.protocols.http import ERROR_TEXT_LIMIT, _raw_error
+
+    def body(data: bytes, kind: str = "text/plain") -> object:
+        return _raw_error(Wire(400, {"Content-Type": kind}, data), "op")
+
+    echoed = body(b"Authorization: Bearer abcdef123456 was refused; token=zzz9; ok")
+    assert echoed == "Authorization: *** was refused; token=***; ok"
+    assert body(
+        b'{"headers": {"Cookie": "s=1"}, "why": "Basic dXNlcjpwYXNz"}', "application/json"
+    ) == {
+        "headers": {"Cookie": "***"},
+        "why": "Basic ***",
+    }
+    big = body(b'{"reason": "' + b"x" * (ERROR_TEXT_LIMIT * 2) + b'"}', "application/json")
+    assert isinstance(big, str) and len(json.dumps(big)) <= ERROR_TEXT_LIMIT
+    quoted = body(json.dumps(["a"] * 400).encode(), "application/json")
+    assert isinstance(quoted, str) and len(json.dumps(quoted)) <= ERROR_TEXT_LIMIT
+
+
+def test_redaction_covers_every_cookie_and_shared_names() -> None:
+    from codapact.runtime.protocols.http import _redact_text
+
+    assert _redact_text("Cookie: theme=dark; sid=EXAMPLE\nnext") == "Cookie: ***\nnext"
+    assert _redact_text("passwd=EXAMPLE session=abc") == "passwd=*** session=***"
+    assert _redact_text("session_id=example; page=2") == "session_id=***; page=2"
+    assert _redact_text("upstream: Cookie: theme=dark; sid=x") == "upstream: Cookie: ***"
+    assert _redact_text("Cookie:\nreason: bad query") == "Cookie:\nreason: bad query"
+
+
+def test_undeclared_json_errors_are_redacted_and_bounded() -> None:
+    from codapact.runtime.protocols.http import ERROR_TEXT_LIMIT
+
+    c, _ = client(lambda r: json_response(502, {"password": "p", "why": "x" * 50}))
+    with pytest.raises(ApiError) as caught:
+        c.call("list_things", {})
+    assert caught.value.payload == {"password": "***", "why": "x" * 50}
+    c, _ = client(lambda r: json_response(502, [0] * ERROR_TEXT_LIMIT))
+    with pytest.raises(ApiError) as caught:
+        c.call("list_things", {})
+    assert isinstance(caught.value.payload, str)  # pretty-printed it would not fit

@@ -277,7 +277,7 @@ capability (TypeScript) refuse such contracts before generating.
 | `select` | `include`, `exclude`: lists of globs or `{name, path, tag, kind, namespace, read_only}` selectors. Names match in any spelling (`getIssue`, `get-issue` and `get_issue` are the same); a glob starting with `/` or a method (`GET /rest/api/3/issue/*`) matches the HTTP path |
 | `rename` | `operations`, `types`, `fields` (`Type.field`), `params` (`op.param`), `patterns` (`[{match: regex, replace: template}]` over operation names; explicit `operations` entries win); wire names are kept |
 | `group` | `by: tag` or `by: path`, and/or `operations: {glob: dotted.namespace}` |
-| `paginate` | `operations`, `style: cursor` (`param`, `next`), `offset` (`param`, `limit_param`), or `page` (`param`, default `page`; `start`, default `1`), and `items` (`$` when the result itself is the list). Operations matched only by a pattern that lack the param or items are skipped with a warning; operations named exactly are errors |
+| `paginate` | `operations`, `style: cursor` (`param`, `next`; when `next` holds a next-page link (an `http(s)` URL, or a path with a query such as `/pages?cursor=abc`), the Python runtime sends the link's `param` value as the cursor and stops when the link has none), `offset` (`param`, `limit_param`), or `page` (`param`, default `page`; `start`, default `1`), and `items` (`$` when the result itself is the list). Operations matched only by a pattern that lack the param or items are skipped with a warning; operations named exactly are errors |
 | `defaults` | `params: {"op_glob.param": value}`; the param becomes optional and the runtime sends `value` when it is omitted |
 | `headers` | `{SELECTOR: {Header-Name: value}}` (selectors as in `select`, e.g. `addAttachment` or `POST /rest/*`). Each header becomes an optional header param defaulting to the value, so it is always sent unless overridden (`--x-atlassian-token`); a header the contract declares just gets the default. For vendor headers contracts mention only in prose, such as Jira's `X-Atlassian-Token: no-check` |
 | `auth` | `schemes: {name: SPEC}` ([auth specs](#auth-specs)), `operations` (default all), `optional` (send credentials when set, call anonymously otherwise), `alternative` (add the schemes as another way to sign in instead of replacing the declared ones; anonymous access stays last). Without `alternative`, schemes no operation uses afterwards are removed. For contracts that omit or under-declare `securitySchemes`; re-declaring an identical scheme is allowed |
@@ -427,8 +427,9 @@ command built from its own `describe` entry.
 
 Read-only mode refuses every command without the `read_only` trait (exit `2`, before any
 request); `--dry-run` still shows what it would send. Use it to keep an agent from changing
-data: personas only hide commands, they do not block them. It covers API commands; the local
-`auth` and `skill` commands are not API calls and keep working. Values are `1`/`true`/`yes`/`on`
+data: personas only hide commands, they do not block them. It also refuses the local commands
+that change saved state (`auth login`, `logout`, `renew`, `use` and `skill install`); `auth
+status`, `auth profiles` and `skill show` keep working. Values are `1`/`true`/`yes`/`on`
 or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "off". An auth
 scheme whose variable would be `<PREFIX>_READ_ONLY` or `<PREFIX>_SLIM` is a generation error.
 
@@ -958,9 +959,16 @@ target's `include`). Each factory receives the `CliRuntime` and returns an objec
 A live case whose credentials are not configured is skipped;
 `<PREFIX>_E2E_REQUIRE_AUTH=1` makes it fail instead.
 
+Live cases are safe to run against someone else's account: smoke calls and scenarios run
+with `--read-only`, so a command that changes data is refused before it is sent. A
+scenario that must change data is marked `destructive: true`; it is skipped, with a
+`DESTRUCTIVE` reason, unless `<PREFIX>_E2E_DESTRUCTIVE=1` is set. Set that only for a
+disposable test account.
+
 | `e2e` key | Meaning |
 | --- | --- |
-| `scenarios` | list of `{name, run, auth, expect, env, response_validation, stdin}`; `run` is the argument list after the program name |
+| `scenarios` | list of `{name, run, auth, expect, env, response_validation, stdin, destructive}`; `run` is the argument list after the program name |
+| `scenarios[].destructive` | `true` for a scenario that changes data: skipped unless `<PREFIX>_E2E_DESTRUCTIVE=1`; others run with `--read-only` |
 | `scenarios[].auth` | `any` (default), `required` (skip without credentials), `none` (run with every credential removed) |
 | `scenarios[].expect` | `exit` (default `0`), `contains: {PATH: value}` (subset match), `not_empty: [PATH]`, `at_least: {PATH: n}`, `length_at_least: {PATH: n}`, `stderr_contains`; `PATH` uses the `--query` syntax, `$` is the whole result |
 | `smoke` | `true` (default), `false`, or `{limit: 25, exclude: [glob]}` over command paths |

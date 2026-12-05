@@ -340,3 +340,37 @@ def test_empty_switch_values_are_errors(cli: Any, tmp_path: Path) -> None:
     api = openapi(TICKETS).api
     assert api is not None
     check_setting_variables(api, ("read_only",), "x", cast(Any, "bad"))
+
+
+@pytest.mark.parametrize(("slim", "mentioned"), [((), False), (("self",), True)])
+def test_start_steps_steer_agents_to_small_outputs(slim: tuple[str, ...], mentioned: bool) -> None:
+    from codapact.model.api import Api
+    from codapact.runtime.cli import CliRuntime
+
+    steps = " ".join(CliRuntime("acme", "ACME", {}, slim=slim)._start_steps(Api("A", "1", ())))
+    assert "--pick KEYS" in steps and "--query PATH" in steps and "--read-only" in steps
+    assert ("--slim" in steps) is mentioned
+
+
+def test_read_only_refuses_builtins_that_change_saved_state(cli: Any) -> None:
+    code, _, err = _run(cli, "--read-only", "auth", "logout")
+    assert code == 2 and "auth logout changes saved state" in err
+    code, _, _ = _run(cli, "--read-only", "auth", "status")  # reading is fine
+    assert code == 0
+    code, _, err = _run(cli, "--read-only", "--error-format", "json", "auth", "logout")
+    assert code == 2 and json.loads(err)["error"]["type"] == "usage"
+
+
+def test_skill_install_previews_pass_the_read_only_guard() -> None:
+    import argparse
+
+    from codapact.core.errors import CodapactError
+    from codapact.runtime.cli import CliRuntime
+
+    runtime = CliRuntime("acme", "ACME", {})
+    preview = argparse.Namespace(skill_action="install", dry_run=True, read_only=True)
+    runtime._guard_saved_state("skill", preview)  # shows what it would write: allowed
+    with pytest.raises(CodapactError, match="skill install changes saved state"):
+        runtime._guard_saved_state(
+            "skill", argparse.Namespace(skill_action="install", read_only=True)
+        )

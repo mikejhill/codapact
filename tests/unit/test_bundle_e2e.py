@@ -317,6 +317,7 @@ def test_render_suite_for_graphql() -> None:
         ({"scenarios": [{"run": ["a"], "auth": "maybe"}]}, "any, required, or none"),
         ({"scenarios": [{"run": ["a"], "expect": {"status": 1}}]}, "expect allows"),
         ({"scenarios": [{"run": ["a"], "env": []}]}, "env must map"),
+        ({"scenarios": [{"run": ["a"], "destructive": "yes"}]}, "destructive must be true"),
     ],
 )
 def test_e2e_config_is_validated(config: dict[str, Any], message: str) -> None:
@@ -389,7 +390,7 @@ def test_load_and_case_listing(tmp_path: Path) -> None:
     assert suite.live and [c.id for c in suite.offline_cases()] == ["help:pets list", "dry_run:d"]
     assert [c.id for c in suite.live_cases()] == ["scenario:c", "smoke:s"]
     assert not Suite.load(path, {}).live
-    path.write_text(json.dumps({**SUITE, "suite_version": 2}))
+    path.write_text(json.dumps({**SUITE, "suite_version": 3}))
     with pytest.raises(ValueError, match="suite_version"):
         Suite.load(path)
 
@@ -472,7 +473,7 @@ def test_live_cases(tmp_path: Path) -> None:
     fake = Fake({"s": {"ok": True}, "auth": status}, live)
     fake.run(Case("smoke", "s", {"run": ["s"]}), tmp_path)
     fake.run(Case("smoke", "s", {"run": ["s"], "auth": [["token"]]}), tmp_path)
-    assert fake.calls[-1][0] == ["--response-validation", "strict", "s"]
+    assert fake.calls[-1][0] == ["--read-only", "--response-validation", "strict", "s"]
     with pytest.raises(Skip, match="needs credentials for key"):
         fake.run(Case("smoke", "s", {"run": ["s"], "auth": [["key"]]}), tmp_path)
     no_status = Fake({"s": {}, "auth": (3, "", "")}, live)
@@ -500,7 +501,7 @@ def test_scenarios(tmp_path: Path) -> None:
     fake.run(Case("scenario", "pets", scenario), tmp_path)
     argv, environ, stdin = fake.calls[-1]
     assert (
-        argv == ["--response-validation", "strict", "pets"]
+        argv == ["--read-only", "--response-validation", "strict", "pets"]
         and environ["X"] == "1"
         and stdin == "in"
     )
@@ -519,7 +520,7 @@ def test_scenarios(tmp_path: Path) -> None:
         tmp_path,
     )
     argv, environ, _ = anonymous.calls[-1]
-    assert "ZOO_TOKEN" not in environ and argv[1] == "warn"
+    assert "ZOO_TOKEN" not in environ and argv[2] == "warn"
     for expect_fail, message in [
         ({"exit": 1}, "expected exit 1"),
         ({"stderr_contains": "zzz"}, "stderr lacks"),
@@ -555,3 +556,34 @@ def test_real_invoke_runs_the_package(tmp_path: Path) -> None:
     result = suite.invoke(["--version"], environ)
     assert result.code == 0 and result.argv == ("zoo", "--version")
     assert "exit 0" in result.describe()
+
+
+def test_destructive_scenarios_need_an_explicit_opt_in(tmp_path: Path) -> None:
+    scenario = {"run": ["pets"], "destructive": True}
+    fake = Fake({"pets": {}}, {"ZOO_E2E_LIVE": "1"})
+    with pytest.raises(Skip, match="DESTRUCTIVE.*ZOO_E2E_DESTRUCTIVE=1"):
+        fake.run(Case("scenario", "wipe", scenario), tmp_path)
+    assert fake.calls == []
+    allowed = Fake({"pets": {}}, {"ZOO_E2E_LIVE": "1", "ZOO_E2E_DESTRUCTIVE": "true"})
+    allowed.run(Case("scenario", "wipe", scenario), tmp_path)
+    assert allowed.calls[-1][0] == ["--response-validation", "strict", "pets"]  # no guard
+
+
+def test_a_write_in_an_unmarked_scenario_says_to_mark_it(tmp_path: Path) -> None:
+    refused = (2, "", "zoo: pets add changes data and read-only mode is on")
+    fake = Fake({"pets": refused}, {"ZOO_E2E_LIVE": "1"})
+    with pytest.raises(AssertionError, match="mark the scenario destructive: true"):
+        fake.run(Case("scenario", "add", {"run": ["pets"]}), tmp_path)
+    # A scenario that expects the refusal passes: it proves the write was not sent.
+    fake.run(Case("scenario", "add", {"run": ["pets"], "expect": {"exit": 2}}), tmp_path)
+
+
+def test_generated_suites_are_version_2_so_older_runners_refuse_them() -> None:
+    assert suite_for(library_api())["suite_version"] == 2
+
+
+def test_the_credential_probe_runs_read_only(tmp_path: Path) -> None:
+    fake = Fake({"auth": [], "s": {}}, {"ZOO_E2E_LIVE": "1"})
+    with pytest.raises(Skip):
+        fake.run(Case("smoke", "s", {"run": ["s"], "auth": [["token"]]}), tmp_path)
+    assert fake.calls[0][0][:3] == ["--read-only", "auth", "status"]

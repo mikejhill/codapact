@@ -74,6 +74,16 @@ EXIT_CODES = {
 }
 OUTPUT_FORMATS = ("json", "jsonl", "yaml", "table", "raw")
 JSON_STYLES = ("auto", "pretty", "compact")
+MUTATING_BUILTINS = frozenset(
+    {
+        ("auth", "login"),
+        ("auth", "logout"),
+        ("auth", "renew"),
+        ("auth", "use"),
+        ("skill", "install"),
+    }
+)
+"""Built-ins refused in read-only mode: they change saved logins or write files."""
 ERROR_FORMATS = ("text", "json")
 VALIDATION_MODES = ("strict", "warn", "off")
 BUILTINS = ("describe", "doctor", "completion", "auth")
@@ -803,6 +813,17 @@ class CliRuntime:
                 "--dry-run shows the request without sending it"
             )
 
+    def _guard_saved_state(self, builtin: str, args: argparse.Namespace) -> None:
+        """Refuse built-ins that change saved logins or files when read-only mode is on."""
+        action = getattr(args, f"{builtin}_action", None)
+        if builtin == "skill" and getattr(args, "dry_run", False):
+            return  # skill install --dry-run only shows what it would write
+        if (builtin, action) in MUTATING_BUILTINS and self._switch(args, "read_only"):
+            raise CodapactError(
+                f"{builtin} {action} changes saved state and read-only mode is on "
+                f"(--read-only, {self.env_prefix}_READ_ONLY or read_only in the settings file)"
+            )
+
     def add_paging_options(self, parser: argparse.ArgumentParser) -> None:
         """Add options for paginated commands."""
         parser.add_argument("--all", action="store_true", help="fetch every page")
@@ -1289,6 +1310,10 @@ class CliRuntime:
     ) -> int:
         token = _error_format.set(self._args_error_mode(args))
         try:
+            try:
+                self._guard_saved_state(name, args)
+            except CodapactError as error:
+                return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
             if name == "completion":
                 out.write(cli_tools.completion_script(self.program, args.shell))
                 return EXIT_OK
@@ -1503,7 +1528,15 @@ class CliRuntime:
             )
             + f", then read its arguments with {p} describe COMMAND (add --schemas for its "
             f"output JSON Schema). {p} COMMAND --help shows the arguments with examples.",
-            "Pass --dry-run to see the HTTP request a command would send without sending it.",
+            "Ask only for what the task needs: --pick KEYS keeps those keys, --query PATH "
+            "selects one value, and the API's own filter arguments (fields, limits) shrink the "
+            "response at the source."
+            + (" --slim drops boilerplate fields." if self.slim else "")
+            + " JSON piped to a program is compact by default; on commands with the paginated "
+            "trait, --all with -o jsonl streams every page one item per line.",
+            f"When the task only reads, put --read-only before the command name ({p} "
+            "--read-only COMMAND): commands that change data are then refused. Pass --dry-run "
+            "to see the HTTP request a command would send without sending it.",
         ]
         return steps
 
@@ -1733,7 +1766,7 @@ class CliRuntime:
                                 streamed = True
                                 for item in result:
                                     value = pick(drop_keys(item, slim), fields)
-                                    out.write(json.dumps(value, ensure_ascii=False, default=str))
+                                    out.write(_jsonl(value))
                                     out.write("\n")
                                     out.flush()
                             else:
@@ -2054,7 +2087,7 @@ def render(value: Any, fmt: str, out: TextIO, *, compact: bool = False) -> None:
     if fmt == "jsonl":
         items = value if isinstance(value, list) else (_rows(value) or [value])
         for item in items:
-            out.write(json.dumps(item, ensure_ascii=False, default=str) + "\n")
+            out.write(_jsonl(item) + "\n")
         return
     if fmt == "yaml":
         out.write(yaml.safe_dump(value, sort_keys=False, allow_unicode=True))
@@ -2066,6 +2099,11 @@ def render(value: Any, fmt: str, out: TextIO, *, compact: bool = False) -> None:
         out.write(json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str) + "\n")
         return
     out.write(json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n")
+
+
+def _jsonl(value: Any) -> str:
+    """One JSON Lines record: compact, like every other machine-read JSON output."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def table(value: Any) -> str:

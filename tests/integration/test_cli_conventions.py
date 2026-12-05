@@ -159,7 +159,7 @@ def test_output_formats_and_streaming(cli, monkeypatch, server) -> None:
     code, out, _ = run_cli(
         cli, ["pets", "list", "--all", "-o", "jsonl", "--pick", "id"], monkeypatch, **server
     )
-    assert out.splitlines()[0] == '{"id": 1}'
+    assert out.splitlines()[0] == '{"id":1}'
     code, out, _ = run_cli(cli, ["pets", "get", "2", "--pick", "name"], monkeypatch, **server)
     assert json.loads(out) == {"name": "Tofu"}
     code, out, _ = run_cli(cli, ["pets", "get", "2"], monkeypatch, **server, PETSTORE_OUTPUT="yaml")

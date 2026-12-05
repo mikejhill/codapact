@@ -96,10 +96,14 @@ class HttpAdapter:
             payload = (
                 self._payload(operation, response, bound, case.type, f"$error.{error_name}")
                 if case is not None and bound is not None
-                else parse_json(response, operation.name)
+                else None
             )
         except Exception:  # noqa: BLE001 - an undecodable error body must not hide the status
             payload = None
+        if payload is None and response.body:
+            # The contract declares no (or a different) error body: still show the server's
+            # reason, which is often the only clue to what was wrong with the request.
+            payload = _raw_error(response, operation.name)
         location = response.header("Location") if 300 <= response.status < 400 else None
         raise ApiError(operation.name, response.status, error_name, payload, location=location)
 
@@ -256,3 +260,82 @@ def _multipart(fields: dict[str, Any], where: str) -> tuple[bytes, str]:
 def _quoted(text: str) -> str:
     """Escape a multipart parameter value (HTML form encoding of quotes and newlines)."""
     return text.replace("\\", "\\\\").replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+
+
+ERROR_TEXT_LIMIT = 2000
+"""Characters of an error body outside the contract kept for the error message."""
+
+_HIDDEN_KEYS = (
+    r"(?:proxy-)?authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|client[_-]?secret|password|passwd|secret|session|token"
+)
+_SECRET_NAMES = re.compile(rf"{_HIDDEN_KEYS}|cookie", re.IGNORECASE)
+_SECRET_COOKIES = re.compile(r"(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)(?=\S)[^\r\n]+")
+_PAIRS = re.compile(
+    r"([A-Za-z][\w.-]*)(\"?[ \t]*[:=][ \t]*)"
+    r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)[ \t]+)?[^\s,;&}]+)",
+    re.IGNORECASE,
+)
+_SECRET_SCHEMES = re.compile(r"(?i)\b(bearer|basic|digest|token)\s+[A-Za-z0-9._~+/=-]{6,}")
+
+
+def _hide_pair(match: re.Match[str]) -> str:
+    key, separator, _ = match.groups()
+    return f"{key}{separator}***" if _SECRET_NAMES.search(key) else match.group(0)
+
+
+def _redact_text(text: str) -> str:
+    """Mask credentials in text with the same key test as JSON objects (``session_id``)."""
+    text = _SECRET_COOKIES.sub(r"\1***", text)  # every cookie in the header, not the first
+    text = _PAIRS.sub(_hide_pair, text)
+    return _SECRET_SCHEMES.sub(r"\1 ***", text)
+
+
+def _redact(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: "***" if isinstance(k, str) and _SECRET_NAMES.search(k) else _redact(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    return _redact_text(value) if isinstance(value, str) else value
+
+
+def _raw_error(response: HttpResponse, operation: str) -> Any:
+    """Return an error body outside the contract, redacted and cut to ``ERROR_TEXT_LIMIT``.
+
+    The server's reason is often the only clue to a bad request, but a proxy may echo a
+    request header back: credential-looking keys, pairs and ``Bearer ...`` values are
+    masked. JSON stays JSON when it fits the limit; anything else is shortened text.
+    """
+    try:
+        value = _redact(parse_json(response, operation))
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+        if len(text) <= ERROR_TEXT_LIMIT and _printed_size(value) <= ERROR_TEXT_LIMIT:
+            return value
+    except Exception:  # noqa: BLE001 - any body that is not JSON is shown as text
+        text = _redact_text(response.body.decode("utf-8", errors="replace").strip())
+    return _shortened(text) or None
+
+
+def _printed_size(value: Any) -> int:
+    """Return how many characters ``emit_error`` prints for ``value`` (indented JSON).
+
+    Called only once the compact form fits the limit, so the indented copy stays small.
+    """
+    return len(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+
+
+def _shortened(text: str) -> str:
+    """Cut ``text`` so that, printed as a JSON string with its escapes, it fits the limit."""
+    if len(json.dumps(text, ensure_ascii=False)) <= ERROR_TEXT_LIMIT:
+        return text
+    low, high = 0, min(len(text), ERROR_TEXT_LIMIT)
+    while low < high:  # the longest prefix that fits, escapes included
+        middle = (low + high + 1) // 2
+        if len(json.dumps(text[:middle] + "...", ensure_ascii=False)) <= ERROR_TEXT_LIMIT:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low] + "..."

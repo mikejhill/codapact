@@ -8,6 +8,8 @@ not import pytest: skips are raised as ``Skip`` and failures as
 Environment:
 
 * ``<PREFIX>_E2E_LIVE=1`` (or ``CODAPACT_LIVE=1``) enables live cases;
+* ``<PREFIX>_E2E_DESTRUCTIVE=1`` runs scenarios marked ``destructive: true`` (skipped
+  otherwise); every other live case runs with ``--read-only``, so a write is refused;
 * ``<PREFIX>_E2E_REQUIRE_AUTH=1`` turns "no credentials, skipped" into a failure,
   for CI jobs that must prove authentication works;
 * ``<PREFIX>_BASE_URL`` / ``<PREFIX>_ALLOW_PRIVATE`` point live cases at a test server.
@@ -29,6 +31,9 @@ from urllib.parse import parse_qs, urlsplit
 from codapact.core.naming import env_variable
 
 TIMEOUT = 120.0
+SUITE_VERSIONS = (1, 2)
+"""Suites this runner reads. Version 2 adds ``destructive`` scenarios, which a version-1
+runner would run unguarded, so generators write 2 and older runners refuse it."""
 PLACEHOLDER = "e2e-placeholder"
 
 
@@ -86,7 +91,7 @@ class Suite:
     def load(cls, path: Path, environ: Mapping[str, str] | None = None) -> Suite:
         """Read a suite file."""
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if data.get("suite_version") != 1:
+        if data.get("suite_version") not in SUITE_VERSIONS:
             raise ValueError(f"{path}: unsupported suite_version {data.get('suite_version')!r}")
         return cls(data, dict(os.environ) if environ is None else dict(environ))
 
@@ -134,7 +139,8 @@ class Suite:
                     names = " or ".join("+".join(sorted(a)) for a in needs)
                     raise Skip(f"needs credentials for {names}")
             mode = str(self.data.get("response_validation", "strict"))
-            result = self.invoke(["--response-validation", mode, *case.data["run"]], self.environ)
+            argv = ["--read-only", "--response-validation", mode, *case.data["run"]]
+            result = self.invoke(argv, self.environ)
             _check(result.code == 0, result, "smoke call failed")
             result.json()
             return result
@@ -158,6 +164,10 @@ class Suite:
         )
         shown = (str(self.data["program"]), *argv)
         return Result(shown, completed.returncode, completed.stdout or "", completed.stderr or "")
+
+    def _allows_destructive(self) -> bool:
+        flag = self.environ.get(f"{self.prefix}_E2E_DESTRUCTIVE", "")
+        return flag.strip().lower() in ("1", "true", "yes")
 
     def credential_variables(self) -> list[str]:
         """Every environment variable that can carry a credential for this CLI."""
@@ -224,6 +234,12 @@ class Suite:
 
     def _scenario(self, case: Case, workdir: Path) -> Result:
         data = case.data
+        destructive = bool(data.get("destructive"))
+        if destructive and not self._allows_destructive():
+            raise Skip(
+                f"DESTRUCTIVE: this scenario changes data on the API it runs against; "
+                f"set {self.prefix}_E2E_DESTRUCTIVE=1 only for a disposable account"
+            )
         mode = data.get("auth", "any")
         environ: dict[str, str] = dict(self.environ)
         if mode == "none":
@@ -237,10 +253,21 @@ class Suite:
             raise Skip(message)
         environ.update({str(k): str(v) for k, v in (data.get("env") or {}).items()})
         validation = str(data.get("response_validation") or self.data["response_validation"])
-        argv = ["--response-validation", validation, *data["run"]]
+        # Anything not marked destructive runs read-only, so a write is refused, not sent.
+        guard = [] if destructive else ["--read-only"]
+        argv = [*guard, "--response-validation", validation, *data["run"]]
+        if destructive:
+            sys.stderr.write(f"DESTRUCTIVE scenario {case.name!r}: it changes data\n")
         result = self.invoke(argv, environ, data.get("stdin"))
         expect = data.get("expect") or {}
         code = int(expect.get("exit", 0))
+        refused = not destructive and "read-only mode is on" in result.stderr
+        _check(
+            result.code == code or not refused,
+            result,
+            "the command changes data: mark the scenario destructive: true (it then runs only "
+            f"with {self.prefix}_E2E_DESTRUCTIVE=1)",
+        )
         _check(result.code == code, result, f"expected exit {code}")
         if "stderr_contains" in expect:
             _check(
@@ -277,7 +304,8 @@ class Suite:
 
     def _configured_schemes(self) -> set[str]:
         """Return the schemes ``auth status`` can satisfy in this environment."""
-        status = self.invoke(["auth", "status", "--output", "json"], self.environ)
+        # Read-only: an API that owns the ``auth status`` name must not get a write here.
+        status = self.invoke(["--read-only", "auth", "status", "--output", "json"], self.environ)
         if status.code != 0:
             return set()
         rows = status.json() or []

@@ -8,15 +8,19 @@ once, behind replaceable seams.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from importlib.resources.abc import Traversable
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from codapact import __version__
 from codapact.core.errors import ConfigError
 from codapact.core.net import SafeHttpClient, validate_url
-from codapact.model.api import Api, CursorPagination, Operation, PagePagination
+from codapact.model.api import Api, CursorPagination, HttpBinding, Operation, PagePagination
+from codapact.model.rewrite import unwrap
 from codapact.model.serialize import loads
+from codapact.model.types import Primitive, ScalarKind
 from codapact.runtime.abstractions import AuthProvider, Middleware, ProtocolAdapter, Transport
 from codapact.runtime.codec import Codec
 from codapact.runtime.errors import ClientError, ValidationError
@@ -152,8 +156,10 @@ class RuntimeClient:
                 produced += 1
                 yield run_after(self._hooks, operation, item) if self._hooks else item
             if isinstance(strategy, CursorPagination):
-                cursor = _dig(page, strategy.next_cursor)
-                if not cursor or not items:
+                cursor = _cursor(
+                    self.api, _dig(page, strategy.next_cursor), operation, strategy.cursor_param
+                )
+                if _ended(cursor) or not items:
                     return
                 arguments[strategy.cursor_param] = cursor
             elif isinstance(strategy, PagePagination):
@@ -194,6 +200,51 @@ class RuntimeClient:
                 else value
             )
         return encoded
+
+
+_LINK = re.compile(r"(?i)https?://|\.{0,2}/")
+_INTEGER = re.compile(r"[+-]?[0-9]+")
+
+
+def _cursor(api: Api, value: Any, operation: Operation, param: str) -> Any:
+    """Return the next cursor; a next-page link (``/x?cursor=abc``) yields its cursor value.
+
+    APIs such as Confluence v2 return the next page as a link rather than a bare cursor.
+    A value is a link when it is an absolute ``http(s)`` URL, or a path (``/``, ``./``,
+    ``../``) with a query; any other value is an opaque cursor, sent back unchanged. A link
+    must carry the cursor parameter with one non-blank value (repeats of it are fine),
+    otherwise paging ends, so it never loops on the same page.
+    """
+    if not isinstance(value, str) or not _LINK.match(value):
+        return value
+    if not value.lower().startswith(("http://", "https://")) and "?" not in value:
+        return value
+    placed = operation.binding(HttpBinding)
+    params = placed.params if placed else ()
+    wire = next((b.wire_name for b in params if b.param == param), param)
+    try:
+        query = urlsplit(value).query
+    except ValueError:  # a malformed link: no next page we can request
+        return None
+    found = parse_qs(query, keep_blank_values=True).get(wire, [])
+    if not found or any(not v.strip() for v in found) or len(set(found)) != 1:
+        return None
+    cursor = found[0]
+    declared = next((p.type for p in operation.params if p.name == param), None)
+    target = unwrap(api, declared) if declared is not None else None
+    if isinstance(target, Primitive) and target.scalar is ScalarKind.INTEGER:
+        try:
+            return int(cursor) if _INTEGER.fullmatch(cursor) else None
+        except ValueError:  # too many digits to convert
+            return None
+    return cursor
+
+
+def _ended(cursor: Any) -> bool:
+    """Whether a next cursor means "no more pages": missing, false, or empty (but not 0)."""
+    if cursor is None or cursor is False:
+        return True
+    return not cursor and not isinstance(cursor, int | float)
 
 
 def _dig(value: Any, path: tuple[str, ...]) -> Any:
