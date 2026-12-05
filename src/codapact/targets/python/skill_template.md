@@ -29,9 +29,14 @@ Do not repeat these steps for every command in the same session.
 - Find the command with `describe --brief` (on large CLIs it lists groups; then
   `describe GROUP --brief`), then run `uvx {{TOOL}} describe COMMAND` for its arguments
   before you first use it. Add `--schemas` when you need the output schema.
+- Ask only for what you need: select fields with `--pick` or `--query`, and use the
+  command's own filters (fields, limits) so the API returns less. `start` lists more.
 - On a non-zero exit, read the error and its hint, and look the code up in `exit_codes`.
 
 ## Rules
+
+- When the task only reads, pass `--read-only`: the CLI then refuses commands that change
+  data.
 
 - Before a command without the `read_only` trait, confirm with the user unless they asked
   for exactly that change. Use `--dry-run` to show what it would send.

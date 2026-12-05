@@ -1503,7 +1503,15 @@ class CliRuntime:
             )
             + f", then read its arguments with {p} describe COMMAND (add --schemas for its "
             f"output JSON Schema). {p} COMMAND --help shows the arguments with examples.",
-            "Pass --dry-run to see the HTTP request a command would send without sending it.",
+            "Ask only for what the task needs: --pick KEYS keeps those keys, --query PATH "
+            "selects one value, and the API's own filter arguments (fields, limits) shrink the "
+            "response at the source."
+            + (" --slim drops boilerplate fields." if self.slim else "")
+            + " Output piped to a program is compact JSON; -o jsonl with --all streams long "
+            "lists one item per line.",
+            "Pass --read-only when the task only reads: commands that change data are then "
+            "refused. Pass --dry-run to see the HTTP request a command would send without "
+            "sending it.",
         ]
         return steps
 
@@ -1733,7 +1741,7 @@ class CliRuntime:
                                 streamed = True
                                 for item in result:
                                     value = pick(drop_keys(item, slim), fields)
-                                    out.write(json.dumps(value, ensure_ascii=False, default=str))
+                                    out.write(_jsonl(value))
                                     out.write("\n")
                                     out.flush()
                             else:
@@ -2054,7 +2062,7 @@ def render(value: Any, fmt: str, out: TextIO, *, compact: bool = False) -> None:
     if fmt == "jsonl":
         items = value if isinstance(value, list) else (_rows(value) or [value])
         for item in items:
-            out.write(json.dumps(item, ensure_ascii=False, default=str) + "\n")
+            out.write(_jsonl(item) + "\n")
         return
     if fmt == "yaml":
         out.write(yaml.safe_dump(value, sort_keys=False, allow_unicode=True))
@@ -2066,6 +2074,11 @@ def render(value: Any, fmt: str, out: TextIO, *, compact: bool = False) -> None:
         out.write(json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str) + "\n")
         return
     out.write(json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n")
+
+
+def _jsonl(value: Any) -> str:
+    """One JSON Lines record: compact, like every other machine-read JSON output."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
 def table(value: Any) -> str:

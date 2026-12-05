@@ -307,6 +307,7 @@ def test_bundle_e2e_suite_passes_offline_and_live(bundle: Path, lab: Lab, tmp_pa
     environ = Cli(bundle, lab, tmp_path / "config").env(
         AUTHLAB_E2E_LIVE="1",
         AUTHLAB_E2E_REQUIRE_AUTH="1",
+        AUTHLAB_E2E_DESTRUCTIVE="1",  # a throwaway local server
         AUTHLAB_HEADER_KEY=API_KEY,
         AUTHLAB_QUERY_KEY=API_KEY,
         AUTHLAB_COOKIE_KEY=API_KEY,

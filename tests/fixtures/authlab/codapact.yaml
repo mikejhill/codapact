@@ -14,7 +14,7 @@ e2e:
     - {name: header key accepted, run: [lab, header-key], auth: required, expect: {contains: {scheme: header_key, principal: alice}}}
     - {name: bearer accepted, run: [lab, bearer], auth: required, expect: {contains: {scheme: bearer}}}
     - {name: oauth client credentials, run: [lab, sso], auth: required, expect: {contains: {scheme: sso, principal: authlab-service}}}
-    - {name: custom signing plugin, run: [lab, signed, --message, hi], auth: required, expect: {contains: {scheme: signed, principal: key-1}}}
+    - {name: custom signing plugin, run: [lab, signed, --message, hi], auth: required, destructive: true, expect: {contains: {scheme: signed, principal: key-1}}}
 targets:
   - {name: python, output: generated/python, options: {package: authlab}}
   - {name: python-cli, output: generated/python}

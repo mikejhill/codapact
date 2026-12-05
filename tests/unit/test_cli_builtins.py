@@ -333,7 +333,7 @@ def test_jsonl_streams_items_verbatim_and_replays_warnings_once() -> None:
         code = rt.run(
             argparse.Namespace(output="jsonl"), lambda o: o, items, stdout=out, stderr=err
         )
-    assert code == 0 and out.getvalue().splitlines() == ["[1, 2]", "[3, 4]", "null"]
+    assert code == 0 and out.getvalue().splitlines() == ["[1,2]", "[3,4]", "null"]
 
 
 def test_powershell_completion_passes_empty_words() -> None:

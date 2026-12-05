@@ -123,7 +123,7 @@ def test_outcomes() -> None:
     c, _ = client(lambda r: Wire(500, {}, b"not json"))
     with pytest.raises(ApiError) as caught:
         c.call("list_things", {})
-    assert caught.value.payload is None
+    assert caught.value.payload == "not json"  # shown as text: the server's only reason
     c, _ = client(lambda r: Wire(201, {}, b"\x00\x01"))
     assert c.call("list_things", {}) == b"\x00\x01"
     c, _ = client(lambda r: Wire(204, {}, b""))
@@ -200,3 +200,16 @@ def test_run_error_mapping_and_render() -> None:
     render(None, "json", out)
     assert out.getvalue().startswith("text\n")
     assert "a: 1" in out.getvalue()
+
+
+def test_error_bodies_outside_the_contract_are_kept_short() -> None:
+    from codapact.runtime.protocols.http import ERROR_TEXT_LIMIT, _raw_error
+
+    def body(data: bytes, kind: str = "text/plain") -> object:
+        return _raw_error(Wire(400, {"Content-Type": kind}, data), "op")
+
+    assert body(b'{"errorMessages": ["bad JQL"]}', "application/json") == {
+        "errorMessages": ["bad JQL"]
+    }
+    assert body(b"x" * (ERROR_TEXT_LIMIT + 5)) == "x" * ERROR_TEXT_LIMIT + "..."
+    assert body(b"  \n") is None

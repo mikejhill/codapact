@@ -340,3 +340,13 @@ def test_empty_switch_values_are_errors(cli: Any, tmp_path: Path) -> None:
     api = openapi(TICKETS).api
     assert api is not None
     check_setting_variables(api, ("read_only",), "x", cast(Any, "bad"))
+
+
+@pytest.mark.parametrize(("slim", "mentioned"), [((), False), (("self",), True)])
+def test_start_steps_steer_agents_to_small_outputs(slim: tuple[str, ...], mentioned: bool) -> None:
+    from codapact.model.api import Api
+    from codapact.runtime.cli import CliRuntime
+
+    steps = " ".join(CliRuntime("acme", "ACME", {}, slim=slim)._start_steps(Api("A", "1", ())))
+    assert "--pick KEYS" in steps and "--query PATH" in steps and "--read-only" in steps
+    assert ("--slim" in steps) is mentioned

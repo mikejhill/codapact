@@ -958,9 +958,16 @@ target's `include`). Each factory receives the `CliRuntime` and returns an objec
 A live case whose credentials are not configured is skipped;
 `<PREFIX>_E2E_REQUIRE_AUTH=1` makes it fail instead.
 
+Live cases are safe to run against someone else's account: smoke calls and scenarios run
+with `--read-only`, so a command that changes data is refused before it is sent. A
+scenario that must change data is marked `destructive: true`; it is skipped, with a
+`DESTRUCTIVE` reason, unless `<PREFIX>_E2E_DESTRUCTIVE=1` is set. Set that only for a
+disposable test account.
+
 | `e2e` key | Meaning |
 | --- | --- |
-| `scenarios` | list of `{name, run, auth, expect, env, response_validation, stdin}`; `run` is the argument list after the program name |
+| `scenarios` | list of `{name, run, auth, expect, env, response_validation, stdin, destructive}`; `run` is the argument list after the program name |
+| `scenarios[].destructive` | `true` for a scenario that changes data: skipped unless `<PREFIX>_E2E_DESTRUCTIVE=1`; others run with `--read-only` |
 | `scenarios[].auth` | `any` (default), `required` (skip without credentials), `none` (run with every credential removed) |
 | `scenarios[].expect` | `exit` (default `0`), `contains: {PATH: value}` (subset match), `not_empty: [PATH]`, `at_least: {PATH: n}`, `length_at_least: {PATH: n}`, `stderr_contains`; `PATH` uses the `--query` syntax, `$` is the whole result |
 | `smoke` | `true` (default), `false`, or `{limit: 25, exclude: [glob]}` over command paths |

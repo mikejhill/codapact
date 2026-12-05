@@ -25,15 +25,15 @@ def test_jsonl_prints_one_record_per_line_from_an_envelope() -> None:
     out = io.StringIO()
     envelope = {"data": {"transactions": [{"id": 1}, {"id": 2}], "server_knowledge": 9}}
     render(envelope, "jsonl", out)
-    assert out.getvalue() == '{"id": 1}\n{"id": 2}\n'
+    assert out.getvalue() == '{"id":1}\n{"id":2}\n'
 
 
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ({"data": {"user": {"id": "u"}}}, '{"id": "u"}\n'),
-        ({"a": [1, 2], "b": 3}, '{"a": [1, 2], "b": 3}\n'),
-        ({"a": [], "b": []}, '{"a": [], "b": []}\n'),
+        ({"data": {"user": {"id": "u"}}}, '{"id":"u"}\n'),
+        ({"a": [1, 2], "b": 3}, '{"a":[1,2],"b":3}\n'),
+        ({"a": [], "b": []}, '{"a":[],"b":[]}\n'),
         ([1, 2], "1\n2\n"),
         (7, "7\n"),
     ],

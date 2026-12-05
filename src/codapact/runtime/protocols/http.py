@@ -100,6 +100,10 @@ class HttpAdapter:
             )
         except Exception:  # noqa: BLE001 - an undecodable error body must not hide the status
             payload = None
+        if payload is None and response.body:
+            # The contract declares no (or a different) error body: still show the server's
+            # reason, which is often the only clue to what was wrong with the request.
+            payload = _raw_error(response, operation.name)
         location = response.header("Location") if 300 <= response.status < 400 else None
         raise ApiError(operation.name, response.status, error_name, payload, location=location)
 
@@ -256,3 +260,18 @@ def _multipart(fields: dict[str, Any], where: str) -> tuple[bytes, str]:
 def _quoted(text: str) -> str:
     """Escape a multipart parameter value (HTML form encoding of quotes and newlines)."""
     return text.replace("\\", "\\\\").replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+
+
+ERROR_TEXT_LIMIT = 2000
+"""Characters of a non-JSON error body kept for the error message."""
+
+
+def _raw_error(response: HttpResponse, operation: str) -> Any:
+    """Return an error body as JSON when it parses, else as text cut to ``ERROR_TEXT_LIMIT``."""
+    try:
+        return parse_json(response, operation)
+    except Exception:  # noqa: BLE001 - any body that is not JSON is shown as text
+        text = response.body.decode("utf-8", errors="replace").strip()
+        if len(text) > ERROR_TEXT_LIMIT:
+            text = text[:ERROR_TEXT_LIMIT] + "..."
+        return text or None

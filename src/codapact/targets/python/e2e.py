@@ -49,7 +49,16 @@ from codapact.surface.model import Surface
 
 SUITE_VERSION = 1
 DEFAULT_SMOKE_LIMIT = 25
-SCENARIO_KEYS = {"name", "run", "auth", "expect", "env", "response_validation", "stdin"}
+SCENARIO_KEYS = {
+    "name",
+    "run",
+    "auth",
+    "expect",
+    "env",
+    "response_validation",
+    "stdin",
+    "destructive",
+}
 EXPECT_KEYS = {"exit", "contains", "not_empty", "at_least", "length_at_least", "stderr_contains"}
 E2E_KEYS = {"scenarios", "smoke", "response_validation"}
 STRING_SAMPLES = ("sample", "a", "1", "abc123", "A1", "user@example.com", "2024-01-01")
@@ -202,6 +211,8 @@ def _validated(config: Mapping[str, Any]) -> dict[str, Any]:
         expect = scenario.get("expect", {})
         if not isinstance(expect, Mapping) or set(expect) - EXPECT_KEYS:
             raise ConfigError(f"{where}.expect allows {sorted(EXPECT_KEYS)}")
+        if not isinstance(scenario.get("destructive", False), bool):
+            raise ConfigError(f"{where}.destructive must be true or false")
         env = scenario.get("env", {})
         if not isinstance(env, Mapping):
             raise ConfigError(f"{where}.env must map variables to values")
