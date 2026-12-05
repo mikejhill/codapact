@@ -11,11 +11,12 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from importlib.resources.abc import Traversable
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from codapact import __version__
 from codapact.core.errors import ConfigError
 from codapact.core.net import SafeHttpClient, validate_url
-from codapact.model.api import Api, CursorPagination, Operation, PagePagination
+from codapact.model.api import Api, CursorPagination, HttpBinding, Operation, PagePagination
 from codapact.model.serialize import loads
 from codapact.runtime.abstractions import AuthProvider, Middleware, ProtocolAdapter, Transport
 from codapact.runtime.codec import Codec
@@ -152,7 +153,7 @@ class RuntimeClient:
                 produced += 1
                 yield run_after(self._hooks, operation, item) if self._hooks else item
             if isinstance(strategy, CursorPagination):
-                cursor = _dig(page, strategy.next_cursor)
+                cursor = _cursor(_dig(page, strategy.next_cursor), operation, strategy.cursor_param)
                 if not cursor or not items:
                     return
                 arguments[strategy.cursor_param] = cursor
@@ -194,6 +195,22 @@ class RuntimeClient:
                 else value
             )
         return encoded
+
+
+def _cursor(value: Any, operation: Operation, param: str) -> Any:
+    """Return the next cursor; a next-page link (``/x?cursor=abc``) yields its cursor value.
+
+    APIs such as Confluence v2 return the next page as a link rather than a bare cursor.
+    A link that does not carry the cursor parameter ends paging instead of looping.
+    """
+    if not isinstance(value, str) or "?" not in value or "=" not in value:
+        return value
+    binding = operation.binding(HttpBinding)
+    wire = next(
+        (b.wire_name for b in (binding.params if binding else ()) if b.param == param), param
+    )
+    found = parse_qs(urlsplit(value).query).get(wire)
+    return found[0] if found else None
 
 
 def _dig(value: Any, path: tuple[str, ...]) -> Any:

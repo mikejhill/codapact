@@ -314,3 +314,15 @@ def test_cli_render_formats() -> None:
     assert json_value('{"x": 1}') == {"x": 1}
     with pytest.raises(argparse.ArgumentTypeError):
         json_value("{")
+
+
+def test_next_page_links_yield_their_cursor() -> None:
+    from codapact.runtime.client import _cursor
+    from tests.support import petstore_api
+
+    op = next(o for o in petstore_api().operations if o.name == "list_pets")
+    link = "/wiki/api/v2/pages?limit=2&cursor=eyJpZCI6MTJ9"
+    assert _cursor(link, op, "cursor") == "eyJpZCI6MTJ9"
+    assert _cursor("https://x.example/pages?limit=2", op, "cursor") is None  # ends paging
+    assert _cursor("abc==", op, "cursor") == "abc=="  # a bare cursor is used as is
+    assert _cursor(7, op, "cursor") == 7
