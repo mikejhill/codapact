@@ -35,8 +35,8 @@ Do not repeat these steps for every command in the same session.
 
 ## Rules
 
-- When the task only reads, pass `--read-only`: the CLI then refuses commands that change
-  data.
+- When the task only reads, put `--read-only` before the command name
+  (`uvx {{TOOL}} --read-only COMMAND ...`): the CLI then refuses commands that change data.
 
 - Before a command without the `read_only` trait, confirm with the user unless they asked
   for exactly that change. Use `--dry-run` to show what it would send.

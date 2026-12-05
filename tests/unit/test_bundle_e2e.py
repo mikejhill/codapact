@@ -318,6 +318,7 @@ def test_render_suite_for_graphql() -> None:
         ({"scenarios": [{"run": ["a"], "expect": {"status": 1}}]}, "expect allows"),
         ({"scenarios": [{"run": ["a"], "env": []}]}, "env must map"),
         ({"scenarios": [{"run": ["a"], "destructive": "yes"}]}, "destructive must be true"),
+        ({"scenarios": [{"run": ["auth", "logout"]}]}, "auth logout changes saved state"),
     ],
 )
 def test_e2e_config_is_validated(config: dict[str, Any], message: str) -> None:
@@ -390,7 +391,7 @@ def test_load_and_case_listing(tmp_path: Path) -> None:
     assert suite.live and [c.id for c in suite.offline_cases()] == ["help:pets list", "dry_run:d"]
     assert [c.id for c in suite.live_cases()] == ["scenario:c", "smoke:s"]
     assert not Suite.load(path, {}).live
-    path.write_text(json.dumps({**SUITE, "suite_version": 2}))
+    path.write_text(json.dumps({**SUITE, "suite_version": 3}))
     with pytest.raises(ValueError, match="suite_version"):
         Suite.load(path)
 
@@ -576,3 +577,15 @@ def test_a_write_in_an_unmarked_scenario_says_to_mark_it(tmp_path: Path) -> None
         fake.run(Case("scenario", "add", {"run": ["pets"]}), tmp_path)
     # A scenario that expects the refusal passes: it proves the write was not sent.
     fake.run(Case("scenario", "add", {"run": ["pets"], "expect": {"exit": 2}}), tmp_path)
+
+
+def test_generated_suites_are_version_2_so_older_runners_refuse_them() -> None:
+    assert suite_for(library_api())["suite_version"] == 2
+    assert e2e._validated({"scenarios": [{"run": ["auth", "logout"], "destructive": True}]})
+
+
+def test_the_credential_probe_runs_read_only(tmp_path: Path) -> None:
+    fake = Fake({"auth": [], "s": {}}, {"ZOO_E2E_LIVE": "1"})
+    with pytest.raises(Skip):
+        fake.run(Case("smoke", "s", {"run": ["s"], "auth": [["token"]]}), tmp_path)
+    assert fake.calls[0][0][:3] == ["--read-only", "auth", "status"]

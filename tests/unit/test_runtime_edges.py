@@ -213,3 +213,21 @@ def test_error_bodies_outside_the_contract_are_kept_short() -> None:
     }
     assert body(b"x" * (ERROR_TEXT_LIMIT + 5)) == "x" * ERROR_TEXT_LIMIT + "..."
     assert body(b"  \n") is None
+
+
+def test_error_bodies_outside_the_contract_hide_credentials() -> None:
+    from codapact.runtime.protocols.http import ERROR_TEXT_LIMIT, _raw_error
+
+    def body(data: bytes, kind: str = "text/plain") -> object:
+        return _raw_error(Wire(400, {"Content-Type": kind}, data), "op")
+
+    echoed = body(b"Authorization: Bearer abcdef123456 was refused; token=zzz9; ok")
+    assert echoed == "Authorization: *** was refused; token=***; ok"
+    assert body(
+        b'{"headers": {"Cookie": "s=1"}, "why": "Basic dXNlcjpwYXNz"}', "application/json"
+    ) == {
+        "headers": {"Cookie": "***"},
+        "why": "Basic ***",
+    }
+    big = body(b'{"reason": "' + b"x" * (ERROR_TEXT_LIMIT * 2) + b'"}', "application/json")
+    assert isinstance(big, str) and len(big) == ERROR_TEXT_LIMIT + 3

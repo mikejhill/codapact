@@ -324,5 +324,27 @@ def test_next_page_links_yield_their_cursor() -> None:
     link = "/wiki/api/v2/pages?limit=2&cursor=eyJpZCI6MTJ9"
     assert _cursor(link, op, "cursor") == "eyJpZCI6MTJ9"
     assert _cursor("https://x.example/pages?limit=2", op, "cursor") is None  # ends paging
+    assert _cursor("https://x.example/pages", op, "cursor") is None
+    assert _cursor("/p?cursor=a&cursor=b", op, "cursor") is None  # ambiguous: stop
+    assert _cursor("/p?cursor=a&cursor=a", op, "cursor") == "a"
     assert _cursor("abc==", op, "cursor") == "abc=="  # a bare cursor is used as is
+    assert _cursor("page=2?rev=7", op, "cursor") == "page=2?rev=7"  # opaque, not a link
+    assert _cursor("/abc+=", op, "cursor") == "/abc+="  # base64 may start with a slash
     assert _cursor(7, op, "cursor") == 7
+
+
+def test_link_cursors_decode_to_an_integer_param() -> None:
+    import dataclasses
+
+    from codapact.model.types import Primitive, ScalarKind
+    from codapact.runtime.client import _cursor
+    from tests.support import petstore_api
+
+    op = next(o for o in petstore_api().operations if o.name == "list_pets")
+    params = tuple(
+        dataclasses.replace(p, type=Primitive(ScalarKind.INTEGER)) if p.name == "cursor" else p
+        for p in op.params
+    )
+    numbered = dataclasses.replace(op, params=params)
+    assert _cursor("/pets?cursor=7", numbered, "cursor") == 7
+    assert _cursor("/pets?cursor=x7", numbered, "cursor") == "x7"

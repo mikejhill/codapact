@@ -31,6 +31,9 @@ from urllib.parse import parse_qs, urlsplit
 from codapact.core.naming import env_variable
 
 TIMEOUT = 120.0
+SUITE_VERSIONS = (1, 2)
+"""Suites this runner reads. Version 2 adds ``destructive`` scenarios, which a version-1
+runner would run unguarded, so generators write 2 and older runners refuse it."""
 PLACEHOLDER = "e2e-placeholder"
 
 
@@ -88,7 +91,7 @@ class Suite:
     def load(cls, path: Path, environ: Mapping[str, str] | None = None) -> Suite:
         """Read a suite file."""
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if data.get("suite_version") != 1:
+        if data.get("suite_version") not in SUITE_VERSIONS:
             raise ValueError(f"{path}: unsupported suite_version {data.get('suite_version')!r}")
         return cls(data, dict(os.environ) if environ is None else dict(environ))
 
@@ -301,7 +304,8 @@ class Suite:
 
     def _configured_schemes(self) -> set[str]:
         """Return the schemes ``auth status`` can satisfy in this environment."""
-        status = self.invoke(["auth", "status", "--output", "json"], self.environ)
+        # Read-only: an API that owns the ``auth status`` name must not get a write here.
+        status = self.invoke(["--read-only", "auth", "status", "--output", "json"], self.environ)
         if status.code != 0:
             return set()
         rows = status.json() or []

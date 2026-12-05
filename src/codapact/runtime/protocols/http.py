@@ -263,15 +263,51 @@ def _quoted(text: str) -> str:
 
 
 ERROR_TEXT_LIMIT = 2000
-"""Characters of a non-JSON error body kept for the error message."""
+"""Characters of an error body outside the contract kept for the error message."""
+
+_SECRET_NAMES = re.compile(
+    r"authorization|cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"client[_-]?secret|password|passwd|secret|token|session",
+    re.IGNORECASE,
+)
+_SECRET_PAIRS = re.compile(
+    r"(?i)((?:proxy-)?authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|"
+    r"refresh[_-]?token|client[_-]?secret|password|secret|token)(\"?\s*[:=]\s*)"
+    r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)\s+)?[^\s,;&}]+)"
+)
+_SECRET_SCHEMES = re.compile(r"(?i)\b(bearer|basic|digest|token)\s+[A-Za-z0-9._~+/=-]{6,}")
+
+
+def _redact_text(text: str) -> str:
+    text = _SECRET_PAIRS.sub(r"\1\2***", text)
+    return _SECRET_SCHEMES.sub(r"\1 ***", text)
+
+
+def _redact(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: "***" if isinstance(k, str) and _SECRET_NAMES.search(k) else _redact(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    return _redact_text(value) if isinstance(value, str) else value
 
 
 def _raw_error(response: HttpResponse, operation: str) -> Any:
-    """Return an error body as JSON when it parses, else as text cut to ``ERROR_TEXT_LIMIT``."""
+    """Return an error body outside the contract, redacted and cut to ``ERROR_TEXT_LIMIT``.
+
+    The server's reason is often the only clue to a bad request, but a proxy may echo a
+    request header back: credential-looking keys, pairs and ``Bearer ...`` values are
+    masked. JSON stays JSON when it fits the limit; anything else is shortened text.
+    """
     try:
-        return parse_json(response, operation)
+        value = _redact(parse_json(response, operation))
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+        if len(text) <= ERROR_TEXT_LIMIT:
+            return value
     except Exception:  # noqa: BLE001 - any body that is not JSON is shown as text
-        text = response.body.decode("utf-8", errors="replace").strip()
-        if len(text) > ERROR_TEXT_LIMIT:
-            text = text[:ERROR_TEXT_LIMIT] + "..."
-        return text or None
+        text = _redact_text(response.body.decode("utf-8", errors="replace").strip())
+    if len(text) > ERROR_TEXT_LIMIT:
+        text = text[:ERROR_TEXT_LIMIT] + "..."
+    return text or None

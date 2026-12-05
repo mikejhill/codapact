@@ -1507,11 +1507,11 @@ class CliRuntime:
             "selects one value, and the API's own filter arguments (fields, limits) shrink the "
             "response at the source."
             + (" --slim drops boilerplate fields." if self.slim else "")
-            + " Output piped to a program is compact JSON; -o jsonl with --all streams long "
-            "lists one item per line.",
-            "Pass --read-only when the task only reads: commands that change data are then "
-            "refused. Pass --dry-run to see the HTTP request a command would send without "
-            "sending it.",
+            + " JSON piped to a program is compact by default; on commands with the paginated "
+            "trait, --all with -o jsonl streams every page one item per line.",
+            f"When the task only reads, put --read-only before the command name ({p} "
+            "--read-only COMMAND): commands that change data are then refused. Pass --dry-run "
+            "to see the HTTP request a command would send without sending it.",
         ]
         return steps
 

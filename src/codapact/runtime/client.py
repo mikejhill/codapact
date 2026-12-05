@@ -18,6 +18,7 @@ from codapact.core.errors import ConfigError
 from codapact.core.net import SafeHttpClient, validate_url
 from codapact.model.api import Api, CursorPagination, HttpBinding, Operation, PagePagination
 from codapact.model.serialize import loads
+from codapact.model.types import Primitive, ScalarKind
 from codapact.runtime.abstractions import AuthProvider, Middleware, ProtocolAdapter, Transport
 from codapact.runtime.codec import Codec
 from codapact.runtime.errors import ClientError, ValidationError
@@ -201,16 +202,25 @@ def _cursor(value: Any, operation: Operation, param: str) -> Any:
     """Return the next cursor; a next-page link (``/x?cursor=abc``) yields its cursor value.
 
     APIs such as Confluence v2 return the next page as a link rather than a bare cursor.
-    A link that does not carry the cursor parameter ends paging instead of looping.
+    A value is a link when it is an absolute ``http(s)`` URL or a path with a query; any
+    other value is an opaque cursor and is sent back unchanged. A link without exactly one
+    value of the cursor parameter ends paging, so paging never loops on the same page.
     """
-    if not isinstance(value, str) or "?" not in value or "=" not in value:
+    if not isinstance(value, str):
         return value
-    binding = operation.binding(HttpBinding)
-    wire = next(
-        (b.wire_name for b in (binding.params if binding else ()) if b.param == param), param
-    )
-    found = parse_qs(urlsplit(value).query).get(wire)
-    return found[0] if found else None
+    absolute = value.startswith(("http://", "https://"))
+    if not absolute and not (value.startswith("/") and "?" in value):
+        return value
+    placed = operation.binding(HttpBinding)
+    params = placed.params if placed else ()
+    wire = next((b.wire_name for b in params if b.param == param), param)
+    found = set(parse_qs(urlsplit(value).query).get(wire, []))
+    if len(found) != 1:
+        return None
+    cursor = found.pop()
+    declared = next((p.type for p in operation.params if p.name == param), None)
+    integer = isinstance(declared, Primitive) and declared.scalar is ScalarKind.INTEGER
+    return int(cursor) if integer and cursor.isdigit() else cursor
 
 
 def _dig(value: Any, path: tuple[str, ...]) -> Any:
