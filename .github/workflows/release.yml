@@ -53,6 +53,34 @@ jobs:
           branch=$(jq -r '.headBranchName' <<< "$PR_JSON")
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
           gh workflow run codeql.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+      # Opt-in: the release PR merges itself once its required checks pass. Needs
+      # the App or PAT: a merge made with GITHUB_TOKEN would not start this
+      # workflow, so nothing would build the release.
+      - name: Arm auto-merge on the release PR
+        if: vars.RELEASE_AUTO_MERGE == 'true'
+        # Optional: a failure here must not fail the job that gates this run's release.
+        continue-on-error: true
+        env:
+          BOT_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLEASE_TOKEN }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          [ -z "$BOT_TOKEN" ] && { echo "::warning::RELEASE_AUTO_MERGE needs the release App or PAT"; exit 0; }
+          export GH_TOKEN=$BOT_TOKEN
+          repo=$GITHUB_REPOSITORY
+          # Prefer the PR Release Please just reported; otherwise find the one open
+          # release PR from this repository into the default branch.
+          number=$(jq -r 'select(type == "object") | .number // empty' <<< "${PR_JSON:-null}" 2>/dev/null || true)
+          if [ -z "$number" ]; then
+            number=$(gh pr list --repo "$repo" --state open --base "$BASE" --label "autorelease: pending" \
+              --json number,headRefName,isCrossRepository \
+              --jq '[.[] | select(.isCrossRepository | not) | select(.headRefName | startswith("release-please--"))] | .[0].number // empty')
+          fi
+          [ -z "$number" ] && { echo "No open release PR"; exit 0; }
+          # Use a linear merge method the repository allows.
+          method=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then "--squash" elif .allow_rebase_merge then "--rebase" else "" end')
+          [ -z "$method" ] && { echo "::warning::Neither squash nor rebase merging is enabled"; exit 0; }
+          gh pr merge "$number" --repo "$repo" --auto "$method"
   ci:
     needs: version
     if: needs.version.outputs.created == 'true'
