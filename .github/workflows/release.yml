@@ -53,6 +53,27 @@ jobs:
           branch=$(jq -r '.headBranchName' <<< "$PR_JSON")
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
           gh workflow run codeql.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+      # Opt-in: the release PR merges itself, as the release App, once its required
+      # checks pass. A merge made with GITHUB_TOKEN would not start this workflow, so
+      # nothing would build the release; without the App this step only warns.
+      - name: Arm auto-merge on the release PR
+        if: vars.RELEASE_AUTO_MERGE == 'true'
+        # Optional: a failure here must not fail the job that gates this run's release.
+        continue-on-error: true
+        env:
+          BOT_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+        run: |
+          [ -z "$BOT_TOKEN" ] && { echo "::warning::RELEASE_AUTO_MERGE needs the release App"; exit 0; }
+          export GH_TOKEN=$BOT_TOKEN
+          repo=$GITHUB_REPOSITORY
+          # Only the PR Release Please reported in this run; never guess.
+          number=$(jq -r 'select(type == "object") | .number // empty' <<< "${PR_JSON:-null}" 2>/dev/null || true)
+          [ -z "$number" ] && { echo "No release PR reported by this run"; exit 0; }
+          # Use a linear merge method the repository allows.
+          method=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then "--squash" elif .allow_rebase_merge then "--rebase" else "" end')
+          [ -z "$method" ] && { echo "::warning::Neither squash nor rebase merging is enabled"; exit 0; }
+          gh pr merge "$number" --repo "$repo" --auto "$method"
   ci:
     needs: version
     if: needs.version.outputs.created == 'true'
