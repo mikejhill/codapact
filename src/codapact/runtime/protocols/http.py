@@ -18,7 +18,7 @@ from codapact.runtime.abstractions import HttpRequest, HttpResponse
 from codapact.runtime.auth import AppliedAuth, resolve_auth
 from codapact.runtime.errors import ApiError, ValidationError
 from codapact.runtime.protocols.base import Exchange, parse_json
-from codapact.runtime.redact import MASK, operation_has_secret, redact_arguments
+from codapact.runtime.redact import MASK, PLACEHOLDER, operation_has_secret, redact_arguments
 
 _JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
 
@@ -40,13 +40,21 @@ class HttpAdapter:
         exchange = self._exchange
         auth = resolve_auth(exchange.api, operation.auth, exchange.auth)
         request = _build(exchange.base_url, operation, binding, arguments, auth)
-        redacted = request.url
-        if operation_has_secret(exchange.api, operation):
-            masked = redact_arguments(exchange.api, operation, arguments)
-            redacted = _build(
-                exchange.base_url, operation, binding, masked, auth, body_too=False
-            ).url.replace(quote(MASK, safe=""), MASK)
-        response = exchange.send(operation, request, auth.authenticators, redacted)
+
+        def trace_url() -> str:
+            """Rebuild the URL with ``format: password`` values in path and query masked."""
+            if not operation_has_secret(exchange.api, operation):
+                return request.url
+            in_url = {
+                p.param
+                for p in binding.params
+                if p.location in (ParamLocation.PATH, ParamLocation.QUERY)
+            }
+            masked = redact_arguments(exchange.api, operation, arguments, in_url, PLACEHOLDER)
+            url = _build(exchange.base_url, operation, binding, masked, auth, body_too=False).url
+            return url.replace(PLACEHOLDER, MASK)
+
+        response = exchange.send(operation, request, auth.authenticators, trace_url)
         return self._outcome(operation, binding, response)
 
     def _outcome(self, operation: Operation, binding: HttpBinding, response: HttpResponse) -> Any:

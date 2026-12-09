@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn, TextIO, override
-from urllib.parse import quote, quote_plus, urlsplit
+from urllib.parse import quote, quote_plus
 
 import yaml
 
@@ -64,7 +64,6 @@ from codapact.runtime.extensions import extension_method, load_extension
 from codapact.runtime.middleware import Retry
 from codapact.runtime.oauth import TokenStore, default_store
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
-from codapact.runtime.redact import MASK, operation_has_secret
 
 EXIT_OK = 0
 EXIT_API = 1
@@ -1752,8 +1751,7 @@ class CliRuntime:
             options["middleware"] = ()
         elif getattr(args, "verbose", False):
             secrets = self._secrets() + self._resolved_secrets(options.get("auth"))
-            model = self.model() if self.model is not None else None
-            options["middleware"] = (Retry(), Trace(err, secrets, model))
+            options["middleware"] = (Retry(), Trace(err, secrets))
         hooks = [
             hook
             for extension in self.loaded_extensions()
@@ -1991,13 +1989,10 @@ class Trace:
 
     stream: TextIO
     secrets: tuple[str, ...] = ()
-    api: Api | None = None
-    """The model: with it, an operation that can carry ``format: password`` values never
-    prints an unmasked URL."""
 
     def __call__(self, request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
         """Log the request line, then the status, size, and elapsed time."""
-        url = _traced_url(request, context, self.api)
+        url = context.trace_url() if context.trace_url is not None else request.url
         for secret in sorted(self.secrets, key=len, reverse=True):
             for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
                 url = url.replace(form, "***")
@@ -2008,20 +2003,6 @@ class Trace:
         size = len(response.body)
         print(f"< {response.status} ({size} bytes, {elapsed:.0f} ms)", file=self.stream)
         return response
-
-
-def _traced_url(request: HttpRequest, context: CallContext, api: Api | None) -> str:
-    """Return the URL to print: the adapter's copy with secrets masked.
-
-    Without one (a custom protocol), an operation that can carry ``format: password``
-    values prints only the scheme and host.
-    """
-    if context.redacted_url is not None:
-        return context.redacted_url
-    if api is not None and operation_has_secret(api, context.operation):
-        parts = urlsplit(request.url)
-        return f"{parts.scheme}://{parts.netloc}/{MASK}"
-    return request.url
 
 
 def _abbreviates(word: str, flag: str) -> bool:

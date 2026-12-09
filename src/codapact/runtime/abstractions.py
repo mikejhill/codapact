@@ -48,11 +48,9 @@ class CallContext:
 
     operation: Operation
     attempt: int = 1
-    redacted_url: str | None = None
-    """The request URL built with ``format: password`` values masked, for traces.
-
-    ``None`` when the adapter could not build one (a custom protocol handler).
-    """
+    trace_url: Callable[[], str] | None = None
+    """Build the URL to show in traces: ``format: password`` values masked (lazily, so
+    requests that nobody traces pay nothing)."""
 
 
 Next = Callable[[HttpRequest], HttpResponse]

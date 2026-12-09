@@ -309,9 +309,7 @@ def test_traces_never_print_password_values(tmp_path: Path) -> None:
     api = _contract_api(tmp_path)
     stream = io.StringIO()
     transport = FakeTransport(lambda r: json_response(200, {}))
-    client = RuntimeClient(
-        api, transport=transport, middleware=(Trace(stream, ("envsecret",), api),)
-    )
+    client = RuntimeClient(api, transport=transport, middleware=(Trace(stream, ("envsecret",)),))
     account = {"user": "mike", "password": 'a"pw\\1é', "nested": {"pin": "1234"}}
     client.call(
         api.operations[0].name,
@@ -344,21 +342,36 @@ def test_traces_never_print_password_values(tmp_path: Path) -> None:
 
 
 def test_traces_of_custom_protocols_hide_path_and_query_when_secrets_may_travel() -> None:
-    stream = io.StringIO()
+    from codapact.runtime.codec import Codec
+    from codapact.runtime.protocols.base import Exchange
+
     secret_op = Operation("x", OperationKind.QUERY, (Param("k", SECRET),), None)
     plain_op = Operation(
         "y", OperationKind.QUERY, (Param("k", Primitive(ScalarKind.STRING)),), None
     )
     api = Api("T", "1", (secret_op, plain_op))
-    trace = Trace(stream, (), api)
-    ok = lambda r: HttpResponse(200, {}, b"")  # noqa: E731
-    trace(HttpRequest("GET", "https://t.test/a/abc?k=abc"), CallContext(secret_op), ok)
-    trace(HttpRequest("GET", "https://t.test/a/abc?k=abc"), CallContext(plain_op), ok)
-    Trace(stream, ())(HttpRequest("GET", "https://t.test/b"), CallContext(secret_op), ok)
+    stream = io.StringIO()
+    exchange = Exchange(
+        api=api,
+        codec=Codec(api),
+        base_url="https://user:pw@t.test:8443/v1",
+        transport=FakeTransport(lambda r: HttpResponse(200, {}, b"")),
+        auth=None,
+        middleware=(Trace(stream),),
+        validate=False,
+        user_agent="t",
+    )
+    exchange.send(secret_op, HttpRequest("GET", "https://user:pw@t.test:8443/v1/abc?k=abc"))
+    exchange.send(plain_op, HttpRequest("GET", "https://t.test:8443/v1/abc?k=abc"))
     lines = stream.getvalue().splitlines()
-    assert lines[0] == "> GET https://t.test/***"
-    assert lines[2] == "> GET https://t.test/a/abc?k=abc"
-    assert lines[4] == "> GET https://t.test/b"  # no model, no way to know
+    assert lines[0] == "> GET https://t.test:8443/***"  # no path, query or userinfo
+    assert lines[2] == "> GET https://t.test:8443/v1/abc?k=abc"
+    Trace(stream)(
+        HttpRequest("GET", "https://t/z"),
+        CallContext(plain_op),
+        lambda r: HttpResponse(200, {}, b""),
+    )
+    assert stream.getvalue().splitlines()[4] == "> GET https://t/z"
 
 
 def test_redaction_of_types_and_values() -> None:
@@ -380,9 +393,15 @@ def test_redaction_of_types_and_values() -> None:
     assert redact(api, SECRET, "") == "" and redact(api, SECRET, None) is None
     assert redact(api, Ref("Missing"), "v") == "v"
     assert redact(api, MapOf(SECRET), {"a": "s"}) == {"a": "***"}
+    assert redact(api, Ref("Open"), {"z": "s"}) == {"z": "***"}
+    assert redact(api, Ref("R"), {"unknown": "s"}) == {"unknown": "s"}
     assert redact(api, ListOf(SECRET), "not a list") == "not a list"
     op = Operation("o", OperationKind.QUERY, (Param("k", SECRET),), None)
-    assert redact_arguments(api, op, {"k": "s", "other": "v"}) == {"k": "***", "other": "v"}
+    assert redact_arguments(api, op, {"k": "s", "other": "v"}, {"k", "other"}) == {
+        "k": "***",
+        "other": "v",
+    }
+    assert redact_arguments(api, op, {"k": "s"}, ()) == {"k": "s"}
 
 
 SECRET = Primitive(ScalarKind.STRING, "password")
@@ -407,3 +426,45 @@ def test_malformed_fields_settings_are_a_configuration_error() -> None:
             http=FakeTransport(lambda r: json_response(200, {})),
             configured={"account": {"fields": "email"}},
         )
+
+
+def test_redaction_reads_wire_names_and_stays_linear_on_nested_unions() -> None:
+    import time
+
+    from codapact.model.types import Field, Record, Union, Variant
+    from codapact.runtime.redact import redact
+
+    clash = Record(
+        "C",
+        (
+            Field("pw", SECRET, wire_name="x"),
+            Field("x", Primitive(ScalarKind.STRING), wire_name="y"),
+        ),
+    )
+    a = Record("A", (Field("n", Ref("U")), Field("s", SECRET)))
+    b = Record("B", (Field("n", Ref("U")), Field("t", Primitive(ScalarKind.STRING))))
+    union = Union("U", (Variant(Ref("A")), Variant(Ref("B"))))
+    api = Api("T", "1", (), types=(clash, a, b, union))
+    assert redact(api, Ref("C"), {"x": "secret", "y": "plain"}) == {"x": "***", "y": "plain"}
+    value: Any = {"s": "leaf"}
+    for _ in range(40):
+        value = {"n": value, "s": "pw", "t": "keep"}
+    started = time.monotonic()
+    masked = redact(api, Ref("U"), value)
+    assert time.monotonic() - started < 1
+    assert masked["s"] == "***" and masked["t"] == "keep"
+
+
+def test_masked_urls_keep_other_encoded_asterisks(tmp_path: Path) -> None:
+    from codapact.runtime import RuntimeClient
+
+    api = _contract_api(tmp_path)
+    stream = io.StringIO()
+    client = RuntimeClient(
+        api,
+        transport=FakeTransport(lambda r: json_response(200, {})),
+        middleware=(Trace(stream),),
+    )
+    client.call(api.operations[0].name, {"key": "k", "view": "a*** b"})
+    line = stream.getvalue().splitlines()[0]
+    assert "view=a%2A%2A%2A+b" in line and "/trips/***/" in line

@@ -7,7 +7,8 @@ from a copy whose secret strings are replaced with ``***``, so no encoding of a 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import secrets
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 from codapact.model.api import Api, Operation
@@ -25,6 +26,9 @@ from codapact.model.types import (
 )
 
 MASK = "***"
+PLACEHOLDER = f"codapact-redacted-{secrets.token_hex(8)}"
+"""What a masked value is while a URL is built: URL-safe, so encoding leaves it intact,
+and unique, so swapping it for ``MASK`` afterwards touches nothing else."""
 
 
 def _definition(api: Api, name: str) -> TypeDef | None:
@@ -74,59 +78,97 @@ def operation_has_secret(api: Api, operation: Operation) -> bool:
     return any(has_secret(api, param.type) for param in operation.params)
 
 
-def redact(api: Api, expr: TypeExpr | TypeDef, value: Any) -> Any:
-    """Return ``value`` with every string a ``format: password`` type covers set to ``***``.
+def redact(api: Api, expr: TypeExpr | TypeDef, value: Any, mask: str = MASK) -> Any:
+    """Return ``value`` with every string a ``format: password`` type covers set to ``mask``.
 
-    The walk follows the value, which is finite, so recursive types end. A union is
-    masked by every variant that fits, since the chosen one is not recorded.
+    ``value`` is wire-encoded (record keys are wire names). The walk follows the value,
+    which is finite, so recursive types end. A union is masked by every variant that
+    fits, since the chosen one is not recorded; record variants are merged key by key,
+    so nested unions cost one walk, not one per variant.
     """
+    return _redact(api, (expr,), value, mask)
+
+
+def _resolve(api: Api, types: Iterable[TypeExpr | TypeDef]) -> list[TypeExpr | TypeDef]:
+    """Expand references, aliases, nullables and unions into distinct concrete types."""
+    found: list[TypeExpr | TypeDef] = []
+    pending = list(types)
+    seen: set[str] = set()
+    while pending:
+        node = pending.pop(0)
+        match node:
+            case Nullable(inner=inner) | Alias(target=inner):
+                pending.append(inner)
+            case Ref(name=name) if name not in seen:
+                seen.add(name)
+                definition = _definition(api, name)
+                if definition is not None:
+                    pending.append(definition)
+            case Union():
+                pending.extend(v.type for v in node.variants)
+            case Ref():
+                pass
+            case _ if node not in found:
+                found.append(node)
+    return found
+
+
+def _redact(api: Api, types: tuple[TypeExpr | TypeDef, ...], value: Any, mask: str) -> Any:
     if value is None:
         return None
-    match expr:
-        case Primitive():
-            return MASK if _is_secret(expr) and value != "" else value
-        case Nullable(inner=inner) | Alias(target=inner):
-            return redact(api, inner, value)
-        case Ref(name=name):
-            definition = _definition(api, name)
-            return value if definition is None else redact(api, definition, value)
-        case ListOf(item=item) if isinstance(value, list | tuple):
-            return [redact(api, item, v) for v in value]
-        case MapOf(value=inner) if isinstance(value, Mapping):
-            return {k: redact(api, inner, v) for k, v in value.items()}
-        case Record() if isinstance(value, Mapping):
-            return _redact_record(api, expr, value)
-        case Union():
-            for variant in expr.variants:
-                value = redact(api, variant.type, value)
+    kinds = _resolve(api, types)
+    if isinstance(value, str):
+        return mask if value and any(_is_secret(k) for k in kinds) else value
+    if isinstance(value, list | tuple):
+        items = tuple(k.item for k in kinds if isinstance(k, ListOf))
+        return [_redact(api, items, v, mask) for v in value] if items else value
+    if isinstance(value, Mapping):
+        return _redact_mapping(api, kinds, value, mask)
     return value
 
 
-def _redact_record(api: Api, record: Record, value: Mapping[str, Any]) -> dict[str, Any]:
-    known: dict[str, TypeExpr] = {}
-    for member in record.fields:
-        known[member.name] = member.type
-        known[member.wire] = member.type
+def _redact_mapping(
+    api: Api, kinds: list[TypeExpr | TypeDef], value: Mapping[str, Any], mask: str
+) -> dict[str, Any]:
+    by_key: dict[str, list[TypeExpr]] = {}
+    extra: list[TypeExpr] = []
+    for kind in kinds:
+        if isinstance(kind, MapOf):
+            extra.append(kind.value)
+        elif isinstance(kind, Record):
+            for member in kind.fields:
+                by_key.setdefault(member.wire, []).append(member.type)
+            if kind.additional is not None:
+                extra.append(kind.additional)
     masked: dict[str, Any] = {}
     for key, item in value.items():
-        if key in known:
-            masked[key] = redact(api, known[key], item)
-        elif record.additional is not None:
-            masked[key] = redact(api, record.additional, item)
-        else:
-            masked[key] = item
+        candidates = by_key.get(key)
+        if candidates is None:
+            candidates = extra
+        masked[key] = _redact(api, tuple(candidates), item, mask) if candidates else item
     return masked
 
 
 def redact_arguments(
-    api: Api, operation: Operation, arguments: Mapping[str, Any]
+    api: Api,
+    operation: Operation,
+    arguments: Mapping[str, Any],
+    only: Collection[str],
+    mask: str = MASK,
 ) -> dict[str, Any]:
-    """Return ``arguments`` with the secrets of every parameter masked."""
+    """Return ``arguments`` with the secrets of the parameters named in ``only`` masked."""
     types = {param.name: param.type for param in operation.params}
     return {
-        name: redact(api, types[name], value) if name in types else value
+        name: redact(api, types[name], value, mask) if name in types and name in only else value
         for name, value in arguments.items()
     }
 
 
-__all__ = ["MASK", "has_secret", "operation_has_secret", "redact", "redact_arguments"]
+__all__ = [
+    "MASK",
+    "PLACEHOLDER",
+    "has_secret",
+    "operation_has_secret",
+    "redact",
+    "redact_arguments",
+]
