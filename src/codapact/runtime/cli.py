@@ -1748,7 +1748,7 @@ class CliRuntime:
                 self.env,
                 fill_all=getattr(args, "placeholders", False),
             )
-            options["middleware"] = ()
+            options["middleware"] = (_show_masked_url,)
         elif getattr(args, "verbose", False):
             secrets = self._secrets() + self._resolved_secrets(options.get("auth"))
             options["middleware"] = (Retry(), Trace(err, secrets))
@@ -2003,6 +2003,12 @@ class Trace:
         size = len(response.body)
         print(f"< {response.status} ({size} bytes, {elapsed:.0f} ms)", file=self.stream)
         return response
+
+
+def _show_masked_url(request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
+    """Dry-run middleware: the printed request shows ``format: password`` values masked."""
+    url = context.trace_url() if context.trace_url is not None else request.url
+    return call_next(HttpRequest(request.method, url, request.headers, request.body))
 
 
 def _abbreviates(word: str, flag: str) -> bool:

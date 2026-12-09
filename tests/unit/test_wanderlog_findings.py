@@ -468,3 +468,17 @@ def test_masked_urls_keep_other_encoded_asterisks(tmp_path: Path) -> None:
     client.call(api.operations[0].name, {"key": "k", "view": "a*** b"})
     line = stream.getvalue().splitlines()[0]
     assert "view=a%2A%2A%2A+b" in line and "/trips/***/" in line
+
+
+def test_dry_runs_show_password_values_masked(tmp_path: Path) -> None:
+    from codapact.runtime import RuntimeClient
+    from codapact.runtime.cli import DryRun, DryRunTransport, _show_masked_url
+
+    api = _contract_api(tmp_path)
+    client = RuntimeClient(api, transport=DryRunTransport(), middleware=(_show_masked_url,))
+    with pytest.raises(DryRun) as caught:
+        client.call(api.operations[0].name, {"key": "EDITKEY", "view": "v"})
+    assert caught.value.describe()["url"] == "https://trips.test/api/trips/***/?cursor=***&view=v"
+    plain = CallContext(Operation("x", OperationKind.QUERY, (), None))
+    with pytest.raises(DryRun):
+        _show_masked_url(HttpRequest("GET", "https://t/x"), plain, DryRunTransport().send)
