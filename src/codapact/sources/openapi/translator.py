@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import urllib.parse
 from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from typing import Any
@@ -119,6 +120,7 @@ class _Translator:
         self.component_names: dict[str, str] = {}
         self.nullable_components: set[str] = set()
         self.pending: set[str] = set()
+        self.v31 = False
 
     # ----------------------------------------------------------------- utilities
     def unsupported(self, message: str, where: str) -> None:
@@ -132,7 +134,9 @@ class _Translator:
         if not ref.startswith("#/"):
             self.unsupported("external references are not supported", where)
         node: Any = self.doc
-        for token in ref[2:].split("/"):
+        # A $ref is a URI: its fragment is percent-encoded before JSON Pointer escapes
+        # apply (RFC 6901 section 6).
+        for token in urllib.parse.unquote(ref[2:]).split("/"):
             token = token.replace("~1", "/").replace("~0", "~")
             if isinstance(node, dict) and token in node:
                 node = node[token]
@@ -187,6 +191,7 @@ class _Translator:
         version = str(self.doc.get("openapi", ""))
         if not re.fullmatch(r"3\.[01]\.\d+", version):
             raise ContractError("supported versions: OpenAPI 3.0.x and 3.1.x")
+        self.v31 = version.startswith("3.1.")
         info = self.doc.get("info")
         if not isinstance(info, dict) or not isinstance(info.get("title"), str):
             raise ContractError("info.title is required")
@@ -688,7 +693,7 @@ class _Translator:
         ref = schema["$ref"]
         prefix = "#/components/schemas/"
         if isinstance(ref, str) and ref.startswith(prefix) and "/" not in ref[len(prefix) :]:
-            raw = ref[len(prefix) :].replace("~1", "/").replace("~0", "~")
+            raw = urllib.parse.unquote(ref[len(prefix) :]).replace("~1", "/").replace("~0", "~")
             if raw not in self.component_names:
                 raise ContractError(f"{where}: unresolved reference {ref!r}")
             target: t.TypeExpr = t.Ref(self.component_names[raw])
@@ -699,9 +704,82 @@ class _Translator:
         else:
             target = self.structural(self.pointer(str(ref), where), hint, where, named=False)
         siblings = {k for k in schema if k != "$ref"} - SCHEMA_KEYS_IGNORED
-        if siblings == {"nullable"} and schema["nullable"] and not isinstance(target, t.Nullable):
-            return t.Nullable(target)
+        if not siblings:
+            return target
+        if self.v31:
+            return self.refined(schema, ref, target, siblings, hint, where)
+        # OpenAPI 3.0 ignores every keyword next to $ref; ``nullable`` is honoured anyway,
+        # since 3.0 has no other way to make a reference nullable.
+        if schema.get("nullable") is True and not isinstance(target, t.Nullable):
+            target = t.Nullable(target)
+        if dropped := siblings - {"nullable"}:
+            self.diagnostics.warning(
+                "openapi.ref-siblings-ignored",
+                f"OpenAPI 3.0 ignores keywords next to $ref: {sorted(dropped)}",
+                where,
+            )
         return target
+
+    def refined(
+        self,
+        schema: dict[str, Any],
+        ref: Any,
+        target: t.TypeExpr,
+        siblings: set[str],
+        hint: str,
+        where: str,
+    ) -> t.TypeExpr:
+        """Apply OpenAPI 3.1 keywords written next to ``$ref`` (JSON Schema 2020-12).
+
+        Both the reference and its siblings constrain the value. Scalar refinements
+        (``format``, lengths, bounds, ``pattern``) give an inline copy of the referenced
+        scalar; object keywords merge with the referenced record as ``allOf`` does.
+        """
+        self.check_keywords({k: v for k, v in schema.items() if k != "$ref"}, where)
+        raw_type = schema.get("type")
+        types = raw_type if isinstance(raw_type, list) else [raw_type] if raw_type else []
+        nullable = isinstance(target, t.Nullable) or schema.get("nullable") is True
+        nullable = nullable or "null" in types
+        rest = siblings - {"nullable", "type"}
+        base = target.inner if isinstance(target, t.Nullable) else target
+        if rest & _OBJECT_SIBLINGS:
+            # ``required`` may name fields of the referenced record, so it is an overlay
+            # member of its own rather than part of the inline properties.
+            parts: list[Any] = [{"$ref": ref}]
+            if own := {k: v for k, v in schema.items() if k in _OBJECT_SIBLINGS - {"required"}}:
+                parts.append({"type": "object", **own})
+            if "required" in schema:
+                parts.append({"required": schema["required"]})
+            base = self.all_of({"allOf": parts}, hint, where, named=False)
+            rest -= _OBJECT_SIBLINGS
+        if rest - _SCALAR_SIBLINGS:
+            self.unsupported(f"keywords {sorted(rest - _SCALAR_SIBLINGS)} next to $ref", where)
+        if rest & _SCALAR_SIBLINGS:
+            base = self.narrowed(base, schema, where)
+        return t.Nullable(base) if nullable else base
+
+    def narrowed(self, expr: t.TypeExpr, schema: dict[str, Any], where: str) -> t.TypeExpr:
+        """``expr`` (a scalar or list, maybe by name) with ``schema``'s refinements added."""
+        resolved = expr
+        while isinstance(resolved, t.Ref):
+            self.resolve_record(resolved)  # defines the component if still pending
+            definition = self.definitions.get(resolved.name)
+            if not isinstance(definition, t.Alias):
+                break
+            resolved = definition.target
+        if isinstance(resolved, t.Nullable):
+            self.unsupported("refining a nullable scalar next to $ref", where)
+        extra = _constraints(schema)
+        if isinstance(resolved, t.Primitive):
+            fmt = schema.get("format", resolved.format)
+            scalar = resolved.scalar
+            if scalar in _STRING_SCALARS:
+                scalar = _STRING_FORMATS.get(fmt, t.ScalarKind.STRING)
+            return t.Primitive(scalar, fmt, _tighter(resolved.constraints, extra, where))
+        if isinstance(resolved, t.ListOf) and "format" not in schema:
+            return t.ListOf(resolved.item, _tighter(resolved.constraints, extra, where))
+        self.unsupported("format or bounds next to $ref to a non-scalar schema", where)
+        raise AssertionError  # pragma: no cover - unsupported always raises
 
     def shape(
         self, schema: dict[str, Any], concrete: list[str], hint: str, where: str, *, named: bool
@@ -734,11 +812,7 @@ class _Translator:
                 return t.ListOf(self.expr(items, hint + "Item", f"{where}.items"), constraints)
             case "string":
                 fmt = schema.get("format")
-                scalar = {
-                    "date": t.ScalarKind.DATE,
-                    "date-time": t.ScalarKind.DATETIME,
-                    "binary": t.ScalarKind.BYTES,
-                }.get(fmt, t.ScalarKind.STRING)
+                scalar = _STRING_FORMATS.get(fmt, t.ScalarKind.STRING)
                 return t.Primitive(scalar, fmt, constraints)
             case "integer":
                 return t.Primitive(t.ScalarKind.INTEGER, schema.get("format"), constraints)
@@ -976,6 +1050,36 @@ def _infer_type(schema: Mapping[str, Any]) -> str | None:
     if "items" in schema:
         return "array"
     return None
+
+
+_STRING_FORMATS = {
+    "date": t.ScalarKind.DATE,
+    "date-time": t.ScalarKind.DATETIME,
+    "binary": t.ScalarKind.BYTES,
+}
+_STRING_SCALARS = {t.ScalarKind.STRING, *_STRING_FORMATS.values()}
+_SCALAR_SIBLINGS = {"format", "minimum", "maximum", "minLength", "maxLength", "pattern"}
+_SCALAR_SIBLINGS |= {"minItems", "maxItems"}
+_OBJECT_SIBLINGS = {"properties", "required", "additionalProperties"}
+
+
+def _tighter(base: t.Constraints, extra: t.Constraints, where: str) -> t.Constraints:
+    """Both sets of refinements hold: keep the tighter bound of each pair."""
+
+    def pick(a: Any, b: Any, choose: Callable[[Any, Any], Any]) -> Any:
+        return b if a is None else a if b is None else choose(a, b)
+
+    if base.pattern and extra.pattern and base.pattern != extra.pattern:
+        raise ContractError(f"{where}: two different patterns apply (next to $ref)")
+    return t.Constraints(
+        minimum=pick(base.minimum, extra.minimum, max),
+        maximum=pick(base.maximum, extra.maximum, min),
+        min_length=pick(base.min_length, extra.min_length, max),
+        max_length=pick(base.max_length, extra.max_length, min),
+        pattern=base.pattern or extra.pattern,
+        min_items=pick(base.min_items, extra.min_items, max),
+        max_items=pick(base.max_items, extra.max_items, min),
+    )
 
 
 def _constraints(schema: Mapping[str, Any]) -> t.Constraints:
