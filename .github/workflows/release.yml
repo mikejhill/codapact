@@ -17,7 +17,6 @@ jobs:
     environment: main
     permissions:
       contents: write
-      actions: write # fallback only: dispatch the release PR's checks
       pull-requests: write
       issues: write
     outputs:
@@ -34,28 +33,21 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
+      # The App is required: without it, release PRs would start no required checks.
+      - name: Require the release App
+        if: steps.app-token.outputs.token == ''
+        run: |
+          echo "::error::release App not configured"
+          exit 1
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-      # Fallback until the App is configured: pushes made with GITHUB_TOKEN start no
-      # pull_request workflows, and GitHub holds CodeQL for approval on such pull
-      # requests. Dispatching is allowed, and the required CodeQL results for the
-      # release branch's head come from this run.
-      - name: Start CI and CodeQL for release pull request
-        if: steps.release.outputs.prs_created == 'true' && steps.app-token.outputs.token == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_JSON: ${{ steps.release.outputs.pr }}
-        run: |
-          branch=$(jq -r '.headBranchName' <<< "$PR_JSON")
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
-          gh workflow run codeql.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
       # Opt-in: the release PR merges itself, as the release App, once its required
       # checks pass. A merge made with GITHUB_TOKEN would not start this workflow, so
-      # nothing would build the release; without the App this step only warns.
+      # nothing would build the release.
       - name: Arm auto-merge on the release PR
         if: vars.RELEASE_AUTO_MERGE == 'true'
         # Optional: a failure here must not fail the job that gates this run's release.
@@ -64,7 +56,6 @@ jobs:
           BOT_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_JSON: ${{ steps.release.outputs.pr }}
         run: |
-          [ -z "$BOT_TOKEN" ] && { echo "::warning::RELEASE_AUTO_MERGE needs the release App"; exit 0; }
           export GH_TOKEN=$BOT_TOKEN
           repo=$GITHUB_REPOSITORY
           # Only the PR Release Please reported in this run; never guess.
