@@ -765,7 +765,7 @@ def test_on_demand_record_errors_stay_with_their_component() -> None:
     assert result.diagnostics.has_errors  # Rec's error is reported for the selected op
 
 
-def test_reverse_declared_chains_fold_each_link_once() -> None:
+def test_reverse_declared_chains_fold_each_link_once(monkeypatch: pytest.MonkeyPatch) -> None:
     schemas: dict[str, Any] = {}
     for n in range(199, 0, -1):
         schemas[f"S{n}"] = {"$ref": f"#/components/schemas/S{n - 1}", "maxLength": 1000 - n}
@@ -779,7 +779,7 @@ def test_reverse_declared_chains_fold_each_link_once() -> None:
         calls += 1
         return original(*args)
 
-    translator.fold_step = counted  # type: ignore[method-assign]
+    monkeypatch.setattr(translator, "fold_step", counted)
     translator.translate()
     assert calls < 2 * len(schemas)
 
