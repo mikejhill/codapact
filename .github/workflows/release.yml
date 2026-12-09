@@ -175,9 +175,23 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
-      - name: Attach distributions
+      # Attach before PyPI, whose versions are immutable: a failed upload stops the run
+      # before anything is published, and a re-run of this job skips files already
+      # attached with the same digest.
+      - name: Attach distributions, keeping any already attached
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.target.outputs.tag }}
-        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
+        run: |
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets')
+          for f in dist/*; do
+            name=$(basename "$f")
+            have=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // empty' <<< "$assets")
+            want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            if [ -z "$have" ]; then
+              gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
+            elif [ "$have" != "$want" ]; then
+              echo "::error::$name differs from the attached asset; ship a new patch release"; exit 1
+            fi
+          done
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
