@@ -133,7 +133,8 @@ class _Stream:
         self.reconfigured = kwargs
 
 
-def test_pipes_get_utf8_whatever_the_locale() -> None:
+def test_pipes_get_utf8_whatever_the_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     piped: Any = _Stream("cp1252", tty=False)
     assert _utf8(piped) is piped
     assert piped.reconfigured == {"encoding": "utf-8", "errors": "backslashreplace"}
