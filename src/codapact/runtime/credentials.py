@@ -22,7 +22,7 @@ import importlib
 import os
 import shlex
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, override
 
@@ -252,6 +252,8 @@ class StoreAuth:
     ask: Callable[[str], str] | None = field(default=None, repr=False)
     prefix: str = ""
     environ: Mapping[str, str] = field(default_factory=dict, repr=False)
+    fielded: Collection[str] = ()
+    """Custom schemes with declared ``fields``, which ``auth login`` saves."""
     _cache: dict[str, Secret] = field(default_factory=dict)
 
     def password_variable(self, scheme: AuthScheme) -> str:
@@ -260,8 +262,11 @@ class StoreAuth:
 
     def hint(self, scheme: AuthScheme) -> str:
         """Point at the login command."""
-        if scheme.kind is AuthKind.CUSTOM or not self.login_hint:
+        if not self.login_hint:
             return ""
+        if scheme.kind is AuthKind.CUSTOM:
+            fielded = scheme.name in self.fielded
+            return f"run {self.login_hint} --scheme {scheme.name}" if fielded else ""
         username = saved_username(self.store.load(scheme.name))
         if scheme.kind is AuthKind.BASIC and username:
             return (
@@ -424,19 +429,25 @@ def cli_auth(
     ask: Callable[[str], str] | None = None,
 ) -> ChainAuth:
     """Build the credential chain every generated CLI uses (see the module docs)."""
+    configured = dict(configured or {})
     providers: list[AuthProvider] = []
     if plugin:
-        context = AuthContext(api, program, prefix, environ, store, http, dict(configured or {}))
+        context = AuthContext(api, program, prefix, environ, store, http, configured)
         providers.append(load_plugin(plugin, context))
+    fielded = {name: tuple(field_specs(spec)) for name, spec in configured.items()}
+    fielded = {name: names for name, names in fielded.items() if names}
+    browsers = {
+        n for n, spec in configured.items() if isinstance(spec, Mapping) and "browser" in spec
+    }
     providers += [
-        EnvAuth(prefix, environ),
+        EnvAuth(prefix, environ, fields=fielded, served=browsers, plugin=bool(plugin)),
         CommandAuth(prefix, environ),
-        OAuthClientAuth(prefix, environ, http, dict(configured or {})),
+        OAuthClientAuth(prefix, environ, http, configured),
     ]
-    if any(isinstance(s, Mapping) and "browser" in s for s in (configured or {}).values()):
+    if browsers:
         providers.append(
             BrowserAuth(
-                dict(configured or {}),
+                configured,
                 store,
                 program,
                 prefix,
@@ -446,7 +457,11 @@ def cli_auth(
                 usernames=dict(usernames or {}),
             )
         )
-    providers.append(StoreAuth(store, http, f"{program} auth login", ask, prefix, environ))
+    providers.append(
+        StoreAuth(
+            store, http, f"{program} auth login", ask, prefix, environ, fielded=frozenset(fielded)
+        )
+    )
     return ChainAuth(tuple(providers))
 
 

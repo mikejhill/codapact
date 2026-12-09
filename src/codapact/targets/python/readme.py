@@ -64,6 +64,10 @@ class ReadmeSettings:
     sha256: str = ""
     auth_docs: Mapping[str, str] = field(default_factory=dict)
     auth_fields: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    auth_browser: frozenset[str] = frozenset()
+    """Schemes with ``cli.auth.<scheme>.browser``: ``auth login`` signs in with a browser."""
+    auth_plugin: bool = False
+    """Whether ``cli.auth_plugin`` bakes in code that signs in to custom schemes."""
     package_dir: str = "."
     skill: bool = False
     contracts: tuple[Mapping[str, Any], ...] = ()
@@ -97,6 +101,8 @@ class ReadmeSettings:
             auth_fields={
                 str(k): tuple(str(f) for f in v) for k, v in (data.get("auth_fields") or {}).items()
             },
+            auth_browser=frozenset(str(name) for name in data.get("auth_browser") or ()),
+            auth_plugin=bool(data.get("auth_plugin")),
             package_dir=str(data.get("package_dir", ".")),
             skill=bool(data.get("skill")),
             contracts=tuple(dict(c) for c in data.get("sources") or ()),
@@ -289,7 +295,13 @@ def _credentials(api: Api, info: Package, settings: ReadmeSettings) -> str:
     docs = settings.auth_docs
     entries = []
     for scheme in api.auth_schemes:
-        entry = f"- `{scheme.name}`: `{_env_hint(prefix, scheme, settings.auth_fields)}`"
+        if scheme.name in settings.auth_browser:
+            how = f"`uvx {run} auth login --scheme {scheme.name}` (browser sign-in)"
+        elif scheme.kind is AuthKind.CUSTOM and scheme.name not in settings.auth_fields:
+            how = "built-in sign-in" if settings.auth_plugin else f"`{prefix}_AUTH_PLUGIN`"
+        else:
+            how = f"`{_env_hint(prefix, scheme, settings.auth_fields)}`"
+        entry = f"- `{scheme.name}`: {how}"
         hint = docs.get(scheme.name)
         if hint:
             entry += f". {' '.join(hint.split())}"

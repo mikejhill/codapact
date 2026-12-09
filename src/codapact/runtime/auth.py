@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import base64
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import override
 
@@ -126,10 +126,27 @@ class StaticAuth:
 class EnvAuth:
     """Read credentials from ``<PREFIX>_<SCHEME>`` (or ``_USERNAME``/``_PASSWORD`` for basic)."""
 
-    def __init__(self, prefix: str, environ: Mapping[str, str] | None = None) -> None:
-        """Bind the variable prefix and environment mapping."""
+    def __init__(
+        self,
+        prefix: str,
+        environ: Mapping[str, str] | None = None,
+        *,
+        fields: Mapping[str, Sequence[str]] | None = None,
+        served: Collection[str] = (),
+        plugin: bool = False,
+    ) -> None:
+        """Bind the variable prefix and environment mapping.
+
+        ``hint`` points at ``<PREFIX>_AUTH_PLUGIN`` for a custom scheme only when nothing
+        else signs in to it: ``fields`` maps custom schemes to their declared credential
+        fields, ``served`` names those another provider points at (a browser sign-in),
+        and ``plugin`` says an auth plugin is configured.
+        """
         self.prefix = prefix
         self._environ = environ if environ is not None else os.environ
+        self._fields = {name: tuple(names) for name, names in (fields or {}).items()}
+        self._served = frozenset(served)
+        self._plugin = plugin
 
     def variable(self, scheme: AuthScheme) -> str:
         """Return the environment variable name for ``scheme``."""
@@ -139,6 +156,13 @@ class EnvAuth:
         """Tell a person where this provider looks for ``scheme``."""
         base = self.variable(scheme)
         if scheme.kind is AuthKind.CUSTOM:
+            declared = self._fields.get(scheme.name)
+            if declared:
+                return "set " + ", ".join(env_variable(base, name) for name in declared)
+            if scheme.name in self._served:
+                return ""
+            if self._plugin:
+                return f"{scheme.name} is a custom scheme: see the auth plugin's documentation"
             return f"{scheme.name} is a custom scheme: set {self.prefix}_AUTH_PLUGIN"
         if scheme.kind is AuthKind.BASIC:
             return f"set {base}_USERNAME and {base}_PASSWORD"

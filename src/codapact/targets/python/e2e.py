@@ -112,8 +112,14 @@ def render_suite(
     tree: CommandTree,
     package: str,
     config: Mapping[str, Any] | None,
+    *,
+    fields: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[GeneratedFile, ...]:
-    """Return ``tests/e2e.json`` and ``tests/test_e2e.py`` for a bundle."""
+    """Return ``tests/e2e.json`` and ``tests/test_e2e.py`` for a bundle.
+
+    ``fields`` names each scheme's declared credential fields (``cli.auth``), whose
+    variables isolated cases clear too.
+    """
     config = _validated(config or {})
     operations = {
         tuple(n.snake for n in path) + (method.name.snake,): api.operation(method.operation)
@@ -162,6 +168,7 @@ def render_suite(
                 "kind": s.kind.value,
                 "location": s.location.value if s.location else None,
                 "wire": s.wire_name,
+                **({"fields": list(fields[s.name])} if fields and fields.get(s.name) else {}),
             }
             for s in api.auth_schemes
         ],

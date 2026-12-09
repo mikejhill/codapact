@@ -312,12 +312,19 @@ def _readme_context(
         for name, spec in auth.items()
         if isinstance(spec, dict) and isinstance(spec.get("fields"), dict)
     }
+    browser = [
+        str(name)
+        for name, spec in auth.items()
+        if isinstance(spec, dict) and spec.get("browser") is not None
+    ]
     return {
         "settings": dict(config.readme),
         "source": source,
         "sources": sources,
         "auth_docs": docs,
         "auth_fields": fields,
+        "auth_browser": browser,
+        "auth_plugin": bool(config.cli.get("auth_plugin")),
         "package_dir": _relative(package, output),
         "skill": _skill_enabled(config),
     }
