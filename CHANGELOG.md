@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.22.2](https://github.com/mikejhill/codapact/compare/v0.22.1...v0.22.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **openapi:** apply OpenAPI 3.1 keywords next to $ref ([#119](https://github.com/mikejhill/codapact/issues/119)) ([14706ac](https://github.com/mikejhill/codapact/commit/14706aca3f6553c6c2638aa2402d07fba1a475a7))
+
 ## [0.22.1](https://github.com/mikejhill/codapact/compare/v0.22.0...v0.22.1) (2026-12-09)
 
 
