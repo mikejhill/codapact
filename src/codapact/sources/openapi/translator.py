@@ -7,6 +7,7 @@ definitions derived from their position (``GetPetResponse``, ``PetStatus``).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import re
@@ -826,10 +827,9 @@ class _Translator:
                 ref = item.get("$ref")
                 if isinstance(ref, str) and ref not in seen and _fragment(ref) is not None:
                     seen.add(ref)
-                    try:
+                    with contextlib.suppress(ContractError, Unsupported):
+                        # a dangling reference in a dropped subtree marks nothing
                         pending.append(self.pointer(ref, ""))
-                    except (ContractError, Unsupported):
-                        pass
                 pending.extend(v for k, v in item.items() if k not in _LITERAL_KEYWORDS)
         return False
 
