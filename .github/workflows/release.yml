@@ -1,19 +1,25 @@
 name: Release
 on:
+  # On main: run Release Please, which tags a merged release PR as the release App.
+  # On a release tag: the App's tag push (or a recovery dispatch,
+  # `gh workflow run release.yml --ref vX.Y.Z`) builds and publishes exactly the
+  # tagged commit, which provenance names.
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: release
+  # Main runs share one queue; each tag gets its own.
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 env:
   RELEASE_IDENTITY: app
 jobs:
   version:
     # Repository and publisher setup must be completed before enabling releases.
-    if: vars.RELEASES_ENABLED == 'true'
+    if: vars.RELEASES_ENABLED == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Holds RELEASE_APP_PRIVATE_KEY; its branch policy releases it only to runs on main.
     environment: main
@@ -21,10 +27,15 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-    outputs:
-      created: ${{ steps.release.outputs.release_created }}
-      tag: ${{ steps.release.outputs.tag_name }}
     steps:
+      # Every attempt, re-runs included: an older commit's run would write with that
+      # commit's workflow against today's main.
+      - name: Require the current main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
+          [ "$tip" = "$GITHUB_SHA" ] || { echo "::error::main moved to $tip; run the workflow for that commit"; exit 1; }
       # Release identity: the owner's release App. Its PR events start every required check.
       - id: app-token
         if: env.RELEASE_IDENTITY == 'app'
@@ -87,21 +98,53 @@ jobs:
           # Use a linear merge method the repository allows.
           method=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then "--squash" elif .allow_rebase_merge then "--rebase" else "" end')
           [ -z "$method" ] && { echo "::warning::Neither squash nor rebase merging is enabled"; exit 0; }
-          gh pr merge "$number" --repo "$repo" --auto "$method"
+          # Arm only for the head this run saw. A writer's later push keeps auto-merge
+          # armed, so the "Release branch writer" ruleset lets only the App write it.
+          head=$(gh api "repos/$repo/pulls/$number" --jq .head.sha)
+          gh pr merge "$number" --repo "$repo" --auto --match-head-commit "$head" "$method"
+  target:
+    # The App's tag push, or a recovery dispatch on the tag: github.sha is the tag's commit.
+    if: vars.RELEASES_ENABLED == 'true' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Check the release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::not a release tag: $tag"; exit 1; }
+          # Catches mistakes; the tag rulesets are what keep tags to the App's.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+          [ "$status" = ahead ] || [ "$status" = identical ] || {
+            echo "::error::tag $tag ($GITHUB_SHA) is not on main"; exit 1; }
+          # Publish only tags Release Please released; its release can trail the tag briefly.
+          for _ in $(seq 1 18); do
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null 2>&1 && break
+            sleep 10
+          done
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null || {
+            echo "::error::no GitHub release for $tag"; exit 1; }
+          { echo "tag=$tag"; echo "sha=$GITHUB_SHA"; } >> "$GITHUB_OUTPUT"
   ci:
-    needs: version
-    if: needs.version.outputs.created == 'true'
+    needs: target
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] -- portable local reuse, matching VerdiClip
     permissions:
       contents: read
   build:
-    needs: [version, ci]
+    needs: [target, ci]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.version.outputs.tag }}
+          # The tag run's own commit, which the CI run above tested.
+          ref: ${{ needs.target.outputs.sha }}
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: false
@@ -110,14 +153,14 @@ jobs:
       - run: uv run twine check --strict dist/*
       - name: Verify distribution and tag versions
         env:
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_TAG: ${{ needs.target.outputs.tag }}
         run: uv run python scripts/verify_dist.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
   publish:
-    needs: [version, build]
+    needs: [target, build]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -132,9 +175,23 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
-      - name: Attach distributions
+      # Attach before PyPI, whose versions are immutable: a failed upload stops the run
+      # before anything is published, and a re-run of this job skips files already
+      # attached with the same digest.
+      - name: Attach distributions, keeping any already attached
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.version.outputs.tag }}
-        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
+          TAG: ${{ needs.target.outputs.tag }}
+        run: |
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets')
+          for f in dist/*; do
+            name=$(basename "$f")
+            have=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // empty' <<< "$assets")
+            want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            if [ -z "$have" ]; then
+              gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
+            elif [ "$have" != "$want" ]; then
+              echo "::error::$name differs from the attached asset; ship a new patch release"; exit 1
+            fi
+          done
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
