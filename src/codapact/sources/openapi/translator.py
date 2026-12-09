@@ -121,6 +121,7 @@ class _Translator:
         self.nullable_components: set[str] = set()
         self.pending: set[str] = set()
         self.v31 = False
+        self.component_errors: dict[str, list[Diagnostic]] = {}
         self.last_target: dict[str, Any] | None = None  # set by scalar_base()
         self.scalar_bases: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
 
@@ -208,24 +209,10 @@ class _Translator:
             self.component_names[raw] = _type_name(raw)
             if _admits_null(schema):
                 self.nullable_components.add(raw)
-        component_errors: dict[str, list[Diagnostic]] = {}
-        for raw, schema in schemas.items():
-            name = self.component_names[raw]
-            if name in self.definitions:
-                continue
-            mark = len(self.diagnostics.items)
-            try:
-                self.define(name, schema, f"components.schemas.{raw}")
-            except Unsupported:
-                self.add(t.Alias(name, t.Primitive(t.ScalarKind.ANY)))
-            if self.keep is not None:
-                # Held back until we know whether a selected operation uses the schema.
-                added = self.diagnostics.items[mark:]
-                errors = [d for d in added if d.severity is Severity.ERROR]
-                if errors:
-                    component_errors[name] = errors
-                    del self.diagnostics.items[mark:]
-                    self.diagnostics.extend(d for d in added if d.severity is not Severity.ERROR)
+        component_errors = self.component_errors
+        for raw in schemas:
+            if self.component_names[raw] not in self.definitions:
+                self.define_component(raw)
         schemes = self.security_schemes(components)
         operations: list[m.Operation] = []
         used: set[str] = set()
@@ -644,6 +631,24 @@ class _Translator:
         return result, tuple(errors), tuple(bound)
 
     # ----------------------------------------------------------------- schemas
+    def define_component(self, raw: str) -> None:
+        """Translate component ``raw``, keeping its errors with it (for ``select``)."""
+        name = self.component_names[raw]
+        schema = self.doc["components"]["schemas"][raw]
+        mark = len(self.diagnostics.items)
+        try:
+            self.define(name, schema, f"components.schemas.{raw}")
+        except Unsupported:
+            self.add(t.Alias(name, t.Primitive(t.ScalarKind.ANY)))
+        if self.keep is not None:
+            # Held back until we know whether a selected operation uses the schema.
+            added = self.diagnostics.items[mark:]
+            errors = [d for d in added if d.severity is Severity.ERROR]
+            if errors:
+                self.component_errors[name] = errors
+                del self.diagnostics.items[mark:]
+                self.diagnostics.extend(d for d in added if d.severity is not Severity.ERROR)
+
     def define(self, name: str, schema: Any, where: str) -> t.Ref:
         """Translate a schema into a named definition."""
         self.pending.add(name)
@@ -756,7 +761,7 @@ class _Translator:
         masked = self.masked(target)
 
         def restated(key: str) -> bool:
-            if key == "format" and schema[key] == PASSWORD and masked is not None:
+            if key == "format" and schema[key] == PASSWORD:
                 return masked  # what the translated target does decides, not its source
             return final is not None and _restates(final, schema, key)
 
@@ -783,8 +788,12 @@ class _Translator:
             self.diagnostics.warning("openapi.ref-siblings-ignored", message, where)
         return result
 
-    def masked(self, expr: t.TypeExpr) -> bool | None:
-        """Whether translated ``expr`` is a password scalar (``None``: not translated yet)."""
+    def masked(self, expr: t.TypeExpr) -> bool:
+        """Whether translated ``expr`` always carries the password marker.
+
+        Components are translated on demand (their diagnostics stay theirs), so the
+        answer does not depend on the order of ``components.schemas``.
+        """
         seen: set[str] = set()
         while True:
             if isinstance(expr, t.Nullable):
@@ -793,7 +802,13 @@ class _Translator:
                 seen.add(expr.name)
                 definition = self.definitions.get(expr.name)
                 if definition is None:
-                    return None
+                    raw = next((k for k, v in self.component_names.items() if v == expr.name), None)
+                    if raw is None or expr.name in self.pending:
+                        return False
+                    self.define_component(raw)
+                    definition = self.definitions[expr.name]
+                if isinstance(definition, t.Union):
+                    return all(self.masked(v.type) for v in definition.variants)
                 if not isinstance(definition, t.Alias):
                     return False
                 expr = definition.target
@@ -818,10 +833,15 @@ class _Translator:
         seen: set[str] = set()
         steps: list[dict[str, Any]] = []
         node: Any = {"$ref": ref}
-        while isinstance(node, dict) and "$ref" in node:
+        final: dict[str, Any] | None = None
+        base: dict[str, Any] | None = None
+        while True:
             ref = node["$ref"]
             if seen:
                 steps.append(node)
+                if str(ref) in self.scalar_bases:  # the rest of the chain is folded already
+                    final, base = self.scalar_bases[str(ref)]
+                    break
             if ref in seen or _fragment(ref) is None:
                 return None, None
             seen.add(ref)
@@ -829,17 +849,22 @@ class _Translator:
                 node = self.pointer(ref, where)
             except (ContractError, Unsupported):  # pragma: no cover - already resolved
                 return None, None
-        node = {} if node is True else node
-        final = node if isinstance(node, dict) else None
-        if final is None or not _plain_scalar(final):
-            return final, None
-        base: dict[str, Any] | None = _scalar_part(final)
+            if not (isinstance(node, dict) and "$ref" in node):
+                node = {} if node is True else node
+                final = node if isinstance(node, dict) else None
+                base = _scalar_part(final) if final is not None and _plain_scalar(final) else None
+                break
         for step in reversed(steps):
+            if base is None:
+                return final, None
             keys = {k for k in step if k != "$ref" and not k.startswith("x-")}
             keys -= SCHEMA_KEYS_IGNORED
-            if base is not None and _is_scalar_types(_types_of(base)):
+            if not keys:
+                continue  # a plain alias: nothing to fold
+            types = _intersect_types(_types_of(base), _types_of(step, legacy_null=False))
+            if _is_scalar_types(types):
                 keys -= _NO_OP_ON_SCALARS
-            if base is None or keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
+            if keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
                 return final, None
             base = self.combine(base, step, where, report=False)
         return final, base
@@ -1212,7 +1237,8 @@ def _fragment(ref: Any) -> str | None:
 
 
 _SCALAR_TYPES = {"string", "integer", "number", "boolean", "null"}
-_SECRET = "x-codapact-secret"  # noqa: S105 - internal key: a password marker in narrowing
+# Internal: a password marker carried through narrowing. A tuple, so no JSON key can be it.
+_SECRET: Any = ("codapact", "secret")
 _NO_OP_ON_SCALARS = {
     "properties",
     "required",
@@ -1244,8 +1270,6 @@ def _restates(base: Mapping[str, Any], schema: Mapping[str, Any], key: str) -> b
         have = _types_of(base)
         sibling = _types_of(schema, legacy_null=False)
         return have is not None and _intersect_types(have, sibling) == have
-    if key == "format" and schema[key] == PASSWORD:
-        return bool(base.get(_SECRET))
     return key in base and base[key] == schema[key]
 
 

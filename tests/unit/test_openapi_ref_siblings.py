@@ -543,3 +543,90 @@ def test_all_of_over_an_alias_cycle_is_unsupported_not_a_hang() -> None:
         "C": {"allOf": [{"$ref": "#/components/schemas/A"}, {"type": "object"}]},
     }
     assert openapi(v31(get(), schemas)).diagnostics.has_errors
+
+
+# ------------------------------------------------- Codex review pass 5, one test each
+
+
+def test_the_internal_marker_cannot_come_from_the_contract() -> None:
+    schemas = {
+        "Holder": holder(k={"$ref": "#/components/schemas/Fake", "format": "password"}),
+        "Fake": {"type": "string", "x-codapact-secret": True},
+    }
+    got = fields_of(v31(get(), schemas))
+    assert got == {"k": t.Primitive(STRING, "password")}
+
+
+@pytest.mark.parametrize("holder_first", [True, False])
+def test_restated_passwords_do_not_depend_on_component_order(holder_first: bool) -> None:
+    restating = holder(k={"$ref": "#/components/schemas/Wrapped", "format": "password"})
+    parts = {
+        "Secret": SECRET,
+        "Wrapped": {"allOf": [{"$ref": "#/components/schemas/Secret"}]},
+        "Multi": {"type": ["integer", "string"], "format": "password"},
+    }
+    schemas = {"Holder": restating, **parts} if holder_first else {**parts, "Holder": restating}
+    api, diagnostics = translate(v31(get(), schemas))
+    assert record_fields(api) == {"k": t.Ref("Wrapped")}
+    assert not warned(diagnostics)
+
+
+def test_a_union_whose_every_variant_is_masked_counts_as_masked() -> None:
+    schemas = {
+        "Multi": {"type": ["integer", "string"], "format": "password"},
+        "Holder": holder(k={"$ref": "#/components/schemas/Multi", "format": "password"}),
+    }
+    api, diagnostics = translate(v31(get(), schemas))
+    assert record_fields(api) == {"k": t.Ref("Multi")}
+    assert not warned(diagnostics)
+
+
+def test_alias_chains_fold_like_direct_refinements() -> None:
+    schemas = {
+        "Free": {},
+        "Str": {"$ref": "#/components/schemas/Free", "type": "string", "minItems": 1},
+        "Multi": {"type": ["integer", "string"]},
+        "Plain": {"$ref": "#/components/schemas/Multi", "description": "just a name"},
+        "Holder": holder(
+            via_str={"$ref": "#/components/schemas/Str", "format": "password"},
+            via_plain={
+                "$ref": "#/components/schemas/Plain",
+                "type": "string",
+                "format": "password",
+            },
+            direct={"$ref": "#/components/schemas/Multi", "type": "string", "format": "password"},
+        ),
+    }
+    secret = t.Primitive(STRING, "password")
+    assert fields_of(v31(get(), schemas)) == {
+        "via_str": secret,
+        "via_plain": secret,
+        "direct": secret,
+    }
+
+
+def test_long_alias_chains_reuse_folded_suffixes() -> None:
+    schemas: dict[str, Any] = {"S0": {"type": "string", "maxLength": 1000}}
+    for n in range(1, 300):
+        schemas[f"S{n}"] = {"$ref": f"#/components/schemas/S{n - 1}", "maxLength": 1000 - n}
+    api, _ = translate(v31(get(), schemas))
+    assert api.type("S299") == t.Alias(
+        "S299", t.Primitive(STRING, None, t.Constraints(max_length=701))
+    )
+
+
+@pytest.mark.parametrize(
+    "schemas",
+    [
+        {"Holder": holder(k={"$ref": "#/components/schemas/Holder", "format": "password"})},
+        {
+            "Color": {"type": "string", "enum": ["red"]},
+            "Short": {"$ref": "#/components/schemas/Color", "maxLength": 3},
+            "Holder": holder(k={"$ref": "#/components/schemas/Short", "format": "password"}),
+        },
+    ],
+)
+def test_passwords_on_targets_that_cannot_hold_one_are_reported(schemas: dict[str, Any]) -> None:
+    assert openapi(v31(get(), schemas)).diagnostics.has_errors
+    result = openapi(v31(get(), schemas), strict=False)
+    assert any("not masked" in w for w in warned(result.diagnostics))
