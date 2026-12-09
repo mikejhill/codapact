@@ -630,3 +630,83 @@ def test_passwords_on_targets_that_cannot_hold_one_are_reported(schemas: dict[st
     assert openapi(v31(get(), schemas)).diagnostics.has_errors
     result = openapi(v31(get(), schemas), strict=False)
     assert any("not masked" in w for w in warned(result.diagnostics))
+
+
+# ------------------------------------------------- Codex review pass 6, one test each
+
+
+@pytest.mark.parametrize("base_first", [True, False])
+def test_type_only_siblings_translate_nothing_ahead_of_time(base_first: bool) -> None:
+    base = {
+        "type": "object",
+        "properties": {"child": {"$ref": "#/components/schemas/Child", "type": "object"}},
+    }
+    child = {"allOf": [{"$ref": "#/components/schemas/Base"}, {"properties": {"n": {}}}]}
+    schemas = {"Base": base, "Child": child} if base_first else {"Child": child, "Base": base}
+    api, _ = translate(v31(get(), schemas))
+    assert isinstance(api.type("Child"), t.Record)
+
+
+def test_long_chains_declared_in_reverse_do_not_recurse() -> None:
+    schemas: dict[str, Any] = {}
+    for n in range(299, 0, -1):
+        schemas[f"S{n}"] = {"$ref": f"#/components/schemas/S{n - 1}", "maxLength": 1000 - n}
+    schemas["S0"] = {"type": "string", "maxLength": 1000}
+    schemas["Holder"] = holder(k={"$ref": "#/components/schemas/S299", "format": "password"})
+    got = fields_of(v31(get(), schemas))
+    assert got == {"k": t.Primitive(STRING, "password", t.Constraints(max_length=701))}
+
+
+def test_self_referencing_unions_end() -> None:
+    schemas = {
+        "U": {"oneOf": [{"$ref": "#/components/schemas/U"}, {"type": "string"}]},
+        "Holder": holder(k={"$ref": "#/components/schemas/U", "format": "password"}),
+    }
+    result = openapi(v31(get(), schemas), strict=False)
+    assert any("not masked" in w for w in warned(result.diagnostics))
+
+
+def test_scalar_unions_and_container_keywords_narrow_through_aliases() -> None:
+    schemas = {
+        "Multi": {"type": ["integer", "string"]},
+        "Same": {"$ref": "#/components/schemas/Multi", "type": ["integer", "string"]},
+        "Nums": {"type": ["integer", "number"]},
+        "Closed": {"type": "string", "additionalProperties": False},
+        "Holder": holder(
+            same={"$ref": "#/components/schemas/Same", "type": "string", "format": "password"},
+            nums={"$ref": "#/components/schemas/Nums", "type": "number", "format": "password"},
+            closed={"$ref": "#/components/schemas/Closed", "format": "password"},
+        ),
+    }
+    assert fields_of(v31(get(), schemas)) == {
+        "same": t.Primitive(STRING, "password"),
+        "nums": t.Primitive(t.ScalarKind.FLOAT, "password"),
+        "closed": t.Primitive(STRING, "password"),
+    }
+
+
+def test_an_alias_s_own_nullability_is_not_restated_away() -> None:
+    schemas = {
+        "Color": {"type": "string", "enum": ["red"]},
+        "MaybeColor": {"$ref": "#/components/schemas/Color", "type": ["string", "null"]},
+        "Holder": holder(k={"$ref": "#/components/schemas/MaybeColor", "type": "string"}),
+    }
+    _, diagnostics = translate(v31(get(), schemas))
+    assert any("Holder" in w and "type" in w for w in warned(diagnostics))
+
+
+def test_mask_checks_end_on_cycles_and_true_schemas() -> None:
+    schemas = {
+        "A": {"$ref": "#/components/schemas/B"},
+        "B": {"$ref": "#/components/schemas/A"},
+        "Yes": True,
+        "Holder": holder(
+            cyc={"$ref": "#/components/schemas/A", "format": "password"},
+            yes={"$ref": "#/components/schemas/Yes", "format": "password"},
+        ),
+    }
+    result = openapi(v31(get(), schemas), strict=False)
+    assert result.api is not None
+    got = record_fields(result.api)
+    assert got["cyc"] == t.Ref("A")
+    assert got["yes"] == t.Primitive(t.ScalarKind.ANY, "password")

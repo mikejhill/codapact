@@ -122,7 +122,6 @@ class _Translator:
         self.pending: set[str] = set()
         self.v31 = False
         self.component_errors: dict[str, list[Diagnostic]] = {}
-        self.last_target: dict[str, Any] | None = None  # set by scalar_base()
         self.scalar_bases: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
 
     # ----------------------------------------------------------------- utilities
@@ -757,12 +756,13 @@ class _Translator:
         )
         scalar = base is not None and _is_scalar_types(types)
         # A bare ``type`` that restates the target (an enum's, a record's) needs no copy.
-        final = base if base is not None else self.last_target
-        masked = self.masked(target)
+        # Restatement is judged against the effective target: the folded scalar, or the
+        # schema the reference names directly (so an alias's own nullability counts).
+        final = base if base is not None else self.direct_target(schema["$ref"])
 
         def restated(key: str) -> bool:
             if key == "format" and schema[key] == PASSWORD:
-                return masked  # what the translated target does decides, not its source
+                return self.masked(schema["$ref"])
             return final is not None and _restates(final, schema, key)
 
         applicable = {k for k in siblings & (_SCALAR_SIBLINGS | {"type"}) if not restated(k)}
@@ -788,46 +788,58 @@ class _Translator:
             self.diagnostics.warning("openapi.ref-siblings-ignored", message, where)
         return result
 
-    def masked(self, expr: t.TypeExpr) -> bool:
-        """Whether translated ``expr`` always carries the password marker.
+    def direct_target(self, ref: Any) -> dict[str, Any] | None:
+        if _fragment(ref) is None:  # pragma: no cover - non-local references stop earlier
+            return None
+        try:
+            node = self.pointer(ref, "")
+        except (ContractError, Unsupported):  # pragma: no cover - already resolved
+            return None
+        return node if isinstance(node, dict) else None
 
-        Components are translated on demand (their diagnostics stay theirs), so the
-        answer does not depend on the order of ``components.schemas``.
+    def masked(self, ref: Any) -> bool:
+        """Whether the schema ``ref`` leads to is translated as a password scalar.
+
+        Read from the contract, not from translations, so neither the order of
+        ``components.schemas`` nor a component still being translated changes it. Plain
+        aliases and single-member ``allOf`` wrappers are followed; a ``format: password``
+        on the way counts (a refinement that cannot apply it is reported where it is).
         """
         seen: set[str] = set()
-        while True:
-            if isinstance(expr, t.Nullable):
-                expr = expr.inner
-            elif isinstance(expr, t.Ref) and expr.name not in seen:
-                seen.add(expr.name)
-                definition = self.definitions.get(expr.name)
-                if definition is None:
-                    raw = next((k for k, v in self.component_names.items() if v == expr.name), None)
-                    if raw is None or expr.name in self.pending:
-                        return False
-                    self.define_component(raw)
-                    definition = self.definitions[expr.name]
-                if isinstance(definition, t.Union):
-                    return all(self.masked(v.type) for v in definition.variants)
-                if not isinstance(definition, t.Alias):
-                    return False
-                expr = definition.target
+        node: Any = {"$ref": ref}
+        while isinstance(node, dict):
+            if node.get("format") == PASSWORD:
+                types = _types_of(node)
+                return types is None or _is_scalar_types(types)
+            parts = node.get("allOf")
+            if "$ref" in node:
+                ref = node["$ref"]
+            elif isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict):
+                node = parts[0]
+                continue
             else:
-                return isinstance(expr, t.Primitive) and expr.format == PASSWORD
+                return False
+            if not isinstance(ref, str) or ref in seen or _fragment(ref) is None:
+                return False
+            seen.add(ref)
+            try:
+                node = self.pointer(ref, "")
+            except (ContractError, Unsupported):  # pragma: no cover - already resolved
+                return False
+        return False
 
     def scalar_base(self, ref: Any, where: str) -> dict[str, Any] | None:
         """The plain scalar schema ``ref`` stands for, folding refinements on the way.
 
         ``None`` when the chain meets anything but plain scalar refinements, a cycle,
-        or a reference codapact cannot follow. ``last_target`` is left at the schema
-        the chain ends at. Results are cached per reference, and folding reports
+        or a reference codapact cannot follow.
+        Results are cached per reference, and folding reports
         nothing: each step's conflicts are reported where that step is translated.
         """
         key = str(ref)
         if key not in self.scalar_bases:
             self.scalar_bases[key] = self.fold(ref, where)
-        self.last_target, base = self.scalar_bases[key]
-        return base
+        return self.scalar_bases[key][1]
 
     def fold(self, ref: Any, where: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         seen: set[str] = set()
@@ -861,9 +873,12 @@ class _Translator:
             keys -= SCHEMA_KEYS_IGNORED
             if not keys:
                 continue  # a plain alias: nothing to fold
+            keys = {k for k in keys if not _restates(base, step, k)}
             types = _intersect_types(_types_of(base), _types_of(step, legacy_null=False))
             if _is_scalar_types(types):
                 keys -= _NO_OP_ON_SCALARS
+            if not keys:
+                continue  # it restates what is folded so far
             if keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
                 return final, None
             base = self.combine(base, step, where, report=False)
@@ -1259,9 +1274,12 @@ def _is_scalar_types(types: set[str] | None) -> bool:
 def _plain_scalar(node: Mapping[str, Any]) -> bool:
     """Whether ``node`` is a scalar schema narrowing can copy (no enum, union or nesting)."""
     keys = {k for k in node if not k.startswith("x-")} - SCHEMA_KEYS_IGNORED
+    types = _types_of(node)
+    if _is_scalar_types(types):
+        keys -= _NO_OP_ON_SCALARS  # container keywords say nothing about a scalar
     if keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
         return False
-    return (_types_of(node) or set()) <= _SCALAR_TYPES
+    return (types or set()) <= _SCALAR_TYPES
 
 
 def _restates(base: Mapping[str, Any], schema: Mapping[str, Any], key: str) -> bool:
@@ -1295,11 +1313,17 @@ def _types_of(schema: Mapping[str, Any], *, legacy_null: bool = True) -> set[str
 
 def _intersect_types(a: set[str] | None, b: set[str] | None) -> set[str] | None:
     if a is None or b is None:
-        return b if a is None else a
+        both = b if a is None else a
+        return None if both is None else _simplest(both)
     both = a & b
     if ("integer" in a and "number" in b) or ("number" in a and "integer" in b):
         both.add("integer")  # every integer is a number
-    return both
+    return _simplest(both)
+
+
+def _simplest(types: set[str]) -> set[str]:
+    """``types`` without ``integer`` when ``number`` (which includes it) is there."""
+    return types - {"integer"} if "number" in types else set(types)
 
 
 def _marked(expr: t.TypeExpr) -> t.TypeExpr:
