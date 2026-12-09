@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.22.1](https://github.com/mikejhill/codapact/compare/v0.22.0...v0.22.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* sign-in hints for browser and field schemes, UTF-8 on captured Windows consoles, masked capability params ([#114](https://github.com/mikejhill/codapact/issues/114)) ([e9a9702](https://github.com/mikejhill/codapact/commit/e9a9702eca1d29ea1ee389e47a234986eec05325))
+
 ## [0.22.0](https://github.com/mikejhill/codapact/compare/v0.21.1...v0.22.0) (2026-12-05)
 
 
