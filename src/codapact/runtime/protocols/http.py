@@ -15,9 +15,10 @@ from codapact.core.errors import expect
 from codapact.model.api import HttpBinding, Operation, ParamLocation
 from codapact.model.api import HttpResponse as BoundResponse
 from codapact.runtime.abstractions import HttpRequest, HttpResponse
-from codapact.runtime.auth import resolve_auth
+from codapact.runtime.auth import AppliedAuth, resolve_auth
 from codapact.runtime.errors import ApiError, ValidationError
 from codapact.runtime.protocols.base import Exchange, parse_json
+from codapact.runtime.redact import MASK, PLACEHOLDER, has_secret, redact_arguments
 
 _JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
 
@@ -38,50 +39,28 @@ class HttpAdapter:
         binding = expect(operation.binding(HttpBinding), "HTTP binding")
         exchange = self._exchange
         auth = resolve_auth(exchange.api, operation.auth, exchange.auth)
-        path = binding.path
-        query: list[tuple[str, str]] = []
-        headers = {"Accept": "application/json, text/plain;q=0.9, */*;q=0.8", **auth.headers}
-        cookies = dict(auth.cookies)
-        body: bytes | None = None
-        for placement in binding.params:
-            if placement.param not in arguments:
-                continue
-            value = arguments[placement.param]
-            where = f"{operation.name}.{placement.param}"
-            match placement.location:
-                case ParamLocation.PATH:
-                    path = path.replace(
-                        "{" + placement.wire_name + "}", quote(_simple(value), safe="")
-                    )
-                case ParamLocation.QUERY:
-                    if value is None:
-                        continue
-                    if placement.style == "deepObject" and isinstance(value, dict):
-                        query.extend(_deep_object(placement.wire_name, value))
-                    elif isinstance(value, list):
-                        if placement.explode:
-                            query.extend((placement.wire_name, _text(v)) for v in value)
-                        else:
-                            query.append((placement.wire_name, ",".join(_text(v) for v in value)))
-                    else:
-                        query.append((placement.wire_name, _text(value)))
-                case ParamLocation.HEADER:
-                    if value is not None:
-                        headers[placement.wire_name] = _header(value, where)
-                case ParamLocation.COOKIE:
-                    if value is not None:
-                        cookies[placement.wire_name] = _cookie(value, where)
-                case ParamLocation.BODY:
-                    body, headers["Content-Type"] = encode_body(
-                        value, binding.request_media_type, where
-                    )
-        query.extend(auth.query.items())
-        if cookies:
-            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
-        url = exchange.base_url + path + (f"?{urlencode(query)}" if query else "")
-        response = exchange.send(
-            operation, HttpRequest(binding.method, url, headers, body), auth.authenticators
-        )
+        request = _build(exchange.base_url, operation, binding, arguments, auth)
+
+        def trace_url(current: str) -> str:
+            """Rebuild the URL with ``format: password`` values in path and query masked."""
+            types = {param.name: param.type for param in operation.params}
+            in_url = {
+                p.param
+                for p in binding.params
+                if p.location in (ParamLocation.PATH, ParamLocation.QUERY)
+                and p.param in arguments
+                and p.param in types
+                and has_secret(exchange.api, types[p.param])
+            }
+            if not in_url:
+                return current
+            if current != request.url:  # middleware rewrote it: the mask no longer fits
+                return exchange.origin_url()
+            masked = redact_arguments(exchange.api, operation, arguments, in_url, PLACEHOLDER)
+            url = _build(exchange.base_url, operation, binding, masked, auth, body_too=False).url
+            return url.replace(PLACEHOLDER, MASK)
+
+        response = exchange.send(operation, request, auth.authenticators, trace_url)
         return self._outcome(operation, binding, response)
 
     def _outcome(self, operation: Operation, binding: HttpBinding, response: HttpResponse) -> Any:
@@ -339,3 +318,55 @@ def _shortened(text: str) -> str:
         else:
             high = middle - 1
     return text[:low] + "..."
+
+
+def _build(
+    base_url: str,
+    operation: Operation,
+    binding: HttpBinding,
+    arguments: dict[str, Any],
+    auth: AppliedAuth,
+    *,
+    body_too: bool = True,
+) -> HttpRequest:
+    """Encode ``arguments`` into the request ``binding`` describes (``body_too``: the body)."""
+    path = binding.path
+    query: list[tuple[str, str]] = []
+    headers = {"Accept": "application/json, text/plain;q=0.9, */*;q=0.8", **auth.headers}
+    cookies = dict(auth.cookies)
+    body: bytes | None = None
+    for placement in binding.params:
+        if placement.param not in arguments:
+            continue
+        value = arguments[placement.param]
+        where = f"{operation.name}.{placement.param}"
+        match placement.location:
+            case ParamLocation.PATH:
+                path = path.replace("{" + placement.wire_name + "}", quote(_simple(value), safe=""))
+            case ParamLocation.QUERY:
+                if value is None:
+                    continue
+                if placement.style == "deepObject" and isinstance(value, dict):
+                    query.extend(_deep_object(placement.wire_name, value))
+                elif isinstance(value, list):
+                    if placement.explode:
+                        query.extend((placement.wire_name, _text(v)) for v in value)
+                    else:
+                        query.append((placement.wire_name, ",".join(_text(v) for v in value)))
+                else:
+                    query.append((placement.wire_name, _text(value)))
+            case ParamLocation.HEADER:
+                if value is not None:
+                    headers[placement.wire_name] = _header(value, where)
+            case ParamLocation.COOKIE:
+                if value is not None:
+                    cookies[placement.wire_name] = _cookie(value, where)
+            case ParamLocation.BODY if body_too:
+                body, headers["Content-Type"] = encode_body(
+                    value, binding.request_media_type, where
+                )
+    query.extend(auth.query.items())
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    url = base_url + path + (f"?{urlencode(query)}" if query else "")
+    return HttpRequest(binding.method, url, headers, body)

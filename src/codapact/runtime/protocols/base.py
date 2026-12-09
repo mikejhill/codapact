@@ -6,7 +6,9 @@ import json
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 from codapact.model.api import Api, AuthScheme, Operation
 from codapact.runtime.abstractions import (
@@ -26,6 +28,7 @@ from codapact.runtime.errors import (
     ResponseValidationWarning,
 )
 from codapact.runtime.middleware import chain
+from codapact.runtime.redact import MASK, operation_has_secret
 
 RESPONSE_VALIDATION_MODES = ("strict", "warn", "off")
 
@@ -49,6 +52,7 @@ class Exchange:
         operation: Operation,
         request: HttpRequest,
         authenticators: Sequence[tuple[AuthScheme, Authenticator]] = (),
+        trace_url: Callable[[str], str] | None = None,
     ) -> HttpResponse:
         """Run the request through middleware, then authenticators, then the transport.
 
@@ -63,7 +67,20 @@ class Exchange:
         terminal = self.transport.send
         if authenticators:
             terminal = _authenticated(self.transport, tuple(authenticators))
-        return chain(self.middleware, CallContext(operation), terminal)(request)
+        if trace_url is None:  # the adapter cannot mask its own URL (a custom protocol)
+            trace_url = partial(self._guarded_url, operation)
+        context = CallContext(operation, trace_url=trace_url)
+        return chain(self.middleware, context, terminal)(request)
+
+    def _guarded_url(self, operation: Operation, url: str) -> str:
+        """Show only the base URL's origin when ``operation`` may carry secrets."""
+        return self.origin_url() if operation_has_secret(self.api, operation) else url
+
+    def origin_url(self) -> str:
+        """The base URL's scheme, host and port (no userinfo), then ``/***``."""
+        base = urlsplit(self.base_url)
+        port = f":{base.port}" if base.port else ""
+        return f"{base.scheme}://{base.hostname or ''}{port}/{MASK}"
 
     def decode(self, value: Any, expr: Any, path: str) -> Any:
         """Decode a response value according to ``response_validation``.

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import pytest
 
 from codapact.core.errors import CodapactError, ResponseTooLargeError, TransportError
 from codapact.core.net import HttpRequest, SafeHttpClient
 from codapact.runtime import RuntimeClient, StaticAuth
-from codapact.runtime.cli import CliRuntime, _utf8, render, select
+from codapact.runtime import cli as cli_module
+from codapact.runtime.cli import JSON_ESCAPE, CliRuntime, _utf8, render, select
 from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES
 from codapact.runtime.selftest import Suite
 from tests.support import Petstore, petstore_api, serve
@@ -131,16 +133,68 @@ class _Stream:
         self.reconfigured = kwargs
 
 
-def test_pipes_get_utf8_whatever_the_locale() -> None:
+def test_pipes_get_utf8_whatever_the_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     piped: Any = _Stream("cp1252", tty=False)
     assert _utf8(piped) is piped
     assert piped.reconfigured == {"encoding": "utf-8", "errors": "backslashreplace"}
     console: Any = _Stream("cp1252", tty=True)
     already: Any = _Stream("UTF-8", tty=False)
     _utf8(console), _utf8(already)
-    assert console.reconfigured is None and already.reconfigured is None
+    assert already.reconfigured is None
+    # a terminal keeps its code page but escapes what it cannot show (U+202F on cp1252)
+    assert console.reconfigured == {"errors": JSON_ESCAPE}
+    bom: Any = _Stream("utf-8-sig", tty=False)  # PYTHONIOENCODING=utf-8-sig: no BOM in pipes
+    _utf8(bom)
+    assert bom.reconfigured == {"encoding": "utf-8", "errors": "backslashreplace"}
+
+
+def test_a_closed_stream_is_left_alone() -> None:
+    closed: Any = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    closed.close()
+    assert _utf8(closed) is closed
+
+
+def test_a_windows_handle_with_a_code_page_gets_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    # real Windows consoles report UTF-8; a cp1252 "terminal" is a captured handle
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("PYTHONLEGACYWINDOWSSTDIO", raising=False)
+    console: Any = _Stream("cp1252", tty=True)
+    _utf8(console)
+    assert console.reconfigured == {"encoding": "utf-8", "errors": "backslashreplace"}
+    monkeypatch.setenv("PYTHONLEGACYWINDOWSSTDIO", "1")  # real consoles use their code page
+    for console_handle, expected in (
+        (True, {"errors": JSON_ESCAPE}),
+        (False, {"encoding": "utf-8", "errors": "backslashreplace"}),  # still a capture
+    ):
+        monkeypatch.setattr(cli_module, "_windows_console", lambda stream, c=console_handle: c)
+        legacy: Any = _Stream("cp1252", tty=True)
+        _utf8(legacy)
+        assert legacy.reconfigured == expected
     plain = io.StringIO()  # no real encoding to change: left alone
     assert _utf8(plain) is plain
+
+
+class _Terminal(io.TextIOWrapper):
+    @override
+    def isatty(self) -> bool:
+        return True
+
+
+def test_a_narrow_terminal_still_gets_valid_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    value = {"hours": "9:00\u202fAM", "name": "caf\u00e9 \U0001f600"}
+    for encoding in ("cp1252", "ascii"):
+        raw = io.BytesIO()
+        terminal = _utf8(_Terminal(raw, encoding=encoding, newline="\n"))
+        print(json.dumps(value, ensure_ascii=False), file=terminal)
+        terminal.flush()
+        assert json.loads(raw.getvalue().decode(encoding)) == value
+    piped = io.BytesIO()
+    pipe = _utf8(io.TextIOWrapper(piped, encoding="cp1252"))
+    print("9:00\u202fAM", file=pipe)
+    pipe.flush()
+    assert "\u202f".encode() in piped.getvalue()
 
 
 def test_bundle_suite_decodes_cli_output_as_utf8(tmp_path: Path) -> None:

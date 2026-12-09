@@ -48,6 +48,9 @@ class CallContext:
 
     operation: Operation
     attempt: int = 1
+    trace_url: Callable[[str], str] | None = None
+    """Given the URL being sent, return the one to show in traces, with ``format: password``
+    values masked (lazily, so requests that nobody traces pay nothing)."""
 
 
 Next = Callable[[HttpRequest], HttpResponse]

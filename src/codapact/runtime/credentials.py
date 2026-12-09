@@ -26,6 +26,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, override
 
+from codapact.core.errors import ConfigError
 from codapact.core.naming import env_variable
 from codapact.model.api import Api, AuthKind, AuthScheme
 from codapact.runtime.abstractions import (
@@ -424,19 +425,36 @@ def cli_auth(
     ask: Callable[[str], str] | None = None,
 ) -> ChainAuth:
     """Build the credential chain every generated CLI uses (see the module docs)."""
+    configured = dict(configured or {})
+    for name, spec in configured.items():
+        fields = (spec or {}).get("fields") if isinstance(spec, Mapping) else None
+        if fields is not None and not isinstance(fields, Mapping):
+            raise ConfigError(f"auth.{name}.fields must map field names to settings")
     providers: list[AuthProvider] = []
     if plugin:
-        context = AuthContext(api, program, prefix, environ, store, http, dict(configured or {}))
+        context = AuthContext(api, program, prefix, environ, store, http, configured)
         providers.append(load_plugin(plugin, context))
+    fielded = {name: tuple(field_specs(spec)) for name, spec in configured.items()}
+    fielded = {name: names for name, names in fielded.items() if names}
+    browsers = {
+        n for n, spec in configured.items() if isinstance(spec, Mapping) and "browser" in spec
+    }
     providers += [
-        EnvAuth(prefix, environ),
+        EnvAuth(
+            prefix,
+            environ,
+            fields=fielded,
+            served=browsers - set(fielded),
+            plugin=bool(plugin),
+            login=f"{program} auth login",
+        ),
         CommandAuth(prefix, environ),
-        OAuthClientAuth(prefix, environ, http, dict(configured or {})),
+        OAuthClientAuth(prefix, environ, http, configured),
     ]
-    if any(isinstance(s, Mapping) and "browser" in s for s in (configured or {}).values()):
+    if browsers:
         providers.append(
             BrowserAuth(
-                dict(configured or {}),
+                configured,
                 store,
                 program,
                 prefix,

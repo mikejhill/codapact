@@ -8,6 +8,7 @@ code an error maps to) lives here so every generated CLI behaves the same.
 from __future__ import annotations
 
 import argparse
+import codecs
 import dataclasses
 import difflib
 import getpass
@@ -36,8 +37,14 @@ from codapact.core.errors import (
     ResponseTooLargeError,
     TransportError,
 )
+from codapact.core.naming import env_variable
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient
-from codapact.model.api import Api, AuthKind, AuthRequirement, AuthScheme
+from codapact.model.api import (
+    Api,
+    AuthKind,
+    AuthRequirement,
+    AuthScheme,
+)
 from codapact.runtime import cli_auth, cli_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
@@ -148,15 +155,64 @@ def binary_value(text: str) -> Any:
     return text
 
 
-def _utf8(stream: TextIO) -> TextIO:
-    """Write UTF-8 to pipes and files, whatever the locale (cp1252 on Windows).
+def _json_escape(error: UnicodeError) -> tuple[str, int]:
+    r"""Codec error handler: write what an encoding cannot hold as JSON ``\uXXXX`` escapes.
 
-    Consoles keep their own encoding; JSON output with non-ASCII text must not depend
-    on the code page of whoever redirects it.
+    The result stays valid JSON inside strings (``\U0001f600`` would not be).
+    """
+    if not isinstance(error, UnicodeEncodeError):  # pragma: no cover - registered for encoding
+        raise error
+    escaped = []
+    for char in error.object[error.start : error.end]:
+        code = ord(char)
+        if code > 0xFFFF:  # a surrogate pair, as JSON spells it
+            code -= 0x10000
+            escaped.append(f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}")
+        else:
+            escaped.append(f"\\u{code:04x}")
+    return "".join(escaped), error.end
+
+
+JSON_ESCAPE = "codapact-json-escape"
+codecs.register_error(JSON_ESCAPE, _json_escape)
+
+
+def _windows_console(stream: TextIO) -> bool:  # pragma: no cover - Windows only
+    """Whether ``stream`` writes to a real Windows console (not a captured handle)."""
+    import ctypes
+    import msvcrt
+
+    try:
+        handle = getattr(msvcrt, "get_osfhandle")(stream.fileno())  # noqa: B009 - Windows only
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False  # no file descriptor: a capture
+    mode = ctypes.c_ulong()
+    kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009 - Windows only
+    return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+
+
+def _utf8(stream: TextIO) -> TextIO:
+    r"""Write UTF-8 to pipes and files, whatever the locale (cp1252 on Windows).
+
+    JSON output with non-ASCII text must not depend on the code page of whoever
+    redirects it. On Windows a real console already reports UTF-8 (PEP 528), so a
+    "terminal" with a code page is a captured handle (an agent harness): it gets UTF-8
+    too, unless ``PYTHONLEGACYWINDOWSSTDIO`` makes real consoles use their code page. A
+    POSIX terminal keeps its locale's encoding, so what it shows stays readable, but a
+    character it cannot show is written as a JSON escape (``\u202f``) instead of failing.
     """
     encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
     reconfigure = getattr(stream, "reconfigure", None)
-    if encoding != "utf8" and reconfigure is not None and not stream.isatty():
+    if encoding == "utf8" or reconfigure is None:  # utf-8-sig would put a BOM in pipes
+        return stream
+    try:
+        terminal = stream.isatty()
+    except ValueError:  # a closed stream
+        return stream
+    legacy = sys.platform == "win32" and bool(os.environ.get("PYTHONLEGACYWINDOWSSTDIO"))
+    if terminal and (sys.platform != "win32" or (legacy and _windows_console(stream))):
+        reconfigure(errors=JSON_ESCAPE)
+    else:
         reconfigure(encoding="utf-8", errors="backslashreplace")
     return stream
 
@@ -1549,20 +1605,25 @@ class CliRuntime:
         for scheme in api.auth_schemes:
             variable = env.variable(scheme)
             login = f"{p} auth login" + (f" --scheme {scheme.name}" if many else "")
-            fields = field_specs((self.auth_config or {}).get(scheme.name))
+            settings = (self.auth_config or {}).get(scheme.name) or {}
+            fields = field_specs(settings)
             entry: dict[str, Any] = {"scheme": scheme.name, "kind": scheme.kind.value}
-            docs = (self.auth_config or {}).get(scheme.name, {}).get("docs") or scheme.docs
+            docs = settings.get("docs") or scheme.docs
             if docs:
                 entry["docs"] = docs
+            browser = settings.get("browser") is not None and not fields  # fields win
             if fields:
-                entry["environment"] = [f"{variable}_{name.upper()}" for name in fields]
+                entry["environment"] = [env_variable(variable, name) for name in fields]
                 entry["login"] = login
             elif scheme.kind is AuthKind.CUSTOM:
-                entry["environment"] = [f"{self.env_prefix}_AUTH_PLUGIN"]
+                if browser:
+                    entry["login"] = login
+                elif not self.auth_plugin:
+                    entry["environment"] = [f"{self.env_prefix}_AUTH_PLUGIN"]
             elif scheme.kind is AuthKind.BASIC:
                 entry["environment"] = [f"{variable}_USERNAME", f"{variable}_PASSWORD"]
                 entry["login"] = login
-                keeps = (self.auth_config or {}).get(scheme.name, {}).get("save_secret")
+                keeps = settings.get("save_secret")
                 opt_in = " --save-secret" if keeps is False else ""
                 entry["login_stdin"] = f"{login} --username USER --with-token{opt_in}"
             else:
@@ -1573,6 +1634,8 @@ class CliRuntime:
                     flows = sorted({f.kind.value for f in scheme.flows})
                     if flows:
                         entry["flows"] = flows
+            if browser:
+                entry["sign_in"] = "browser"
             schemes.append(entry)
         summary: dict[str, Any] = {}
         required = cli_tools.auth_required(api)
@@ -1580,9 +1643,9 @@ class CliRuntime:
             summary["required_for"] = required
         summary["schemes"] = schemes
         summary["note"] = (
-            f"{p} auth login prompts without echo (or runs an OAuth sign-in) and saves to the "
-            "OS keyring; a person runs it in their own terminal. login_stdin reads the secret "
-            "from stdin. Environment variables take precedence over saved logins."
+            f"{p} auth login prompts without echo (or runs an OAuth or browser sign-in) and saves "
+            "to the OS keyring; a person runs it in their own terminal. login_stdin reads the "
+            "secret from stdin. Environment variables take precedence over saved logins."
         )
         return summary
 
@@ -1609,12 +1672,20 @@ class CliRuntime:
             found[f"{e}_AUTH_PLUGIN"] = "package.module:factory returning an AuthProvider"
             found[f"{e}_CREDENTIAL_STORE"] = "where auth login saves: keyring, file, or memory"
             found[f"{e}_PROFILE"] = "saved-login profile to use (see auth profiles)"
+        configured = self.auth_config or {}
+        if any(
+            (configured.get(s.name) or {}).get("browser") is not None
+            and not field_specs(configured.get(s.name))
+            for s in api.auth_schemes
+        ):
+            found[f"{e}_BROWSER"] = "browser for auth login's sign-in: chrome, msedge or chromium"
+            found[f"{e}_SIGNIN_FLOW"] = "file with recorded sign-in steps for auth login"
         for scheme in api.auth_schemes:
             variable = auth.variable(scheme)
-            for name, spec in field_specs((self.auth_config or {}).get(scheme.name)).items():
+            for name, spec in field_specs(configured.get(scheme.name)).items():
                 kind = "secret field" if spec.get("secret") else "field"
                 help_text = f": {spec['help']}" if spec.get("help") else ""
-                found[f"{variable}_{name.upper()}"] = f"{scheme.name} {kind} {name}{help_text}"
+                found[env_variable(variable, name)] = f"{scheme.name} {kind} {name}{help_text}"
             if scheme.kind is AuthKind.CUSTOM:
                 continue
             if scheme.kind is AuthKind.BASIC:
@@ -1677,7 +1748,7 @@ class CliRuntime:
                 self.env,
                 fill_all=getattr(args, "placeholders", False),
             )
-            options["middleware"] = ()
+            options["middleware"] = (_show_masked_url,)
         elif getattr(args, "verbose", False):
             secrets = self._secrets() + self._resolved_secrets(options.get("auth"))
             options["middleware"] = (Retry(), Trace(err, secrets))
@@ -1921,7 +1992,7 @@ class Trace:
 
     def __call__(self, request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
         """Log the request line, then the status, size, and elapsed time."""
-        url = request.url
+        url = context.trace_url(request.url) if context.trace_url is not None else request.url
         for secret in sorted(self.secrets, key=len, reverse=True):
             for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
                 url = url.replace(form, "***")
@@ -1932,6 +2003,12 @@ class Trace:
         size = len(response.body)
         print(f"< {response.status} ({size} bytes, {elapsed:.0f} ms)", file=self.stream)
         return response
+
+
+def _show_masked_url(request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
+    """Dry-run middleware: the printed request shows ``format: password`` values masked."""
+    url = context.trace_url(request.url) if context.trace_url is not None else request.url
+    return call_next(HttpRequest(request.method, url, request.headers, request.body))
 
 
 def _abbreviates(word: str, flag: str) -> bool:

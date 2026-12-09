@@ -72,7 +72,12 @@ class PythonCliTarget:
             *_skill_files(request, root, tree.program.kebab, options.distribution),
             *(
                 render_suite(
-                    request.api, request.surface, tree, options.package, request.options.get("e2e")
+                    request.api,
+                    request.surface,
+                    tree,
+                    options.package,
+                    request.options.get("e2e"),
+                    fields=_auth_fields(request),
                 )
                 if request.options.get("tests", True)
                 else ()
@@ -170,13 +175,27 @@ def _auth_help(request: GenerationRequest) -> str:
         fields = config.get(scheme.name, {}).get("fields")
         if isinstance(fields, dict):
             names = ", ".join(env_variable(base, n) for n in fields)
-            plugin = f" (used by {prefix}_AUTH_PLUGIN)" if scheme.kind is AuthKind.CUSTOM else ""
+            plugin = ""
+            if scheme.kind is AuthKind.CUSTOM:
+                plugin = (
+                    " (for the built-in auth plugin, if it supports it)"
+                    if request.options.get("auth_plugin")
+                    else f" (used by {prefix}_AUTH_PLUGIN)"
+                )
             lines.append(f"  {scheme.name}: set {names}, or run '{program} auth login'{plugin}")
             continue
+        if config.get(scheme.name, {}).get("browser") is not None:
+            lines.append(f"  {scheme.name}: run '{program} auth login --scheme {scheme.name}'")
+            continue
         if scheme.kind is AuthKind.CUSTOM:
-            lines.append(
-                f"  {scheme.name}: custom; set {prefix}_AUTH_PLUGIN=package.module:factory"
-            )
+            if request.options.get("auth_plugin"):
+                lines.append(
+                    f"  {scheme.name}: custom; the built-in auth plugin, if it supports it"
+                )
+            else:
+                lines.append(
+                    f"  {scheme.name}: custom; set {prefix}_AUTH_PLUGIN=package.module:factory"
+                )
             continue
         where = f"{base}_USERNAME and {base}_PASSWORD" if scheme.kind is AuthKind.BASIC else base
         extra = f", {base}_COMMAND, or run '{program} auth login'"
@@ -212,6 +231,16 @@ def _slim(request: GenerationRequest) -> tuple[str, ...]:
     if not isinstance(raw, list | tuple) or not all(isinstance(k, str) and k for k in raw):
         raise PluginError("cli.slim must be a list of response keys, e.g. [self, avatarUrls]")
     return tuple(dict.fromkeys(raw))
+
+
+def _auth_fields(request: GenerationRequest) -> dict[str, tuple[str, ...]]:
+    """The credential fields each scheme declares in ``cli.auth``."""
+    found: dict[str, tuple[str, ...]] = {}
+    for name, spec in _auth_config(request).items():
+        fields = spec.get("fields")
+        if isinstance(fields, dict) and fields:
+            found[name] = tuple(str(f) for f in fields)
+    return found
 
 
 def _auth_config(request: GenerationRequest) -> dict[str, dict[str, object]]:

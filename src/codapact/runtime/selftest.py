@@ -176,6 +176,7 @@ class Suite:
             base = env_variable(self.prefix, scheme["name"])
             found += [base, f"{base}_USERNAME", f"{base}_PASSWORD", f"{base}_COMMAND"]
             found += [f"{base}_CLIENT_ID", f"{base}_CLIENT_SECRET"]
+            found += [env_variable(base, name) for name in scheme.get("fields") or ()]
         return found
 
     def isolated(self, workdir: Path, *, keep: Mapping[str, str] | None = None) -> dict[str, str]:

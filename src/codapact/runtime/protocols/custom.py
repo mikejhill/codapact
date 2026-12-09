@@ -63,11 +63,20 @@ def load_object(spec: str, what: str) -> Any:
     return target
 
 
-def send_authorized(exchange: Exchange, operation: Operation, request: HttpRequest) -> HttpResponse:
+def send_authorized(
+    exchange: Exchange,
+    operation: Operation,
+    request: HttpRequest,
+    trace_url: Callable[[str], str] | None = None,
+) -> HttpResponse:
     """Apply the operation's credentials to ``request`` and send it through the exchange.
 
     Static credentials become headers, cookies or query parameters as their schemes say;
     authenticators run innermost, so a retried or refreshed request is decorated again.
+    ``trace_url`` maps the URL being sent to the one traces show, ``format: password`` values
+    masked;
+    without it, traces of operations that can carry such values show only the base URL's
+    origin.
     """
     auth = resolve_auth(exchange.api, operation.auth, exchange.auth)
     headers = {**request.headers, **auth.headers}
@@ -80,7 +89,10 @@ def send_authorized(exchange: Exchange, operation: Operation, request: HttpReque
     if auth.query:
         url += ("&" if "?" in url else "?") + urlencode(auth.query)
     return exchange.send(
-        operation, HttpRequest(request.method, url, headers, request.body), auth.authenticators
+        operation,
+        HttpRequest(request.method, url, headers, request.body),
+        auth.authenticators,
+        trace_url,
     )
 
 
