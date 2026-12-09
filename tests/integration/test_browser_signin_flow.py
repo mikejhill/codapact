@@ -107,7 +107,7 @@ def _login(site: Site, steps: list[dict[str, Any]], told: list[str]) -> BrowserL
 
 def _capture(login: BrowserLogin, where: Path, headless: bool = True) -> list[Any] | None:
     try:
-        return playwright_capture(login, where, headless, 12.0, "chromium")
+        return playwright_capture(login, where, headless, 12.0 if headless else 30.0, "chromium")
     except AuthError as error:
         if "could not start a browser" not in str(error) or os.environ.get(
             "CODAPACT_REQUIRE_BROWSER"

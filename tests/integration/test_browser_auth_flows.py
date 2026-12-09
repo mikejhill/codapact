@@ -252,9 +252,19 @@ def login(site: Site, told: list[str], password: str = PASSWORD) -> BrowserLogin
     return replace(base, password=password, trace=told.append)
 
 
+# A capture returns as soon as the session cookies arrive, so these only bound a failure.
+# A window under xvfb on a busy CI runner can take most of 8 s just to start (seen
+# 2026-12-09: the sign-in succeeded on the site but the cookie came after 8 s).
+SIGN_IN_WAIT = 8.0
+WINDOW_SIGN_IN_WAIT = 30.0
+
+
 def capture(
-    login_: BrowserLogin, profile: Path, *, headless: bool = True, timeout: float = 8.0
+    login_: BrowserLogin, profile: Path, *, headless: bool = True, timeout: float | None = None
 ) -> list[dict[str, Any]]:
+    """Run a sign-in; ``timeout`` defaults to a wait that a slow window still fits in."""
+    if timeout is None:
+        timeout = SIGN_IN_WAIT if headless else WINDOW_SIGN_IN_WAIT
     found: list[dict[str, Any]] | None = None
     reason = ""
     try:
