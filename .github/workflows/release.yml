@@ -8,6 +8,8 @@ permissions:
 concurrency:
   group: release
   cancel-in-progress: false
+env:
+  RELEASE_IDENTITY: app
 jobs:
   version:
     # Repository and publisher setup must be completed before enabling releases.
@@ -33,12 +35,17 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
-      # The App is required: without it, release PRs would start no required checks.
-      - name: Require the release App
-        if: steps.app-token.outputs.token == ''
+      - name: Require the release identity
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          PAT: ${{ secrets.RELEASE_PLEASE_TOKEN }}
         run: |
-          echo "::error::release App not configured"
-          exit 1
+          case "$RELEASE_IDENTITY" in
+            app) [ -n "$APP_TOKEN" ] || { echo "::error::release App not configured: set RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY in environment main"; exit 1; } ;;
+            pat) [ -n "$PAT" ] || { echo "::error::RELEASE_PLEASE_TOKEN not configured in environment main"; exit 1; } ;;
+            github-token) ;;
+            *) echo "::error::RELEASE_IDENTITY must be app, pat, or github-token"; exit 1 ;;
+          esac
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
