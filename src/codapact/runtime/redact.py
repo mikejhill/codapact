@@ -46,8 +46,7 @@ def _children(api: Api, node: TypeExpr | TypeDef) -> list[TypeExpr]:
         case Ref(name=name):
             definition = _definition(api, name)
             return [] if definition is None else [*_children(api, definition)]
-        case _:
-            return []
+    return []
 
 
 def _is_secret(node: TypeExpr | TypeDef) -> bool:
@@ -100,9 +99,7 @@ def redact(api: Api, expr: TypeExpr | TypeDef, value: Any) -> Any:
         case Union():
             for variant in expr.variants:
                 value = redact(api, variant.type, value)
-            return value
-        case _:
-            return value
+    return value
 
 
 def _redact_record(api: Api, record: Record, value: Mapping[str, Any]) -> dict[str, Any]:
