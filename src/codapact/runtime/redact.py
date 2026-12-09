@@ -20,6 +20,7 @@ from codapact.model.types import (
     Primitive,
     Record,
     Ref,
+    ScalarKind,
     TypeDef,
     TypeExpr,
     Union,
@@ -119,6 +120,10 @@ def _redact(api: Api, types: tuple[TypeExpr | TypeDef, ...], value: Any, mask: s
     kinds = _resolve(api, types)
     if not isinstance(value, list | tuple | Mapping):  # numbers too: they are sent as text
         return mask if value != "" and any(_is_secret(k) for k in kinds) else value
+    if any(
+        isinstance(k, Primitive) and _is_secret(k) and k.scalar is ScalarKind.ANY for k in kinds
+    ):
+        return mask  # an untyped secret may be a list or object: hide all of it
     if isinstance(value, list | tuple):
         items = tuple(k.item for k in kinds if isinstance(k, ListOf))
         return [_redact(api, items, v, mask) for v in value] if items else value
