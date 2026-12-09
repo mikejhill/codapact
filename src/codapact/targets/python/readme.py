@@ -298,7 +298,11 @@ def _credentials(api: Api, info: Package, settings: ReadmeSettings) -> str:
         if scheme.name in settings.auth_browser:
             how = f"`uvx {run} auth login --scheme {scheme.name}` (browser sign-in)"
         elif scheme.kind is AuthKind.CUSTOM and scheme.name not in settings.auth_fields:
-            how = "built-in sign-in" if settings.auth_plugin else f"`{prefix}_AUTH_PLUGIN`"
+            how = (
+                "the built-in auth plugin, if it supports this scheme"
+                if settings.auth_plugin
+                else f"`{prefix}_AUTH_PLUGIN`"
+            )
         else:
             how = f"`{_env_hint(prefix, scheme, settings.auth_fields)}`"
         entry = f"- `{scheme.name}`: {how}"

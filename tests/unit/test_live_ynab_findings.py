@@ -14,6 +14,7 @@ import pytest
 from codapact.core.errors import CodapactError, ResponseTooLargeError, TransportError
 from codapact.core.net import HttpRequest, SafeHttpClient
 from codapact.runtime import RuntimeClient, StaticAuth
+from codapact.runtime import cli as cli_module
 from codapact.runtime.cli import JSON_ESCAPE, CliRuntime, _utf8, render, select
 from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES
 from codapact.runtime.selftest import Suite
@@ -162,9 +163,14 @@ def test_a_windows_handle_with_a_code_page_gets_utf8(monkeypatch: pytest.MonkeyP
     _utf8(console)
     assert console.reconfigured == {"encoding": "utf-8", "errors": "backslashreplace"}
     monkeypatch.setenv("PYTHONLEGACYWINDOWSSTDIO", "1")  # real consoles use their code page
-    legacy: Any = _Stream("cp1252", tty=True)
-    _utf8(legacy)
-    assert legacy.reconfigured == {"errors": JSON_ESCAPE}
+    for console_handle, expected in (
+        (True, {"errors": JSON_ESCAPE}),
+        (False, {"encoding": "utf-8", "errors": "backslashreplace"}),  # still a capture
+    ):
+        monkeypatch.setattr(cli_module, "_windows_console", lambda stream, c=console_handle: c)
+        legacy: Any = _Stream("cp1252", tty=True)
+        _utf8(legacy)
+        assert legacy.reconfigured == expected
     plain = io.StringIO()  # no real encoding to change: left alone
     assert _utf8(plain) is plain
 

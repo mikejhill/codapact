@@ -49,7 +49,7 @@ from codapact.model.api import (
     ParamLocation,
 )
 from codapact.model.rewrite import unwrap
-from codapact.model.types import Primitive
+from codapact.model.types import ListOf, Primitive
 from codapact.runtime import cli_auth, cli_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
@@ -182,6 +182,20 @@ JSON_ESCAPE = "codapact-json-escape"
 codecs.register_error(JSON_ESCAPE, _json_escape)
 
 
+def _windows_console(stream: TextIO) -> bool:  # pragma: no cover - Windows only
+    """Whether ``stream`` writes to a real Windows console (not a captured handle)."""
+    import ctypes
+    import msvcrt
+
+    try:
+        handle = getattr(msvcrt, "get_osfhandle")(stream.fileno())  # noqa: B009 - Windows only
+    except (OSError, ValueError, io.UnsupportedOperation):
+        return False
+    mode = ctypes.c_ulong()
+    kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009 - Windows only
+    return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+
+
 def _utf8(stream: TextIO) -> TextIO:
     r"""Write UTF-8 to pipes and files, whatever the locale (cp1252 on Windows).
 
@@ -201,7 +215,7 @@ def _utf8(stream: TextIO) -> TextIO:
     except ValueError:  # a closed stream
         return stream
     legacy = sys.platform == "win32" and bool(os.environ.get("PYTHONLEGACYWINDOWSSTDIO"))
-    if terminal and (sys.platform != "win32" or legacy):
+    if terminal and (sys.platform != "win32" or (legacy and _windows_console(stream))):
         reconfigure(errors=JSON_ESCAPE)
     else:
         reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -1664,7 +1678,11 @@ class CliRuntime:
             found[f"{e}_CREDENTIAL_STORE"] = "where auth login saves: keyring, file, or memory"
             found[f"{e}_PROFILE"] = "saved-login profile to use (see auth profiles)"
         configured = self.auth_config or {}
-        if any((configured.get(s.name) or {}).get("browser") is not None for s in api.auth_schemes):
+        if any(
+            (configured.get(s.name) or {}).get("browser") is not None
+            and not field_specs(configured.get(s.name))
+            for s in api.auth_schemes
+        ):
             found[f"{e}_BROWSER"] = "browser for auth login's sign-in: chrome, msedge or chromium"
             found[f"{e}_SIGNIN_FLOW"] = "file with recorded sign-in steps for auth login"
         for scheme in api.auth_schemes:
@@ -1759,12 +1777,7 @@ class CliRuntime:
         api = self.model()
         found = {}
         for operation in api.operations:
-            names = frozenset(
-                param.name
-                for param in operation.params
-                if isinstance(kind := unwrap(api, param.type), Primitive)
-                and kind.format == "password"
-            )
+            names = frozenset(p.name for p in operation.params if _secret_type(api, p.type))
             if names:
                 found[operation.name] = names
         return found
@@ -2014,6 +2027,14 @@ class Trace:
         return response
 
 
+def _secret_type(api: Api, expr: Any) -> bool:
+    """Whether ``expr`` is ``format: password`` text, or a list of it (aliases followed)."""
+    kind = unwrap(api, expr)
+    if isinstance(kind, ListOf):
+        kind = unwrap(api, kind.item)
+    return isinstance(kind, Primitive) and kind.format == "password"
+
+
 def _mask_params(url: str, operation: Operation, sensitive: Mapping[str, frozenset[str]]) -> str:
     """Replace the values of ``operation``'s sensitive path and query parameters in ``url``.
 
@@ -2029,19 +2050,7 @@ def _mask_params(url: str, operation: Operation, sensitive: Mapping[str, frozens
     path, query = parts.path, parts.query
     hidden = {p.wire_name for p in placements if p.location is ParamLocation.PATH}
     if hidden:
-        pieces = re.split(r"\{([^{}]+)\}", binding.path)
-        pattern = "".join(
-            re.escape(piece) if i % 2 == 0 else f"(?P<p{i}>[^/]*)" for i, piece in enumerate(pieces)
-        )
-        match = re.search(pattern + "$", path)
-        if match is not None:
-            spans = [
-                match.span(f"p{i}")
-                for i, piece in enumerate(pieces)
-                if i % 2 and piece in hidden and match.group(f"p{i}")
-            ]
-            for begin, finish in sorted(spans, reverse=True):
-                path = path[:begin] + "***" + path[finish:]
+        path = _mask_path(path, binding.path, hidden)
     keys = {p.wire_name for p in placements if p.location is ParamLocation.QUERY}
     if keys and query:
         query = "&".join(
@@ -2051,6 +2060,39 @@ def _mask_params(url: str, operation: Operation, sensitive: Mapping[str, frozens
             for item in query.split("&")
         )
     return urlunsplit(parts._replace(path=path, query=query))
+
+
+def _mask_path(path: str, template: str, hidden: set[str]) -> str:
+    """Mask ``hidden`` placeholders of ``template`` (matched against the end of ``path``).
+
+    A segment that holds a hidden placeholder next to another one (``{name}.{key}``) is
+    masked whole: where one value ends and the next begins is not knowable.
+    """
+    shapes = template.strip("/").split("/")
+    segments = path.split("/")
+    if len(segments) < len(shapes):
+        return path
+    offset = len(segments) - len(shapes)
+    masked = list(segments)
+    for index, shape in enumerate(shapes):
+        pieces = re.split(r"\{([^{}]+)\}", shape)
+        pattern = "".join(
+            re.escape(piece) if i % 2 == 0 else f"(?P<p{i}>.*?)" for i, piece in enumerate(pieces)
+        )
+        match = re.fullmatch(pattern, segments[offset + index])
+        if match is None:
+            return path  # not this route: leave it as sent
+        names = pieces[1::2]
+        if not hidden & set(names) or not segments[offset + index]:
+            continue
+        if len(names) > 1:
+            masked[offset + index] = "***"
+            continue
+        begin, finish = match.span("p1")
+        if finish > begin:
+            value = segments[offset + index]
+            masked[offset + index] = value[:begin] + "***" + value[finish:]
+    return "/".join(masked)
 
 
 def _abbreviates(word: str, flag: str) -> bool:

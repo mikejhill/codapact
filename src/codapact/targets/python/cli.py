@@ -187,7 +187,9 @@ def _auth_help(request: GenerationRequest) -> str:
             continue
         if scheme.kind is AuthKind.CUSTOM:
             if request.options.get("auth_plugin"):
-                lines.append(f"  {scheme.name}: signed in by the built-in auth plugin")
+                lines.append(
+                    f"  {scheme.name}: custom; the built-in auth plugin, if it supports it"
+                )
             else:
                 lines.append(
                     f"  {scheme.name}: custom; set {prefix}_AUTH_PLUGIN=package.module:factory"

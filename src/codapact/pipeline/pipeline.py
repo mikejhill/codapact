@@ -302,7 +302,8 @@ def _readme_context(
         else []
     )
     cli = _cli_options(config, package)
-    auth = cli.get("auth") or {}
+    raw_auth = cli.get("auth")
+    auth: dict[Any, Any] = raw_auth if isinstance(raw_auth, dict) else {}  # python-cli validates
     docs = {
         str(name): str(spec["docs"])
         for name, spec in auth.items()

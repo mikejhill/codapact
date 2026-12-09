@@ -22,7 +22,7 @@ from codapact.model.api import (
     Param,
     ParamLocation,
 )
-from codapact.model.types import Alias, Nullable, Primitive, Ref, ScalarKind
+from codapact.model.types import Alias, ListOf, Nullable, Primitive, Ref, ScalarKind
 from codapact.plugins.protocol import GenerationRequest
 from codapact.runtime.abstractions import CallContext
 from codapact.runtime.cli import CliRuntime, Trace, _mask_params
@@ -79,7 +79,7 @@ def test_readme_names_the_sign_in_command_for_browser_schemes() -> None:
     assert "- `account`: `TRIPS_ACCOUNT_EMAIL`, `TRIPS_ACCOUNT_PASSWORD`\n" in text
     assert "- `signed`: `TRIPS_AUTH_PLUGIN`\n" in text
     baked = render_readme(API, INFO, ReadmeSettings(auth_plugin=True), "1.0.0")
-    assert "- `signed`: built-in sign-in\n" in baked
+    assert "- `signed`: the built-in auth plugin, if it supports this scheme\n" in baked
 
 
 def test_readme_settings_read_browser_schemes_and_the_plugin() -> None:
@@ -193,7 +193,7 @@ def test_generated_help_names_the_browser_sign_in_and_a_baked_in_plugin() -> Non
     assert "  signed: custom; set TRIPS_AUTH_PLUGIN=package.module:factory" in plain
     assert "(used by TRIPS_AUTH_PLUGIN)" in plain
     baked = _auth_help(_request({"auth_plugin": "p:f"}))
-    assert "  signed: signed in by the built-in auth plugin" in baked
+    assert "  signed: custom; the built-in auth plugin, if it supports it" in baked
     assert "AUTH_PLUGIN" not in baked
     assert _auth_fields(_request({})) == {"account": ("email", "password")}
 
@@ -284,3 +284,43 @@ def test_masking_leaves_other_requests_alone() -> None:
     unbound = Operation("x", OperationKind.QUERY, (), None)
     assert _mask_params("https://t/x", unbound, {"x": frozenset({"k"})}) == "https://t/x"
     assert CliRuntime("trips", "TRIPS", environ={})._sensitive_params() == {}
+
+
+def test_a_shared_segment_is_masked_whole_and_lists_of_secrets_count() -> None:
+    files = Operation(
+        "get_file",
+        OperationKind.QUERY,
+        (
+            Param("name", Primitive(ScalarKind.STRING)),
+            Param("key", SECRET),
+            Param("tokens", ListOf(Ref("Secret")), required=False),
+        ),
+        None,
+        bindings=(
+            HttpBinding(
+                "GET",
+                "/files/{name}.{key}/raw-{key}",
+                (
+                    HttpParam("name", ParamLocation.PATH, "name"),
+                    HttpParam("key", ParamLocation.PATH, "key"),
+                    HttpParam("tokens", ParamLocation.QUERY, "t"),
+                ),
+                (),
+            ),
+        ),
+    )
+    api = Api("F", "1", (files,), types=(Alias("Secret", SECRET),))
+    sensitive = CliRuntime("f", "F", environ={}, model=lambda: api)._sensitive_params()
+    assert sensitive == {"get_file": frozenset({"key", "tokens"})}
+    url = "https://f.test/v1/files/report.a.b/raw-a.b?t=s1&t=s2&x=1"
+    assert _mask_params(url, files, sensitive) == (
+        "https://f.test/v1/files/***/raw-***?t=***&t=***&x=1"
+    )
+    short = "https://f.test/files"
+    assert _mask_params(short, files, sensitive) == short
+
+
+def test_browser_variables_only_when_login_uses_the_browser() -> None:
+    both = {"account": {"fields": {"email": {}}, "browser": SIGN_IN}}
+    found = CliRuntime("trips", "TRIPS", environ={}, auth_config=both)._environment(API)
+    assert "TRIPS_BROWSER" not in found and "TRIPS_SIGNIN_FLOW" not in found

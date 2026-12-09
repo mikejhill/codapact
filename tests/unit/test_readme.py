@@ -326,3 +326,21 @@ def test_readme_credentials_follow_the_cli_target_and_browser_sign_in(tmp_path: 
     assert pipeline_module._cli_options(config, package)["auth_plugin"] == "x:y"
     plain = ProjectConfig.from_data({**data, "targets": data["targets"][::2]}, base=tmp_path)
     assert "auth_plugin" not in pipeline_module._cli_options(plain, package)
+
+
+def test_a_bad_cli_target_auth_override_gets_the_clear_error(tmp_path: Path) -> None:
+    contract = tmp_path / "openapi.yaml"
+    contract.write_bytes((EXAMPLES / "petstore" / "openapi.yaml").read_bytes())
+    python = {"package": "codapact_pets", "distribution": "codapact-pets"}
+    data: dict[str, Any] = {
+        "version": 1,
+        "source": {"type": "openapi", "path": "openapi.yaml"},
+        "cli": {"env_prefix": "PETS"},
+        "targets": [
+            {"name": "python", "output": "gen/python", "options": python},
+            {"name": "python-readme", "output": "."},
+            {"name": "python-cli", "output": "gen/python", "options": {"auth": "token"}},
+        ],
+    }
+    with pytest.raises(PluginError, match="cli.auth must map scheme names"):
+        Pipeline(default_registry()).run(ProjectConfig.from_data(data, base=tmp_path))
