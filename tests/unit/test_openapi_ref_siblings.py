@@ -884,4 +884,92 @@ def test_remaining_reference_edges() -> None:
     schemas = {"Tags": tags, "Holder": holder(dangling=dangling, listed=listed)}
     result = openapi(v31(get(), schemas))
     reported = [d.location for d in result.diagnostics if "not masked" in str(d)]
-    assert reported == ["components.schemas.Holder.properties.listed"]
+    assert reported == ["components.schemas.Holder.properties.listed.properties.a"]
+
+
+# ------------------------------------------------- Codex review pass 9, one test each
+
+
+def test_dropped_passwords_are_checked_at_their_own_field() -> None:
+    base = {"type": "object", "properties": {"token": SECRET, "pin": {"type": "string"}}}
+    sibling = {"$ref": "#/components/schemas/Base", "properties": {"pin": SECRET}}
+    schemas = {"Base": base, "Holder": holder(k=sibling)}
+    reported = [
+        d.location for d in openapi(v31(get(), schemas)).diagnostics if "not masked" in str(d)
+    ]
+    assert reported == ["components.schemas.Holder.properties.k.properties.pin"]
+
+
+def test_property_names_that_look_like_keywords_are_still_fields() -> None:
+    base = {"type": "object", "properties": {"default": {"type": "string"}}}
+    sibling = {"$ref": "#/components/schemas/Base", "properties": {"default": SECRET}}
+    schemas = {"Base": base, "Holder": holder(k=sibling)}
+    assert any("not masked" in str(d) for d in openapi(v31(get(), schemas)).diagnostics)
+
+
+@pytest.mark.parametrize("base_first", [True, False])
+def test_flattened_records_report_for_selected_wrappers_in_any_order(base_first: bool) -> None:
+    color = {"type": "string", "enum": ["red"]}
+    base = holder(k={"$ref": "#/components/schemas/Color", "format": "password"})
+    wrapper = {"allOf": [{"$ref": "#/components/schemas/Base"}, {"type": "object"}]}
+    parts = {"Base": base, "Wrapper": wrapper} if base_first else {"Wrapper": wrapper, "Base": base}
+    param = {"name": "q", "in": "query", "schema": {"$ref": "#/components/schemas/Wrapper"}}
+    paths = {"/x": {"get": {**get()["/x"]["get"], "parameters": [param]}}}
+    doc = v31(paths, {"Color": color, **parts})
+    document = SourceDocument("t.json", json.dumps(doc).encode())
+    result = OpenApiSource().parse(SourceInput(document, keep=lambda op: True))
+    assert any(
+        "not masked" in str(d) for d in result.diagnostics if d.code == "openapi.unsupported"
+    )
+
+
+def test_unused_definitions_next_to_a_ref_are_not_secrets() -> None:
+    sibling = {"$ref": "#/components/schemas/Base", "$defs": {"unused": SECRET}}
+    schemas = {"Base": {"type": "object"}, "Holder": holder(k=sibling)}
+    assert not any("not masked" in str(d) for d in openapi(v31(get(), schemas)).diagnostics)
+
+
+def test_an_alias_cycle_is_not_masked() -> None:
+    schemas = {
+        "A": {"$ref": "#/components/schemas/B"},
+        "B": {"$ref": "#/components/schemas/A"},
+        "Holder": holder(k={"$ref": "#/components/schemas/A", "format": "password"}),
+    }
+    assert any("not masked" in str(d) for d in openapi(v31(get(), schemas)).diagnostics)
+
+
+def test_nested_dropped_passwords() -> None:
+    nested = {"type": "object", "properties": {"b": SECRET}}
+    base = {
+        "type": "object",
+        "properties": {
+            "masked": nested,
+            "plain": {"type": "object", "properties": {"b": {"type": "string"}}},
+            "tags": {"type": "array", "items": SECRET},
+            "bag": {"type": "object", "additionalProperties": SECRET},
+        },
+    }
+    dog = {"type": "object", "properties": {"kind": {"type": "string"}}}
+    ref = "#/components/schemas/Base"
+    schemas = {
+        "Base": base,
+        "Dog": dog,
+        "Pet": {
+            "oneOf": [{"$ref": "#/components/schemas/Dog"}, {"$ref": "#/components/schemas/Dog"}]
+        },
+        "Tags": {"type": "array", "items": {"type": "string"}},
+        "Holder": holder(
+            ok={"$ref": ref, "properties": {"masked": {"properties": {"b": SECRET}}}},
+            bad={"$ref": ref, "properties": {"plain": {"properties": {"b": SECRET}}}},
+            listed={"$ref": ref, "properties": {"tags": {"items": SECRET}}},
+            mapped={"$ref": ref, "properties": {"bag": {"additionalProperties": SECRET}}},
+            pet={"$ref": "#/components/schemas/Pet", "properties": {"kind": SECRET}},
+            items={"$ref": "#/components/schemas/Tags", "items": SECRET},
+        ),
+    }
+    reported = {
+        d.location.rsplit("Holder.properties.", 1)[-1]
+        for d in openapi(v31(get(), schemas)).diagnostics
+        if "not masked" in str(d)
+    }
+    assert reported == {"bad.properties.plain", "pet.properties.kind", "items"}

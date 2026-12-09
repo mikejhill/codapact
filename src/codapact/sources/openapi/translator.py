@@ -125,7 +125,7 @@ class _Translator:
         self.component_errors: dict[str, list[Diagnostic]] = {}
         self.defining: list[str] = []  # components being translated, innermost last
         self.depends: dict[str, set[str]] = {}  # component -> components it translated
-        self.secret_checks: list[tuple[t.TypeExpr, str, list[str], bool]] = []
+        self.secret_checks: list[tuple[t.TypeExpr | None, str, list[str], str | None]] = []
         self.scalar_bases: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
 
     # ----------------------------------------------------------------- utilities
@@ -804,16 +804,25 @@ class _Translator:
             )
         # A password asked for here must hold on the type the reference became; checked
         # once every component is translated (see check_secrets).
+        owner = self.defining[-1:]
         if schema.get("format") == PASSWORD:
-            self.secret_checks.append((result, where, self.defining[-1:], False))
-        elif any(self.mentions_password(schema[k]) for k in skipped - _LITERAL_KEYWORDS):
-            self.secret_checks.append((result, where, self.defining[-1:], True))
+            self.secret_checks.append((result, where, owner, None))
+        properties = schema.get("properties") if "properties" in skipped else None
+        if isinstance(properties, dict):
+            for wire, prop in properties.items():
+                if self.mentions_password(prop):  # must hold on that field of the target
+                    self.secret_checks.append((result, f"{where}.properties.{wire}", owner, wire))
+        dropped = skipped - _LITERAL_KEYWORDS - {"properties", "$defs", "definitions"}
+        if any(self.mentions_password(schema[k]) for k in dropped):
+            # anywhere else codapact cannot say which value it would have masked
+            self.secret_checks.append((None, where, owner, None))
         return result
 
     def mentions_password(self, node: Any) -> bool:
-        """Whether a dropped schema subtree marks anything ``format: password``.
+        """Whether a dropped schema marks anything ``format: password``.
 
-        Local references are followed (once each); literal values are not schemas.
+        Local references are followed (once each). Literal values and unreferenced
+        definitions are not schemas that apply; property names are data, not keywords.
         """
         seen: set[str] = set()
         pending = [node]
@@ -830,13 +839,17 @@ class _Translator:
                     with contextlib.suppress(ContractError, Unsupported):
                         # a dangling reference in a dropped subtree marks nothing
                         pending.append(self.pointer(ref, ""))
-                pending.extend(v for k, v in item.items() if k not in _LITERAL_KEYWORDS)
+                for key, value in item.items():
+                    if key in _SCHEMA_MAPS and isinstance(value, dict):
+                        pending.extend(value.values())  # names are data; every value a schema
+                    elif key not in _LITERAL_KEYWORDS and key not in ("$defs", "definitions"):
+                        pending.append(value)
         return False
 
     def check_secrets(self) -> None:
         """Report each ``format: password`` next to ``$ref`` that the translation lost."""
-        for expr, where, owner, anywhere in self.secret_checks:
-            if _masks(self.definitions, expr, anywhere=anywhere):
+        for expr, where, owner, field in self.secret_checks:
+            if expr is not None and self.secret_holds(expr, field):
                 continue
             message = (
                 "format: password next to $ref is not applied; the value is not masked in traces"
@@ -849,6 +862,18 @@ class _Translator:
                 self.component_errors.setdefault(owner[0], []).append(error)
             else:
                 self.diagnostics.extend([error])
+
+    def secret_holds(self, expr: t.TypeExpr, field: str | None) -> bool:
+        """Whether ``expr`` (or its field ``field``, in every record it may be) is masked."""
+        if field is None:
+            return _masks(self.definitions, expr, anywhere=False)
+        records = [r for r in _records(self.definitions, expr)]
+        found = [f for r in records for f in r.fields if f.wire == field]
+        return (
+            bool(records)
+            and len(found) == len(records)
+            and all(_masks(self.definitions, f.type, anywhere=True) for f in found)
+        )
 
     def direct_target(self, ref: Any) -> dict[str, Any] | None:
         if _fragment(ref) is None:  # pragma: no cover - non-local references stop earlier
@@ -1191,6 +1216,9 @@ class _Translator:
             if expr.name in seen:
                 return None  # an alias cycle names no record
             seen.add(expr.name)
+            if self.defining and expr.name != self.defining[-1]:
+                # whoever copies this record's fields depends on it, however ordered
+                self.depends.setdefault(self.defining[-1], set()).add(expr.name)
             definition = self.definitions.get(expr.name)
             if definition is None:
                 raw = next((k for k, v in self.component_names.items() if v == expr.name), None)
@@ -1289,6 +1317,29 @@ _SCALAR_SIBLINGS = {"format", "minimum", "maximum", "minLength", "maxLength", "p
 
 
 _LITERAL_KEYWORDS = {"enum", "const", "default", "example", "examples"}
+_SCHEMA_MAPS = {"properties", "patternProperties", "dependentSchemas"}
+
+
+def _records(definitions: Mapping[str, t.TypeDef], expr: t.TypeExpr) -> list[t.Record]:
+    """The records a value of ``expr`` may be (through aliases, nullables and unions)."""
+    seen: set[str] = set()
+    pending: list[Any] = [expr]
+    found: list[t.Record] = []
+    while pending:
+        node = pending.pop()
+        if isinstance(node, t.Ref):
+            if node.name in seen:
+                continue
+            seen.add(node.name)
+            node = definitions.get(node.name)
+        match node:
+            case t.Record():
+                found.append(node)
+            case t.Nullable(inner=inner) | t.Alias(target=inner):
+                pending.append(inner)
+            case t.Union():
+                pending.extend(v.type for v in node.variants)
+    return found
 
 
 def _masks(definitions: Mapping[str, t.TypeDef], expr: t.TypeExpr, *, anywhere: bool) -> bool:
@@ -1298,7 +1349,7 @@ def _masks(definitions: Mapping[str, t.TypeDef], expr: t.TypeExpr, *, anywhere: 
     """
     seen: set[str] = set()
     pending = [expr]
-    found_all = True
+    found_all, found_any = True, False
     while pending:
         node: Any = pending.pop()
         if isinstance(node, t.Ref):
@@ -1310,6 +1361,7 @@ def _masks(definitions: Mapping[str, t.TypeDef], expr: t.TypeExpr, *, anywhere: 
             case t.Primitive(format=fmt) if fmt == PASSWORD:
                 if anywhere:
                     return True
+                found_any = True
             case t.Nullable(inner=inner) | t.Alias(target=inner):
                 pending.append(inner)
             case t.Union():
@@ -1318,7 +1370,7 @@ def _masks(definitions: Mapping[str, t.TypeDef], expr: t.TypeExpr, *, anywhere: 
                 pending.extend(_parts(node))
             case _:
                 found_all = False
-    return found_all and not anywhere
+    return found_all and found_any and not anywhere
 
 
 def _parts(node: t.Record | t.ListOf | t.MapOf) -> list[t.TypeExpr]:
