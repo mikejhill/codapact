@@ -1292,8 +1292,10 @@ _LITERAL_KEYWORDS = {"enum", "const", "default", "example", "examples"}
 
 
 def _masks(definitions: Mapping[str, t.TypeDef], expr: t.TypeExpr, *, anywhere: bool) -> bool:
-    """Whether values of ``expr`` are masked: the value itself (every union variant),
-    or with ``anywhere``, any part of it."""
+    """Whether values of ``expr`` are masked.
+
+    Without ``anywhere`` the value itself must be (every union variant); with it, any part.
+    """
     seen: set[str] = set()
     pending = [expr]
     found_all = True
