@@ -779,6 +779,9 @@ class _Translator:
             result = narrowed
         if skipped:
             lost = schema.get("format") == PASSWORD and "format" in skipped
+            lost = lost or any(
+                _mentions_password(schema[k]) for k in skipped if k not in ("format", "type")
+            )
             message = f"keywords next to $ref that codapact cannot apply: {sorted(skipped)}"
             if lost:
                 message += "; the value is not masked in traces"
@@ -808,6 +811,8 @@ class _Translator:
         seen: set[str] = set()
         node: Any = {"$ref": ref}
         while isinstance(node, dict):
+            if "enum" in node or "const" in node:
+                return False  # translated as an enum or literal: no password marker
             if node.get("format") == PASSWORD:
                 types = _types_of(node)
                 return types is None or _is_scalar_types(types)
@@ -844,19 +849,23 @@ class _Translator:
     def fold(self, ref: Any, where: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         seen: set[str] = set()
         steps: list[dict[str, Any]] = []
+        via: list[str] = []  # the reference each step was reached through
         node: Any = {"$ref": ref}
         final: dict[str, Any] | None = None
         base: dict[str, Any] | None = None
+        previous = ""
         while True:
             ref = node["$ref"]
             if seen:
                 steps.append(node)
+                via.append(previous)
                 if str(ref) in self.scalar_bases:  # the rest of the chain is folded already
                     final, base = self.scalar_bases[str(ref)]
                     break
             if ref in seen or _fragment(ref) is None:
                 return None, None
             seen.add(ref)
+            previous = str(ref)
             try:
                 node = self.pointer(ref, where)
             except (ContractError, Unsupported):  # pragma: no cover - already resolved
@@ -866,23 +875,29 @@ class _Translator:
                 final = node if isinstance(node, dict) else None
                 base = _scalar_part(final) if final is not None and _plain_scalar(final) else None
                 break
-        for step in reversed(steps):
-            if base is None:
-                return final, None
-            keys = {k for k in step if k != "$ref" and not k.startswith("x-")}
-            keys -= SCHEMA_KEYS_IGNORED
-            if not keys:
-                continue  # a plain alias: nothing to fold
-            keys = {k for k in keys if not _restates(base, step, k)}
-            types = _intersect_types(_types_of(base), _types_of(step, legacy_null=False))
-            if _is_scalar_types(types):
-                keys -= _NO_OP_ON_SCALARS
-            if not keys:
-                continue  # it restates what is folded so far
-            if keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
-                return final, None
-            base = self.combine(base, step, where, report=False)
+        for step, reached in zip(reversed(steps), reversed(via), strict=True):
+            base = self.fold_step(base, step, where)
+            # each suffix of the chain is a reference of its own: cache it too, so a
+            # chain declared in reverse order is still folded once
+            self.scalar_bases.setdefault(reached, (final, base))
         return final, base
+
+    def fold_step(
+        self, base: dict[str, Any] | None, step: dict[str, Any], where: str
+    ) -> dict[str, Any] | None:
+        """``base`` refined by one alias in a chain (``None``: the chain is not plain)."""
+        if base is None:
+            return None
+        keys = {k for k in step if k != "$ref" and not k.startswith("x-")}
+        keys -= SCHEMA_KEYS_IGNORED
+        keys = {k for k in keys if not _restates(base, step, k)}
+        if _is_scalar_types(_intersect_types(_types_of(base), _types_of(step, legacy_null=False))):
+            keys -= _NO_OP_ON_SCALARS
+        if not keys:
+            return base  # a plain alias, or one that restates what is folded so far
+        if keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
+            return None
+        return self.combine(base, step, where, report=False)
 
     def combine(
         self, base: dict[str, Any], schema: Mapping[str, Any], where: str, *, report: bool = True
@@ -893,8 +908,21 @@ class _Translator:
             types |= {"null"}  # 3.0-style nullable next to $ref has always added null
         if types is not None and (len(types - {"null"}) != 1 or not _is_scalar_types(types)):
             return None  # never, null only, a union or a container: nothing plain to narrow
-        if types is None and set(schema) & (_SCALAR_SIBLINGS - {"format"}):
-            return None  # bounds bind only some JSON types; any cannot say which
+        schema = dict(schema)
+        bounds = set(schema) & (_SCALAR_SIBLINGS - {"format"})
+        if types is None and bounds and "format" not in schema:
+            return None  # only bounds, which any cannot say how to apply
+        if types is None and bounds:
+            # bounds bind only some JSON types and any cannot say which: report them,
+            # but keep what can still apply (a password marker above all)
+            if report:
+                self.diagnostics.warning(
+                    "openapi.ref-siblings-ignored",
+                    f"keywords next to $ref that codapact cannot apply: {sorted(bounds)}",
+                    where,
+                )
+            for key in bounds:
+                schema.pop(key)
         merged = _scalar_part(base)
         merged.pop("nullable", None)  # folded into ``types``
         mine, theirs = _constraints(base), _constraints(schema)
@@ -1142,7 +1170,7 @@ class _Translator:
                 raw = next((k for k, v in self.component_names.items() if v == expr.name), None)
                 if raw is None or expr.name in self.pending:
                     return None
-                self.define(expr.name, self.doc["components"]["schemas"][raw], raw)
+                self.define_component(raw)
                 definition = self.definitions[expr.name]
             if isinstance(definition, t.Record):
                 return definition
@@ -1232,6 +1260,20 @@ _STRING_FORMATS = {
     "binary": t.ScalarKind.BYTES,
 }
 _SCALAR_SIBLINGS = {"format", "minimum", "maximum", "minLength", "maxLength", "pattern"}
+
+
+def _mentions_password(node: Any) -> bool:
+    """Whether a schema subtree marks anything ``format: password`` (iteratively)."""
+    pending = [node]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            if item.get("format") == PASSWORD:
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
 
 
 def _same_document(ref: Any) -> Any:

@@ -11,11 +11,13 @@ from typing import Any
 
 import pytest
 
+from codapact.core.diagnostics import Diagnostics
 from codapact.model import types as t
 from codapact.runtime.redact import operation_has_secret, redact
 from codapact.sources.base import SourceInput
 from codapact.sources.loader import SourceDocument
 from codapact.sources.openapi import OpenApiSource
+from codapact.sources.openapi.translator import _Translator
 from tests.unit.test_sources import get, openapi, spec
 
 KEY = {"type": "string", "minLength": 1, "maxLength": 64}
@@ -397,7 +399,7 @@ def test_object_and_array_keywords_on_an_untyped_target_are_reported(
     sibling: dict[str, Any],
 ) -> None:
     schemas = {"Free": {}, "Holder": holder(k={"$ref": "#/components/schemas/Free", **sibling})}
-    api, diagnostics = translate(v31(get(), schemas))
+    api, diagnostics = translate(v31(get(), schemas), strict=False)
     assert record_fields(api) == {"k": t.Ref("Free")}
     assert warned(diagnostics)
 
@@ -710,3 +712,78 @@ def test_mask_checks_end_on_cycles_and_true_schemas() -> None:
     got = record_fields(result.api)
     assert got["cyc"] == t.Ref("A")
     assert got["yes"] == t.Primitive(t.ScalarKind.ANY, "password")
+
+
+# ------------------------------------------------- Codex review pass 7, one test each
+
+
+def test_enums_marked_password_do_not_count_as_masked() -> None:
+    schemas = {
+        "Color": {"type": "string", "enum": ["red"], "format": "password"},
+        "Holder": holder(k={"$ref": "#/components/schemas/Color", "format": "password"}),
+    }
+    assert any("not masked" in str(d) for d in openapi(v31(get(), schemas)).diagnostics)
+
+
+def test_passwords_inside_dropped_siblings_are_not_lost_silently() -> None:
+    base = {"type": "object", "properties": {"key": {"type": "string"}}}
+    sibling = {"$ref": "#/components/schemas/Base", "properties": {"key": SECRET}}
+    schemas = {"Base": base, "Holder": holder(k=sibling)}
+    strict = openapi(v31(get(), schemas))
+    assert any(
+        "not masked" in str(d) for d in strict.diagnostics if d.code == "openapi.unsupported"
+    )
+
+
+def test_untyped_passwords_survive_bounds_that_cannot_apply() -> None:
+    sibling = {"$ref": "#/components/schemas/Free", "format": "password", "minLength": 4}
+    api, operation, diagnostics = path_param(sibling, {"Free": {}})
+    assert operation.params[0].type == t.Primitive(t.ScalarKind.ANY, "password")
+    assert operation_has_secret(api, operation)
+    assert any("minLength" in w for w in warned(diagnostics))
+
+
+def test_on_demand_record_errors_stay_with_their_component() -> None:
+    record = {"type": "object", "properties": {"bad": {"type": "object", "not": {}}}}
+    paths = {
+        "/x": {
+            "get": {
+                **get()["/x"]["get"],
+                "parameters": [
+                    {"name": "q", "in": "query", "schema": {"$ref": "#/components/schemas/Rec"}}
+                ],
+            }
+        },
+        "/y": {"get": {"operationId": "other", "responses": {"204": {"description": "x"}}}},
+    }
+    schemas = {
+        "Wrapper": {"allOf": [{"$ref": "#/components/schemas/Rec"}, {"type": "object"}]},
+        "Rec": record,
+    }
+    document = SourceDocument("t.json", json.dumps(v31(paths, schemas)).encode())
+    result = OpenApiSource().parse(SourceInput(document, keep=lambda op: op.name == "op"))
+    assert result.diagnostics.has_errors  # Rec's error is reported for the selected op
+
+
+def test_reverse_declared_chains_fold_each_link_once() -> None:
+    schemas: dict[str, Any] = {}
+    for n in range(199, 0, -1):
+        schemas[f"S{n}"] = {"$ref": f"#/components/schemas/S{n - 1}", "maxLength": 1000 - n}
+    schemas["S0"] = {"type": "string"}
+    translator = _Translator(v31(get(), schemas), strict=True, diagnostics=Diagnostics())
+    calls = 0
+    original = translator.fold_step
+
+    def counted(*args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(*args)
+
+    translator.fold_step = counted  # type: ignore[method-assign]
+    translator.translate()
+    assert calls < 2 * len(schemas)
+
+
+def test_all_of_over_itself_is_unsupported() -> None:
+    schemas = {"Node": {"allOf": [{"$ref": "#/components/schemas/Node"}, {"type": "object"}]}}
+    assert openapi(v31(get(), schemas)).diagnostics.has_errors
