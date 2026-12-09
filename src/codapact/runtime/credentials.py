@@ -440,7 +440,9 @@ def cli_auth(
         n for n, spec in configured.items() if isinstance(spec, Mapping) and "browser" in spec
     }
     providers += [
-        EnvAuth(prefix, environ, fields=fielded, served=browsers, plugin=bool(plugin)),
+        EnvAuth(
+            prefix, environ, fields=fielded, served=browsers - set(fielded), plugin=bool(plugin)
+        ),
         CommandAuth(prefix, environ),
         OAuthClientAuth(prefix, environ, http, configured),
     ]
@@ -459,7 +461,13 @@ def cli_auth(
         )
     providers.append(
         StoreAuth(
-            store, http, f"{program} auth login", ask, prefix, environ, fielded=frozenset(fielded)
+            store,
+            http,
+            f"{program} auth login",
+            ask,
+            prefix,
+            environ,
+            fielded=frozenset(fielded) if plugin else frozenset(),
         )
     )
     return ChainAuth(tuple(providers))

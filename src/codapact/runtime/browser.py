@@ -1405,8 +1405,8 @@ class BrowserAuth:
         )
 
     def hint(self, scheme: AuthScheme) -> str:
-        """Point at the sign-in command."""
-        if not self.uses_browser(scheme):
+        """Point at the sign-in command (``auth login`` asks for declared fields instead)."""
+        if not self.uses_browser(scheme) or (self.configured.get(scheme.name) or {}).get("fields"):
             return ""
         return f"run {self.program} auth login --scheme {scheme.name} to sign in with a browser"
 

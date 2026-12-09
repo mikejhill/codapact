@@ -299,3 +299,30 @@ def test_paths_on_different_drives_stay_absolute(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(pipeline_module.os.path, "relpath", cross_drive)
     target = Path("/elsewhere/openapi.yaml")
     assert pipeline_module._relative(target, Path("/repo")) == target.absolute().as_posix()
+
+
+def test_readme_credentials_follow_the_cli_target_and_browser_sign_in(tmp_path: Path) -> None:
+    contract = tmp_path / "openapi.yaml"
+    contract.write_bytes((EXAMPLES / "petstore" / "openapi.yaml").read_bytes())
+    sign_in = {"login_url": "https://p.example/login", "cookies": ["sid"]}
+    python = {"package": "codapact_pets", "distribution": "codapact-pets"}
+    data: dict[str, Any] = {
+        "version": 1,
+        "source": {"type": "openapi", "path": "openapi.yaml"},
+        "cli": {"env_prefix": "PETS", "auth": {"token": {"browser": sign_in}}},
+        "readme": {"repository": "acme/codapact-pets"},
+        "targets": [
+            {"name": "python", "output": "gen/python", "options": python},
+            {"name": "python-cli", "output": "gen/python", "options": {"auth_plugin": "x:y"}},
+            {"name": "python-readme", "output": "."},
+        ],
+    }
+    config = ProjectConfig.from_data(data, base=tmp_path)
+    result = Pipeline(default_registry()).run(config)
+    assert not result.diagnostics.has_errors, [str(d) for d in result.diagnostics]
+    text = (tmp_path / "README.md").read_text()
+    assert "- `token`: `uvx codapact-pets auth login --scheme token` (browser sign-in)" in text
+    package = config.targets[1].output
+    assert pipeline_module._cli_options(config, package)["auth_plugin"] == "x:y"
+    plain = ProjectConfig.from_data({**data, "targets": data["targets"][::2]}, base=tmp_path)
+    assert "auth_plugin" not in pipeline_module._cli_options(plain, package)

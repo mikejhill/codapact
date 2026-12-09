@@ -8,6 +8,7 @@ code an error maps to) lives here so every generated CLI behaves the same.
 from __future__ import annotations
 
 import argparse
+import codecs
 import dataclasses
 import difflib
 import getpass
@@ -25,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn, TextIO, override
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, unquote_plus, urlsplit, urlunsplit
 
 import yaml
 
@@ -38,8 +39,17 @@ from codapact.core.errors import (
 )
 from codapact.core.naming import env_variable
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient
-from codapact.model.api import Api, AuthKind, AuthRequirement, AuthScheme
-from codapact.model.types import Nullable, Primitive
+from codapact.model.api import (
+    Api,
+    AuthKind,
+    AuthRequirement,
+    AuthScheme,
+    HttpBinding,
+    Operation,
+    ParamLocation,
+)
+from codapact.model.rewrite import unwrap
+from codapact.model.types import Primitive
 from codapact.runtime import cli_auth, cli_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
@@ -150,25 +160,49 @@ def binary_value(text: str) -> Any:
     return text
 
 
+def _json_escape(error: UnicodeError) -> tuple[str, int]:
+    r"""Codec error handler: write what an encoding cannot hold as JSON ``\uXXXX`` escapes.
+
+    The result stays valid JSON inside strings (``\U0001f600`` would not be).
+    """
+    if not isinstance(error, UnicodeEncodeError):  # pragma: no cover - registered for encoding
+        raise error
+    escaped = []
+    for char in error.object[error.start : error.end]:
+        code = ord(char)
+        if code > 0xFFFF:  # a surrogate pair, as JSON spells it
+            code -= 0x10000
+            escaped.append(f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}")
+        else:
+            escaped.append(f"\\u{code:04x}")
+    return "".join(escaped), error.end
+
+
+JSON_ESCAPE = "codapact-json-escape"
+codecs.register_error(JSON_ESCAPE, _json_escape)
+
+
 def _utf8(stream: TextIO) -> TextIO:
-    """Write UTF-8 to pipes and files, whatever the locale (cp1252 on Windows).
+    r"""Write UTF-8 to pipes and files, whatever the locale (cp1252 on Windows).
 
     JSON output with non-ASCII text must not depend on the code page of whoever
     redirects it. On Windows a real console already reports UTF-8 (PEP 528), so a
     "terminal" with a code page is a captured handle (an agent harness): it gets UTF-8
-    too. A POSIX terminal keeps its locale's encoding, so what it shows stays readable,
-    but a character it cannot show is escaped (``\u202f``) instead of failing.
+    too, unless ``PYTHONLEGACYWINDOWSSTDIO`` makes real consoles use their code page. A
+    POSIX terminal keeps its locale's encoding, so what it shows stays readable, but a
+    character it cannot show is written as a JSON escape (``\u202f``) instead of failing.
     """
     encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
     reconfigure = getattr(stream, "reconfigure", None)
-    if encoding in ("utf8", "utf8sig") or reconfigure is None:
+    if encoding == "utf8" or reconfigure is None:  # utf-8-sig would put a BOM in pipes
         return stream
     try:
         terminal = stream.isatty()
     except ValueError:  # a closed stream
         return stream
-    if terminal and sys.platform != "win32":
-        reconfigure(errors="backslashreplace")
+    legacy = sys.platform == "win32" and bool(os.environ.get("PYTHONLEGACYWINDOWSSTDIO"))
+    if terminal and (sys.platform != "win32" or legacy):
+        reconfigure(errors=JSON_ESCAPE)
     else:
         reconfigure(encoding="utf-8", errors="backslashreplace")
     return stream
@@ -1568,7 +1602,7 @@ class CliRuntime:
             docs = settings.get("docs") or scheme.docs
             if docs:
                 entry["docs"] = docs
-            browser = settings.get("browser") is not None
+            browser = settings.get("browser") is not None and not fields  # fields win
             if fields:
                 entry["environment"] = [env_variable(variable, name) for name in fields]
                 entry["login"] = login
@@ -1703,12 +1737,8 @@ class CliRuntime:
             )
             options["middleware"] = ()
         elif getattr(args, "verbose", False):
-            secrets = (
-                self._secrets()
-                + self._resolved_secrets(options.get("auth"))
-                + self._sensitive_arguments(args)
-            )
-            options["middleware"] = (Retry(), Trace(err, secrets))
+            secrets = self._secrets() + self._resolved_secrets(options.get("auth"))
+            options["middleware"] = (Retry(), Trace(err, secrets, self._sensitive_params()))
         hooks = [
             hook
             for extension in self.loaded_extensions()
@@ -1719,28 +1749,25 @@ class CliRuntime:
             options["hooks"] = tuple(hooks)
         return options
 
-    def _sensitive_arguments(self, args: argparse.Namespace) -> tuple[str, ...]:
-        """Values given for parameters the contract marks ``format: password``.
+    def _sensitive_params(self) -> dict[str, frozenset[str]]:
+        """Per operation, the parameters the contract marks ``format: password``.
 
         Some APIs put capabilities in the URL (a share key, a signed token); traces hide them.
         """
-        name = (getattr(args, "meta", None) or {}).get("operation")
-        flags = getattr(args, "flags", None) or {}
-        if not name or not flags or self.model is None:
-            return ()
-        operation = next((op for op in self.model().operations if op.name == name), None)
-        if operation is None:
-            return ()
-        found = []
-        for param in operation.params:
-            kind = param.type.inner if isinstance(param.type, Nullable) else param.type
-            flag = flags.get(param.name)
-            if not isinstance(kind, Primitive) or kind.format != "password" or flag is None:
-                continue
-            value = getattr(args, "p_" + flag.removeprefix("--").replace("-", "_"), None)
-            if isinstance(value, str) and value:
-                found.append(value)
-        return tuple(found)
+        if self.model is None:
+            return {}
+        api = self.model()
+        found = {}
+        for operation in api.operations:
+            names = frozenset(
+                param.name
+                for param in operation.params
+                if isinstance(kind := unwrap(api, param.type), Primitive)
+                and kind.format == "password"
+            )
+            if names:
+                found[operation.name] = names
+        return found
 
     def _resolved_secrets(self, chain: Any) -> tuple[str, ...]:
         """Return static secrets the chain hands out (command output, saved logins)."""
@@ -1969,10 +1996,12 @@ class Trace:
 
     stream: TextIO
     secrets: tuple[str, ...] = ()
+    sensitive: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    """Per operation, parameters whose values are masked where they appear in the URL."""
 
     def __call__(self, request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
         """Log the request line, then the status, size, and elapsed time."""
-        url = request.url
+        url = _mask_params(request.url, context.operation, self.sensitive)
         for secret in sorted(self.secrets, key=len, reverse=True):
             for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
                 url = url.replace(form, "***")
@@ -1983,6 +2012,45 @@ class Trace:
         size = len(response.body)
         print(f"< {response.status} ({size} bytes, {elapsed:.0f} ms)", file=self.stream)
         return response
+
+
+def _mask_params(url: str, operation: Operation, sensitive: Mapping[str, frozenset[str]]) -> str:
+    """Replace the values of ``operation``'s sensitive path and query parameters in ``url``.
+
+    Works on each request as sent, so values filled in later (defaults, page cursors)
+    are masked too.
+    """
+    names = sensitive.get(operation.name)
+    binding = operation.binding(HttpBinding)
+    if not names or binding is None:
+        return url
+    placements = [p for p in binding.params if p.param in names]
+    parts = urlsplit(url)
+    path, query = parts.path, parts.query
+    hidden = {p.wire_name for p in placements if p.location is ParamLocation.PATH}
+    if hidden:
+        pieces = re.split(r"\{([^{}]+)\}", binding.path)
+        pattern = "".join(
+            re.escape(piece) if i % 2 == 0 else f"(?P<p{i}>[^/]*)" for i, piece in enumerate(pieces)
+        )
+        match = re.search(pattern + "$", path)
+        if match is not None:
+            spans = [
+                match.span(f"p{i}")
+                for i, piece in enumerate(pieces)
+                if i % 2 and piece in hidden and match.group(f"p{i}")
+            ]
+            for begin, finish in sorted(spans, reverse=True):
+                path = path[:begin] + "***" + path[finish:]
+    keys = {p.wire_name for p in placements if p.location is ParamLocation.QUERY}
+    if keys and query:
+        query = "&".join(
+            f"{item.partition('=')[0]}=***"
+            if unquote_plus(item.partition("=")[0]) in keys and item.partition("=")[2]
+            else item
+            for item in query.split("&")
+        )
+    return urlunsplit(parts._replace(path=path, query=query))
 
 
 def _abbreviates(word: str, flag: str) -> bool:

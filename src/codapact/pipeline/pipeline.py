@@ -301,7 +301,8 @@ def _readme_context(
         if config.merged
         else []
     )
-    auth = config.cli.get("auth") or {}
+    cli = _cli_options(config, package)
+    auth = cli.get("auth") or {}
     docs = {
         str(name): str(spec["docs"])
         for name, spec in auth.items()
@@ -315,7 +316,7 @@ def _readme_context(
     browser = [
         str(name)
         for name, spec in auth.items()
-        if isinstance(spec, dict) and spec.get("browser") is not None
+        if isinstance(spec, dict) and spec.get("browser") is not None and not spec.get("fields")
     ]
     return {
         "settings": dict(config.readme),
@@ -324,10 +325,21 @@ def _readme_context(
         "auth_docs": docs,
         "auth_fields": fields,
         "auth_browser": browser,
-        "auth_plugin": bool(config.cli.get("auth_plugin")),
+        "auth_plugin": bool(cli.get("auth_plugin")),
         "package_dir": _relative(package, output),
         "skill": _skill_enabled(config),
     }
+
+
+def _cli_options(config: ProjectConfig, package: Path) -> dict[str, Any]:
+    """``cli`` settings as the python-cli target writing to ``package`` sees them."""
+    options = dict(config.cli)
+    for target in config.targets:
+        if target.name == "python-cli" and target.output == package:
+            options.update(
+                {k: v for k, v in target.options.items() if k in ("auth", "auth_plugin")}
+            )
+    return options
 
 
 def _readme_source(

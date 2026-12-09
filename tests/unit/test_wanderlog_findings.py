@@ -3,7 +3,6 @@ field variables in generated e2e suites, and capability parameters kept out of t
 
 from __future__ import annotations
 
-import argparse
 import io
 from pathlib import Path
 from typing import Any
@@ -16,15 +15,17 @@ from codapact.model.api import (
     Api,
     AuthKind,
     AuthScheme,
+    HttpBinding,
+    HttpParam,
     Operation,
     OperationKind,
     Param,
     ParamLocation,
 )
-from codapact.model.types import Nullable, Primitive, ScalarKind
+from codapact.model.types import Alias, Nullable, Primitive, Ref, ScalarKind
 from codapact.plugins.protocol import GenerationRequest
 from codapact.runtime.abstractions import CallContext
-from codapact.runtime.cli import CliRuntime, Trace
+from codapact.runtime.cli import CliRuntime, Trace, _mask_params
 from codapact.runtime.credentials import cli_auth
 from codapact.runtime.oauth import MemoryTokenStore
 from codapact.runtime.selftest import Suite
@@ -121,29 +122,56 @@ def test_environment_lists_browser_settings() -> None:
 # ---------------------------------------------------------------- doctor hints
 
 
-def test_hints_point_at_fields_and_the_browser_sign_in_not_the_plugin_variable() -> None:
-    chain = _chain()
-    assert chain.hint(ACCOUNT) == (
-        "set TRIPS_ACCOUNT_EMAIL, TRIPS_ACCOUNT_PASSWORD or run trips auth login --scheme account"
-    )
-    assert chain.hint(BROWSER) == (
-        "run trips auth login --scheme browser to sign in with a browser"
-    )
-    assert chain.hint(SIGNED) == "signed is a custom scheme: set TRIPS_AUTH_PLUGIN"
-
-
-def test_with_a_plugin_unserved_custom_schemes_point_at_its_docs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _plugin(monkeypatch: pytest.MonkeyPatch) -> str:
     import sys
     import types
 
     module = types.ModuleType("trips_plugin")
     setattr(module, "factory", lambda context: {})  # noqa: B010
     monkeypatch.setitem(sys.modules, "trips_plugin", module)
-    chain = _chain("trips_plugin:factory")
+    return "trips_plugin:factory"
+
+
+def test_hints_point_at_fields_and_the_browser_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    chain = _chain(_plugin(monkeypatch))
+    assert chain.hint(ACCOUNT) == (
+        "set TRIPS_ACCOUNT_EMAIL, TRIPS_ACCOUNT_PASSWORD or run trips auth login --scheme account"
+    )
+    assert chain.hint(BROWSER) == (
+        "run trips auth login --scheme browser to sign in with a browser"
+    )
     assert chain.hint(SIGNED) == "signed is a custom scheme: see the auth plugin's documentation"
-    assert "AUTH_PLUGIN" not in chain.hint(ACCOUNT)
+
+
+def test_without_a_plugin_custom_schemes_still_need_one() -> None:
+    chain = _chain()
+    # fields are inputs for a plugin: without one, neither they nor auth login sign in
+    assert chain.hint(ACCOUNT) == (
+        "account is a custom scheme: set TRIPS_AUTH_PLUGIN "
+        "(it reads TRIPS_ACCOUNT_EMAIL, TRIPS_ACCOUNT_PASSWORD)"
+    )
+    assert chain.hint(SIGNED) == "signed is a custom scheme: set TRIPS_AUTH_PLUGIN"
+    assert chain.hint(BROWSER) == (
+        "run trips auth login --scheme browser to sign in with a browser"
+    )
+
+
+def test_fields_win_over_browser_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    both = {"account": {"fields": {"email": {}}, "browser": SIGN_IN}}
+    chain = cli_auth(
+        API,
+        program="trips",
+        prefix="TRIPS",
+        environ={},
+        store=MemoryTokenStore(),
+        http=FakeTransport(lambda r: json_response(200, {})),
+        plugin=_plugin(monkeypatch),
+        configured=both,
+    )
+    assert chain.hint(ACCOUNT) == "set TRIPS_ACCOUNT_EMAIL or run trips auth login --scheme account"
+    runtime = CliRuntime("trips", "TRIPS", environ={}, auth_config=both)
+    account = next(s for s in runtime._auth_summary(API)["schemes"] if s["scheme"] == "account")
+    assert "sign_in" not in account and account["login"] == "trips auth login --scheme account"
 
 
 # ---------------------------------------------------------------- generated help
@@ -201,53 +229,58 @@ def test_the_cli_target_passes_declared_fields_to_the_suite() -> None:
 # ---------------------------------------------------------------- traces
 
 
-def _key(kind: Any) -> Api:
-    get = Operation(
-        "get_trip",
-        OperationKind.QUERY,
-        (Param("key", kind), Param("view", Primitive(ScalarKind.STRING), required=False)),
-        None,
+def _trips(kind: Any, cursor: Any = None) -> Api:
+    """``get_trip`` reads ``/trips/{key}/days?view=&cursor=``; key and cursor may be secret."""
+    params = (
+        Param("key", kind),
+        Param("view", Primitive(ScalarKind.STRING), required=False),
+        Param("cursor", cursor or Primitive(ScalarKind.STRING), required=False),
     )
-    return Api("Trips", "1", (get,))
+    binding = HttpBinding(
+        "GET",
+        "/trips/{trip-key}/days",
+        (
+            HttpParam("key", ParamLocation.PATH, "trip-key"),
+            HttpParam("view", ParamLocation.QUERY, "view"),
+            HttpParam("cursor", ParamLocation.QUERY, "cursor"),
+        ),
+        (),
+    )
+    get = Operation("get_trip", OperationKind.QUERY, params, None, bindings=(binding,))
+    secret = Alias("Secret", Primitive(ScalarKind.STRING, "password"))
+    return Api("Trips", "1", (get,), types=(secret,))
 
 
-@pytest.mark.parametrize(
-    "kind",
-    [
-        Primitive(ScalarKind.STRING, "password"),
-        Nullable(Primitive(ScalarKind.STRING, "password")),
-    ],
-)
+SECRET = Primitive(ScalarKind.STRING, "password")
+
+
+@pytest.mark.parametrize("kind", [SECRET, Nullable(SECRET), Ref("Secret")])
 def test_traces_hide_parameters_marked_format_password(kind: Any) -> None:
-    api = _key(kind)
-    runtime = CliRuntime("trips", "TRIPS", environ={}, model=lambda: api)
-    args = argparse.Namespace(
-        meta={"operation": "get_trip"},
-        flags={"key": "--key", "view": "--view"},
-        p_key="EDITKEY123",
-        p_view="full",
-    )
-    secrets = runtime._sensitive_arguments(args)
-    assert secrets == ("EDITKEY123",)
+    api = _trips(kind, cursor=kind)
+    sensitive = CliRuntime("trips", "TRIPS", environ={}, model=lambda: api)._sensitive_params()
+    assert sensitive == {"get_trip": frozenset({"key", "cursor"})}
     stream = io.StringIO()
-    trace = Trace(stream, secrets)
-    request = HttpRequest("GET", "https://trips.test/api/tripPlans/EDITKEY123?view=full")
-    trace(request, CallContext(api.operations[0]), lambda r: HttpResponse(200, {}, b"{}"))
-    assert "/tripPlans/***?view=full" in stream.getvalue()
-
-
-def test_sensitive_arguments_need_a_known_operation_and_a_value() -> None:
-    api = _key(Primitive(ScalarKind.STRING, "password"))
-    runtime = CliRuntime("trips", "TRIPS", environ={}, model=lambda: api)
-    flags = {"key": "--key"}
-    for args in (
-        argparse.Namespace(),
-        argparse.Namespace(meta={"operation": "other"}, flags=flags),
-        argparse.Namespace(meta={"operation": "get_trip"}, flags=flags, p_key=None),
+    trace = Trace(stream, (), sensitive)
+    context = CallContext(api.operations[0])
+    for url in (  # every page: the cursor changes per request
+        "https://trips.test/api/trips/EDITKEY/days?view=full&cursor=c1",
+        "https://trips.test/api/trips/EDITKEY/days?cursor=c%202&view=full",
     ):
-        assert runtime._sensitive_arguments(args) == ()
-    no_model = CliRuntime("trips", "TRIPS", environ={})
-    args = argparse.Namespace(meta={"operation": "get_trip"}, flags=flags, p_key="k")
-    assert no_model._sensitive_arguments(args) == ()
-    plain = _key(Primitive(ScalarKind.STRING))
-    assert CliRuntime("t", "T", environ={}, model=lambda: plain)._sensitive_arguments(args) == ()
+        trace(HttpRequest("GET", url), context, lambda r: HttpResponse(200, {}, b"{}"))
+    lines = stream.getvalue().splitlines()
+    assert lines[0] == "> GET https://trips.test/api/trips/***/days?view=full&cursor=***"
+    assert lines[2] == "> GET https://trips.test/api/trips/***/days?cursor=***&view=full"
+
+
+def test_masking_leaves_other_requests_alone() -> None:
+    api = _trips(SECRET)
+    operation = api.operations[0]
+    sensitive = {"get_trip": frozenset({"key"})}
+    other = "https://trips.test/elsewhere/x?view=1"  # the template does not match
+    assert _mask_params(other, operation, sensitive) == other
+    empty = "https://trips.test/trips//days?cursor="
+    assert _mask_params(empty, operation, {"get_trip": frozenset({"key", "cursor"})}) == empty
+    assert _mask_params("https://t/trips/k/days", operation, {}) == "https://t/trips/k/days"
+    unbound = Operation("x", OperationKind.QUERY, (), None)
+    assert _mask_params("https://t/x", unbound, {"x": frozenset({"k"})}) == "https://t/x"
+    assert CliRuntime("trips", "TRIPS", environ={})._sensitive_params() == {}
