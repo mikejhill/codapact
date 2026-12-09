@@ -99,9 +99,8 @@ def test_refinements_keep_the_tighter_bound_and_follow_aliases() -> None:
         t.ScalarKind.INTEGER, None, t.Constraints(minimum=2, maximum=10)
     )
     assert got["tags"] == t.ListOf(t.Primitive(string), t.Constraints(min_items=1, max_items=5))
-    assert got["maybe"] == t.Nullable(
-        t.Primitive(string, "x", t.Constraints(min_length=1, max_length=64))
-    )
+    # the reference admits no null, so ``type: [string, null]`` cannot add one
+    assert got["maybe"] == t.Primitive(string, "x", t.Constraints(min_length=1, max_length=64))
 
 
 def test_object_keywords_next_to_a_ref_merge_like_all_of() -> None:
@@ -138,14 +137,7 @@ def test_object_keywords_next_to_a_ref_merge_like_all_of() -> None:
                 "Base": {"type": "object", "properties": {"id": {"type": "string"}}},
                 "Holder": holder(k={"$ref": "#/components/schemas/Base", "format": "password"}),
             },
-            "non-scalar",
-        ),
-        (
-            {
-                "Key": {"type": ["string", "null"]},
-                "Holder": holder(k={"$ref": "#/components/schemas/Key", "format": "password"}),
-            },
-            "nullable scalar",
+            "cannot narrow",
         ),
         (
             {
@@ -183,7 +175,8 @@ def test_percent_encoded_references_resolve() -> None:
 def test_lenient_mode_degrades_unholdable_siblings_to_any() -> None:
     schemas = {"Key": KEY, "Holder": holder(k={"$ref": "#/components/schemas/Key", "enum": ["a"]})}
     api, diagnostics = translate(v31(get(), schemas), strict=False)
-    assert fields_of_api(api) == {"k": t.Primitive(t.ScalarKind.ANY)}
+    # the reference is kept (not any), so what it carries, such as a secret marker, survives
+    assert fields_of_api(api) == {"k": t.Ref("Key")}
     assert any(d.code == "openapi.degraded" for d in diagnostics)
 
 
@@ -211,3 +204,291 @@ def test_object_keywords_alone_each_merge() -> None:
         assert isinstance(record, t.Record)
         shapes[name] = {f.wire: f.required for f in record.fields}
     assert shapes == {"needs": {"id": True}, "adds": {"id": False, "n": False}}
+
+
+# ------------------------------------------------- Codex review of PR 119, one test each
+
+SECRET = {"type": "string", "format": "password"}
+
+
+def secret_param(sibling: dict[str, Any], schemas: dict[str, Any], **options: object):
+    param = {"name": "key", "in": "path", "required": True, "schema": sibling}
+    paths = {"/trips/{key}": {"get": {**get()["/x"]["get"], "parameters": [param]}}}
+    api, diagnostics = translate(v31(paths, schemas), **options)
+    (operation,) = api.operations
+    return api, operation, diagnostics
+
+
+def test_a_sibling_format_never_replaces_password() -> None:
+    sibling = {"$ref": "#/components/schemas/Secret", "format": "uuid"}
+    api, operation, _ = secret_param(sibling, {"Secret": SECRET})
+    assert operation.params[0].type == t.Primitive(t.ScalarKind.STRING, "password")
+    assert operation_has_secret(api, operation)
+
+
+def test_lenient_unsupported_siblings_keep_the_secret_reference() -> None:
+    sibling = {"$ref": "#/components/schemas/Secret", "enum": ["a"], "minLength": 2}
+    api, operation, diagnostics = secret_param(sibling, {"Secret": SECRET}, strict=False)
+    assert operation_has_secret(api, operation)
+    assert any(d.code == "openapi.degraded" for d in diagnostics)
+
+
+def test_alias_cycles_are_reported_not_followed_forever() -> None:
+    schemas = {
+        "A": {"$ref": "#/components/schemas/B"},
+        "B": {"$ref": "#/components/schemas/A"},
+        "Holder": holder(k={"$ref": "#/components/schemas/A", "minLength": 1}),
+    }
+    result = openapi(v31(get(), schemas))
+    assert result.diagnostics.has_errors
+    api, diagnostics = translate(v31(get(), schemas), strict=False)
+    assert fields_of_api(api) == {"k": t.Ref("A")}
+    assert any("circular" in str(d) for d in diagnostics)
+
+
+def test_sibling_types_intersect_with_the_reference() -> None:
+    schemas = {
+        "Num": {"type": "number"},
+        "Free": {},
+        "Holder": holder(
+            whole={"$ref": "#/components/schemas/Num", "type": "integer"},
+            same={"$ref": "#/components/schemas/Num", "type": "number"},
+            text={"$ref": "#/components/schemas/Free", "type": "string", "format": "password"},
+        ),
+    }
+    got = fields_of(v31(get(), schemas))
+    assert got["whole"] == t.Primitive(t.ScalarKind.INTEGER)
+    assert got["same"] == t.Ref("Num")  # nothing narrowed: the name is kept
+    assert got["text"] == t.Primitive(t.ScalarKind.STRING, "password")
+    clash = {
+        "Num": {"type": "number"},
+        "Holder": holder(k={"$ref": "#/components/schemas/Num", "type": "string"}),
+    }
+    assert openapi(v31(get(), clash)).diagnostics.has_errors
+
+
+def test_object_refinements_keep_extra_key_rules() -> None:
+    closed = {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    typed = {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "additionalProperties": {"type": "integer"},
+    }
+    schemas = {
+        "Closed": closed,
+        "Typed": typed,
+        "Open": {"type": "object", "properties": {"id": {"type": "string"}}},
+        "Holder": holder(
+            closed={"$ref": "#/components/schemas/Closed", "required": ["id"]},
+            typed={"$ref": "#/components/schemas/Typed", "required": ["id"]},
+            shut={"$ref": "#/components/schemas/Open", "additionalProperties": False},
+            ints={"$ref": "#/components/schemas/Open", "additionalProperties": {"type": "integer"}},
+        ),
+    }
+    api, _ = translate(v31(get(), schemas))
+    records = {}
+    for name, expr in fields_of_api(api).items():
+        assert isinstance(expr, t.Ref)
+        record = api.type(expr.name)
+        assert isinstance(record, t.Record)
+        records[name] = (record.closed, record.additional)
+    integer = t.Primitive(t.ScalarKind.INTEGER)
+    assert records == {
+        "closed": (True, None),
+        "typed": (False, integer),
+        "shut": (True, None),
+        "ints": (False, integer),
+    }
+
+
+def test_redeclared_properties_keep_requiredness_and_report_conflicts() -> None:
+    base = {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}
+    same = {"$ref": "#/components/schemas/Base", "properties": {"id": {"type": "string"}}}
+    api, _ = translate(v31(get(), {"Base": base, "Holder": holder(k=same)}))
+    (expr,) = fields_of_api(api).values()
+    assert isinstance(expr, t.Ref)
+    record = api.type(expr.name)
+    assert isinstance(record, t.Record)
+    assert [(f.wire, f.required) for f in record.fields] == [("id", True)]
+    other = {"$ref": "#/components/schemas/Base", "properties": {"id": {"type": "integer"}}}
+    result = openapi(v31(get(), {"Base": base, "Holder": holder(k=other)}))
+    assert any("redeclared" in str(d) for d in result.diagnostics)
+
+
+@pytest.mark.parametrize(
+    ("schemas", "message"),
+    [
+        (
+            {
+                "Closed": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+                "Holder": holder(
+                    k={"$ref": "#/components/schemas/Closed", "properties": {"b": {}}}
+                ),
+            },
+            "closed record",
+        ),
+        (
+            {
+                "Base": {"type": "object", "properties": {"a": {"type": "string"}}},
+                "Holder": holder(k={"$ref": "#/components/schemas/Base", "required": ["zz"]}),
+            },
+            "names no property",
+        ),
+        (
+            {
+                "Typed": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "additionalProperties": {"type": "string"},
+                },
+                "Holder": holder(
+                    k={
+                        "$ref": "#/components/schemas/Typed",
+                        "additionalProperties": {"type": "integer"},
+                    }
+                ),
+            },
+            "additionalProperties differs",
+        ),
+        (
+            {
+                "Key": KEY,
+                "Holder": holder(k={"$ref": "#/components/schemas/Key", "required": ["a"]}),
+            },
+            "not a record",
+        ),
+        (
+            {
+                "Base": {"type": "object", "properties": {"a": {"type": "string"}}},
+                "Holder": holder(
+                    k={"$ref": "#/components/schemas/Base", "type": "string", "required": ["a"]}
+                ),
+            },
+            "object keywords next to $ref with type",
+        ),
+    ],
+)
+def test_object_refinements_the_model_cannot_hold(schemas: dict[str, Any], message: str) -> None:
+    result = openapi(v31(get(), schemas))
+    assert any(message in str(d) for d in result.diagnostics), [str(d) for d in result.diagnostics]
+
+
+def test_vendor_extensions_next_to_a_ref_are_ignored() -> None:
+    k = {"$ref": "#/components/schemas/Key", "x-internal": True}
+    assert fields_of(v31(get(), {"Key": KEY, "Holder": holder(k=k)})) == {"k": t.Ref("Key")}
+
+
+def test_nullable_scalars_can_be_refined() -> None:
+    sibling = {"$ref": "#/components/schemas/Maybe", "format": "password"}
+    api, operation, _ = secret_param(sibling, {"Maybe": {"type": ["string", "null"]}})
+    assert operation.params[0].type == t.Nullable(t.Primitive(t.ScalarKind.STRING, "password"))
+    assert operation_has_secret(api, operation)
+    # a nullable alias reached through a plain pointer keeps null only if the sibling allows it
+    schemas = {
+        "Wrap": holder(v={"type": ["string", "null"]}),
+        "Holder": holder(
+            kept={"$ref": "#/components/schemas/Wrap/properties/v", "maxLength": 3},
+            dropped={
+                "$ref": "#/components/schemas/Wrap/properties/v",
+                "type": "string",
+                "maxLength": 3,
+            },
+        ),
+    }
+    got = fields_of(v31(get(), schemas))
+    short = t.Primitive(t.ScalarKind.STRING, None, t.Constraints(max_length=3))
+    assert got == {"kept": t.Nullable(short), "dropped": short}
+
+
+def test_selected_operations_still_report_their_broken_components() -> None:
+    schemas = {"Broken": {"type": "object", "not": {}}}
+    param = {
+        "name": "q",
+        "in": "query",
+        "schema": {"$ref": "#/components/schemas/Broken", "minLength": 1},
+    }
+    paths = {"/x": {"get": {**get()["/x"]["get"], "parameters": [param]}}}
+    result = openapi(v31(paths, schemas), select=["op"])
+    assert result.diagnostics.has_errors
+    assert not any(d.code == "model.outside-selection" for d in result.diagnostics)
+
+
+def test_lenient_mode_keeps_one_of_two_patterns() -> None:
+    schemas = {
+        "Key": {"type": "string", "pattern": "^a"},
+        "Holder": holder(k={"$ref": "#/components/schemas/Key", "pattern": "z$"}),
+    }
+    api, diagnostics = translate(v31(get(), schemas), strict=False)
+    assert fields_of_api(api) == {
+        "k": t.Primitive(t.ScalarKind.STRING, None, t.Constraints(pattern="^a"))
+    }
+    assert any("patterns" in str(d) for d in diagnostics)
+
+
+def test_percent_encoded_slashes_are_pointer_separators() -> None:
+    schemas = {
+        "Wrap": holder(id={"type": "boolean"}),
+        "Holder": holder(k={"$ref": "#/components/schemas/Wrap%2Fproperties%2Fid"}),
+    }
+    assert fields_of(v31(get(), schemas)) == {"k": t.Primitive(t.ScalarKind.BOOLEAN)}
+
+
+def test_remaining_reference_shapes() -> None:
+    schemas = {
+        # Holder comes first, so the components it refines are defined on demand
+        "Holder": holder(
+            early={"$ref": "#/components/schemas/Late", "maxLength": 2},
+            tags={"$ref": "#/components/schemas/Tags", "type": "array"},
+            obj={"$ref": "#/components/schemas/Base", "type": "object"},
+        ),
+        "Late": {"type": "string"},
+        "Tags": {"type": "array", "items": {"type": "string"}},
+        "Base": {"type": "object", "properties": {"a": {"type": "string"}}},
+    }
+    got = fields_of(v31(get(), schemas))
+    assert got == {
+        "early": t.Primitive(t.ScalarKind.STRING, None, t.Constraints(max_length=2)),
+        "tags": t.Ref("Tags"),
+        "obj": t.Ref("Base"),
+    }
+
+
+@pytest.mark.parametrize(
+    "sibling",
+    [
+        {"$ref": "#/components/schemas/Num", "type": "string"},  # no common type
+        {"$ref": "#/components/schemas/Color", "format": "password"},  # an enum
+        {"$ref": "#/components/schemas/Broken", "required": ["a"]},  # degraded component
+        {"$ref": "#/components/schemas/Bag", "required": ["a"]},  # a map, not a record
+        {"$ref": "#/components/schemas/Num", "type": "object"},  # a number is no object
+        {"$ref": "#/components/schemas/Holder", "maxLength": 1},  # still being defined
+    ],
+)
+def test_lenient_refinements_that_cannot_apply_keep_the_reference(sibling: dict[str, Any]) -> None:
+    schemas = {
+        "Num": {"type": "number"},
+        "Color": {"type": "string", "enum": ["red", "blue"]},
+        "Broken": {"type": "object", "not": {}},
+        "Bag": {"type": "object", "additionalProperties": {"type": "string"}},
+        "Holder": holder(k=sibling),
+    }
+    api, _ = translate(v31(get(), schemas), strict=False)
+    target = sibling["$ref"].rsplit("/", 1)[-1]
+    assert fields_of_api(api) == {"k": t.Ref(target)}
+
+
+def test_all_of_over_an_alias_cycle_is_unsupported() -> None:
+    schemas = {
+        "A": {"$ref": "#/components/schemas/B"},
+        "B": {"$ref": "#/components/schemas/A"},
+        "C": {"allOf": [{"$ref": "#/components/schemas/A"}, {"type": "object"}]},
+    }
+    assert openapi(v31(get(), schemas)).diagnostics.has_errors
