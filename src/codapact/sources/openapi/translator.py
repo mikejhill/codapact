@@ -121,7 +121,6 @@ class _Translator:
         self.nullable_components: set[str] = set()
         self.pending: set[str] = set()
         self.v31 = False
-        self.degraded: set[str] = set()  # components that fell back to any
 
     # ----------------------------------------------------------------- utilities
     def unsupported(self, message: str, where: str) -> None:
@@ -132,12 +131,14 @@ class _Translator:
         raise Unsupported(message)
 
     def pointer(self, ref: str, where: str) -> Any:
-        if not ref.startswith("#/"):
+        fragment = _fragment(ref)
+        if fragment is None:
             self.unsupported("external references are not supported", where)
+            raise AssertionError  # pragma: no cover - unsupported always raises
+        if fragment and not fragment.startswith("/"):
+            raise ContractError(f"{where}: unresolved reference {ref!r}")
         node: Any = self.doc
-        # A $ref is a URI: its fragment is percent-encoded before JSON Pointer escapes
-        # apply (RFC 6901 section 6).
-        for token in urllib.parse.unquote(ref[2:]).split("/"):
+        for token in fragment[1:].split("/") if fragment else []:
             token = token.replace("~1", "/").replace("~0", "~")
             if isinstance(node, dict) and token in node:
                 node = node[token]
@@ -214,7 +215,6 @@ class _Translator:
             try:
                 self.define(name, schema, f"components.schemas.{raw}")
             except Unsupported:
-                self.degraded.add(name)
                 self.add(t.Alias(name, t.Primitive(t.ScalarKind.ANY)))
             if self.keep is not None:
                 # Held back until we know whether a selected operation uses the schema.
@@ -693,15 +693,14 @@ class _Translator:
 
     def reference(self, schema: dict[str, Any], hint: str, where: str) -> t.TypeExpr:
         ref = schema["$ref"]
-        prefix = "#/components/schemas/"
-        # Percent-decoding comes first (RFC 6901 section 6): ``%2F`` is a separator.
-        decoded = urllib.parse.unquote(ref) if isinstance(ref, str) else ref
+        prefix = "/components/schemas/"
+        fragment = _fragment(ref)
         if (
-            isinstance(decoded, str)
-            and decoded.startswith(prefix)
-            and "/" not in decoded[len(prefix) :]
+            fragment is not None
+            and fragment.startswith(prefix)
+            and "/" not in fragment[len(prefix) :]
         ):
-            raw = decoded[len(prefix) :].replace("~1", "/").replace("~0", "~")
+            raw = fragment[len(prefix) :].replace("~1", "/").replace("~0", "~")
             if raw not in self.component_names:
                 raise ContractError(f"{where}: unresolved reference {ref!r}")
             target: t.TypeExpr = t.Ref(self.component_names[raw])
@@ -729,187 +728,100 @@ class _Translator:
             )
         return target
 
-    def degrade(self, message: str, where: str) -> None:
-        """Strict: fail the schema. Lenient: warn, and the caller carries on without it.
-
-        Lenient callers keep the referenced type rather than falling back to any, so
-        what that type carries (a ``format: password`` marker above all) survives.
-        """
-        if self.strict:
-            self.unsupported(message, where)
-        self.diagnostics.warning("openapi.degraded", message, where)
-
     def refined(
         self, schema: dict[str, Any], target: t.TypeExpr, siblings: set[str], hint: str, where: str
     ) -> t.TypeExpr:
         """Apply OpenAPI 3.1 keywords written next to ``$ref`` (JSON Schema 2020-12).
 
-        A value must match the reference and its siblings, so the result is their
-        intersection: scalar refinements give an inline copy of the referenced scalar with
-        the tighter bounds; object keywords give a record that keeps the referenced
-        record's fields, requirements and extra-key rules. ``nullable: true`` (3.0 style)
-        still adds null; a ``type`` list admits null only if the reference does too.
+        A value must match the reference and its siblings. When the reference leads to
+        a plain scalar, the siblings' ``type``, ``format`` and bounds narrow an inline
+        copy of it (``format: password`` from either side is kept, so masking survives).
+        Anything else is reported as a warning and the reference is kept as it is: never
+        an error, never a fallback to any, and never a synthetic named type.
         """
-        self.check_keywords({k: v for k, v in schema.items() if k != "$ref"}, where)
-        raw_type = schema.get("type")
-        types = raw_type if isinstance(raw_type, list) else [raw_type] if raw_type else []
-        concrete = {str(x) for x in types if x != "null"}
-        admits_null = not types or "null" in types
-        nullable = (isinstance(target, t.Nullable) and admits_null) or schema.get(
-            "nullable"
-        ) is True
-        base = target.inner if isinstance(target, t.Nullable) else target
-        if extra := siblings - _OBJECT_SIBLINGS - _SCALAR_SIBLINGS - {"nullable", "type"}:
-            self.degrade(f"keywords {sorted(extra)} next to $ref", where)
-        if siblings & _OBJECT_SIBLINGS:
-            if concrete and "object" not in concrete:
-                self.degrade(f"object keywords next to $ref with type {sorted(concrete)}", where)
+        result = t.Nullable(target) if schema.get("nullable") is True else target
+        if isinstance(result, t.Nullable) and isinstance(result.inner, t.Nullable):
+            result = result.inner
+        raw = self.raw_target(schema["$ref"])
+        base = raw if raw is not None and _plain_scalar(raw) else None
+        applicable = {
+            k
+            for k in siblings & (_SCALAR_SIBLINGS | {"type"})
+            if raw is None or not _restates(raw, schema, k)
+        }
+        skipped = siblings - (_SCALAR_SIBLINGS | {"type", "nullable"})
+        if base is not None:
+            skipped -= _NO_OP_ON_SCALARS  # object/array keywords say nothing about a scalar
+        if applicable:
+            narrowed = None if base is None else self.narrowed(base, schema, hint, where)
+            if narrowed is None:
+                skipped |= applicable
             else:
-                base = self.merged_record(base, schema, hint, where)
-        elif concrete or siblings & _SCALAR_SIBLINGS:
-            base = self.narrowed(base, schema, concrete, where)
-        return t.Nullable(base) if nullable and not isinstance(base, t.Nullable) else base
+                result = narrowed
+        if skipped:
+            self.diagnostics.warning(
+                "openapi.ref-siblings-ignored",
+                f"keywords next to $ref that codapact cannot apply: {sorted(skipped)}",
+                where,
+            )
+        return result
 
-    def alias_target(self, expr: t.TypeExpr, where: str) -> t.TypeExpr | None:
-        """Follow named aliases to the type they stand for (defining components on demand).
-
-        ``None`` when the chain passes a component that could not be translated, so the
-        caller keeps the reference (and with it the component's diagnostics).
-        """
+    def raw_target(self, ref: Any) -> dict[str, Any] | None:
+        """The schema a chain of plain ``$ref``s leads to (``None``: a cycle or refined)."""
         seen: set[str] = set()
-        while isinstance(expr, t.Ref):
-            if expr.name in seen:
-                self.degrade(f"circular schema aliases through {expr.name!r}", where)
+        node: Any = {"$ref": ref}
+        while isinstance(node, dict) and "$ref" in node:
+            ref = node["$ref"]
+            extra = {k for k in node if k != "$ref" and not k.startswith("x-")}
+            if (seen and extra - SCHEMA_KEYS_IGNORED) or ref in seen:
                 return None
-            seen.add(expr.name)
-            if expr.name in self.degraded:
+            if _fragment(ref) is None:
                 return None
-            definition = self.definitions.get(expr.name)
-            if definition is None:
-                raw = next((k for k, v in self.component_names.items() if v == expr.name), None)
-                if raw is None or expr.name in self.pending:
-                    return expr
-                self.define(expr.name, self.doc["components"]["schemas"][raw], raw)
-                definition = self.definitions[expr.name]
-            if not isinstance(definition, t.Alias):
-                return expr
-            expr = definition.target
-        return expr
+            seen.add(ref)
+            try:
+                node = self.pointer(ref, "")
+            except ContractError:  # pragma: no cover - the reference already resolved
+                return None
+        if node is True:
+            return {}
+        return node if isinstance(node, dict) else None
 
     def narrowed(
-        self, expr: t.TypeExpr, schema: dict[str, Any], concrete: set[str], where: str
-    ) -> t.TypeExpr:
-        """``expr`` (a scalar or list, maybe by name) with ``schema``'s refinements added."""
-        resolved = self.alias_target(expr, where)
-        if resolved is None:
-            return expr
-        inner_null = isinstance(resolved, t.Nullable)
-        if isinstance(resolved, t.Nullable):
-            resolved = resolved.inner
-        keep_null = inner_null and (not concrete or "null" in (schema.get("type") or []))
-        narrowed = self.narrowed_value(resolved, schema, concrete, where)
-        if narrowed is None:
-            return expr
-        if narrowed is resolved and keep_null == inner_null:
-            return expr  # nothing changed: keep the name
-        return t.Nullable(narrowed) if keep_null else narrowed
-
-    def narrowed_value(
-        self, resolved: t.TypeExpr, schema: dict[str, Any], concrete: set[str], where: str
+        self, base: dict[str, Any], schema: dict[str, Any], hint: str, where: str
     ) -> t.TypeExpr | None:
-        refines = set(schema) & _SCALAR_SIBLINGS
-        if isinstance(resolved, t.Primitive):
-            scalar = resolved.scalar
-            if concrete:
-                kind = _intersect_scalar(scalar, concrete)
-                if kind is None:
-                    self.degrade(f"type {sorted(concrete)} next to $ref to a {scalar.value}", where)
-                    return None
-                if kind is not scalar:
-                    resolved = t.Primitive(kind, resolved.format, resolved.constraints)
-                    scalar = kind
-            if not refines:
-                return resolved
-            fmt = _format(resolved.format, schema.get("format"))
-            if scalar in _STRING_SCALARS:
-                scalar = _STRING_FORMATS.get(fmt, t.ScalarKind.STRING)
-            constraints = self.tighter(resolved.constraints, _constraints(schema), where)
-            return t.Primitive(scalar, fmt, constraints)
-        if isinstance(resolved, t.ListOf) and not concrete - {"array"} and "format" not in schema:
-            if not refines:
-                return resolved
-            constraints = self.tighter(resolved.constraints, _constraints(schema), where)
-            return t.ListOf(resolved.item, constraints)
-        if concrete and not refines and concrete == {"object"}:
-            if self.resolve_record(resolved) is not None:
-                return resolved
-        self.degrade("type, format or bounds next to $ref to a schema they cannot narrow", where)
-        return None
-
-    def tighter(self, base: t.Constraints, extra: t.Constraints, where: str) -> t.Constraints:
-        """Both sets of refinements hold: keep the tighter bound of each pair."""
-
-        def pick(a: Any, b: Any, choose: Callable[[Any, Any], Any]) -> Any:
-            return b if a is None else a if b is None else choose(a, b)
-
-        pattern = base.pattern or extra.pattern
-        if base.pattern and extra.pattern and base.pattern != extra.pattern:
-            self.degrade("two different patterns apply next to $ref; only one is kept", where)
-            pattern = base.pattern
-        return t.Constraints(
-            minimum=pick(base.minimum, extra.minimum, max),
-            maximum=pick(base.maximum, extra.maximum, min),
-            min_length=pick(base.min_length, extra.min_length, max),
-            max_length=pick(base.max_length, extra.max_length, min),
-            pattern=pattern,
-            min_items=pick(base.min_items, extra.min_items, max),
-            max_items=pick(base.max_items, extra.max_items, min),
-        )
-
-    def merged_record(
-        self, base: t.TypeExpr, schema: dict[str, Any], hint: str, where: str
-    ) -> t.TypeExpr:
-        """The referenced record narrowed by object keywords written next to ``$ref``."""
-        if self.alias_target(base, where) is None:
-            return base
-        record = self.resolve_record(base)
-        if record is None or record.name == "_":
-            self.degrade("object keywords next to $ref to a schema that is not a record", where)
-            return base
-        fields = {f.wire: f for f in record.fields}
-        own = schema.get("properties") or {}
-        name = self.unique_name(hint)
-        for f in self.fields({"properties": own}, name, where):
-            existing = fields.get(f.wire)
-            if existing is None and record.closed:
-                self.degrade(f"{f.wire!r} is not allowed by the referenced closed record", where)
-            elif existing is None:
-                fields[f.wire] = f
-            elif existing.type != f.type:
-                self.degrade(f"property {f.wire!r} is redeclared with another type", where)
-        for wire in schema.get("required") or []:
-            if wire not in fields:
-                self.degrade(f"required {wire!r} names no property of the record", where)
-            else:
-                fields[wire] = dataclasses.replace(fields[wire], required=True)
-        additional, closed = record.additional, record.closed
-        extra_rule = schema.get("additionalProperties", True)
-        if extra_rule is False:
-            additional, closed = None, True
-        elif isinstance(extra_rule, dict) and extra_rule and not closed:
-            rule = self.expr(extra_rule, name + "Value", f"{where}.additionalProperties")
-            if additional is not None and additional != rule:
-                self.degrade("additionalProperties differs from the referenced record's", where)
-            else:
-                additional = rule
-        taken: set[str] = set()
-        merged = []
-        for wire, f in fields.items():
-            unique = self.distinct(f.name, taken, f"{where}.properties.{wire}")
-            merged.append(
-                f if unique == f.name else dataclasses.replace(f, name=unique, wire_name=wire)
+        """The intersection of a plain scalar ``base`` and ``schema``'s siblings."""
+        types = _intersect_types(_types_of(base), _types_of(schema, legacy_null=False))
+        if schema.get("nullable") is True and types is not None:
+            types |= {"null"}  # 3.0-style nullable next to $ref has always added null
+        if types is not None and len(types - {"null"}) != 1:
+            return None  # never, null only, or a union: nothing plain to narrow
+        merged = {k: v for k, v in base.items() if k in _SCALAR_SIBLINGS}
+        mine, theirs = _constraints(base), _constraints(schema)
+        if mine.pattern and theirs.pattern and mine.pattern != theirs.pattern:
+            self.diagnostics.warning(
+                "openapi.ref-siblings-ignored",
+                "two different patterns apply next to $ref; codapact keeps the referenced one",
+                where,
             )
-        return self.add(t.Record(name, tuple(merged), record.docs, additional, closed))
+        tight = _tighter(mine, theirs)
+        for key, value in (
+            ("minimum", tight.minimum),
+            ("maximum", tight.maximum),
+            ("minLength", tight.min_length),
+            ("maxLength", tight.max_length),
+            ("pattern", tight.pattern),
+        ):
+            if value is not None:
+                merged[key] = value
+        formats = [f for f in (schema.get("format"), base.get("format")) if isinstance(f, str)]
+        plain = [f for f in formats if f != PASSWORD]
+        merged.pop("format", None)
+        if plain:
+            merged["format"] = plain[0]
+        if types is not None:
+            merged["type"] = sorted(types)
+        expr = self.structural(merged, hint, where, named=False)
+        return _marked(expr) if PASSWORD in formats else expr
 
     def shape(
         self, schema: dict[str, Any], concrete: list[str], hint: str, where: str, *, named: bool
@@ -1192,43 +1104,95 @@ _STRING_FORMATS = {
     "date-time": t.ScalarKind.DATETIME,
     "binary": t.ScalarKind.BYTES,
 }
-_STRING_SCALARS = {t.ScalarKind.STRING, *_STRING_FORMATS.values()}
 _SCALAR_SIBLINGS = {"format", "minimum", "maximum", "minLength", "maxLength", "pattern"}
-_SCALAR_SIBLINGS |= {"minItems", "maxItems"}
-_OBJECT_SIBLINGS = {"properties", "required", "additionalProperties"}
 
 
-def _format(base: str | None, sibling: Any) -> str | None:
-    """Both formats annotate the value; a secret marker is never given up."""
-    if PASSWORD in (base, sibling):
-        return PASSWORD
-    return sibling if isinstance(sibling, str) else base
+def _fragment(ref: Any) -> str | None:
+    """The decoded JSON Pointer of a same-document ``$ref`` (``None`` for any other URI).
+
+    Only a literal ``#`` starts the fragment; its contents are percent-decoded once,
+    before JSON Pointer escapes apply (RFC 6901 section 6), so ``%2F`` separates tokens.
+    """
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    return urllib.parse.unquote(ref[1:])
 
 
-_JSON_TYPES = {
-    t.ScalarKind.INTEGER: {"integer", "number"},
-    t.ScalarKind.FLOAT: {"number"},
-    t.ScalarKind.BOOLEAN: {"boolean"},
-    **dict.fromkeys(_STRING_SCALARS, {"string"}),
+_SCALAR_TYPES = {"string", "integer", "number", "boolean", "null"}
+_NO_OP_ON_SCALARS = {
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minProperties",
+    "maxProperties",
 }
-_SCALAR_OF_TYPE = {
-    "string": t.ScalarKind.STRING,
-    "integer": t.ScalarKind.INTEGER,
-    "number": t.ScalarKind.FLOAT,
-    "boolean": t.ScalarKind.BOOLEAN,
-}
 
 
-def _intersect_scalar(scalar: t.ScalarKind, concrete: set[str]) -> t.ScalarKind | None:
-    """The scalar a value of ``scalar`` that also has one of ``concrete`` types has."""
-    if scalar is t.ScalarKind.ANY:
-        kinds = {_SCALAR_OF_TYPE[c] for c in concrete if c in _SCALAR_OF_TYPE}
-        return kinds.pop() if len(kinds) == 1 and len(concrete) == 1 else None
-    if _JSON_TYPES.get(scalar, set()) & concrete:
-        return scalar
-    if scalar is t.ScalarKind.FLOAT and "integer" in concrete:
-        return t.ScalarKind.INTEGER
-    return None
+def _plain_scalar(node: Mapping[str, Any]) -> bool:
+    """Whether ``node`` is a scalar schema narrowing can copy (no enum, union or nesting)."""
+    keys = {k for k in node if not k.startswith("x-")} - SCHEMA_KEYS_IGNORED
+    if keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
+        return False
+    return (_types_of(node) or set()) <= _SCALAR_TYPES
+
+
+def _restates(base: Mapping[str, Any], schema: Mapping[str, Any], key: str) -> bool:
+    """Whether sibling ``key`` adds nothing the referenced ``base`` does not already say."""
+    if key == "type":
+        have = _types_of(base)
+        return (
+            have is not None
+            and _intersect_types(have, _types_of(schema, legacy_null=False)) == have
+        )
+    return key in base and base[key] == schema[key]
+
+
+def _types_of(schema: Mapping[str, Any], *, legacy_null: bool = True) -> set[str] | None:
+    """The JSON types ``schema`` admits; ``None`` admits every type."""
+    raw = schema.get("type")
+    if raw is None:
+        return None
+    types = {str(x) for x in (raw if isinstance(raw, list) else [raw])}
+    if legacy_null and schema.get("nullable") is True:
+        types.add("null")
+    return types
+
+
+def _intersect_types(a: set[str] | None, b: set[str] | None) -> set[str] | None:
+    if a is None or b is None:
+        return b if a is None else a
+    both = a & b
+    if ("integer" in a and "number" in b) or ("number" in a and "integer" in b):
+        both.add("integer")  # every integer is a number
+    return both
+
+
+def _marked(expr: t.TypeExpr) -> t.TypeExpr:
+    """``expr`` with the ``format: password`` marker (the scalar kind is kept)."""
+    if isinstance(expr, t.Nullable):
+        return t.Nullable(_marked(expr.inner))
+    if isinstance(expr, t.Primitive):
+        return t.Primitive(expr.scalar, PASSWORD, expr.constraints)
+    return expr  # pragma: no cover - narrowed() only builds scalars
+
+
+def _tighter(base: t.Constraints, extra: t.Constraints) -> t.Constraints:
+    """Both sets of refinements hold: keep the tighter bound of each pair."""
+
+    def pick(a: Any, b: Any, choose: Callable[[Any, Any], Any]) -> Any:
+        return b if a is None else a if b is None else choose(a, b)
+
+    return t.Constraints(
+        minimum=pick(base.minimum, extra.minimum, max),
+        maximum=pick(base.maximum, extra.maximum, min),
+        min_length=pick(base.min_length, extra.min_length, max),
+        max_length=pick(base.max_length, extra.max_length, min),
+        pattern=base.pattern or extra.pattern,
+    )
 
 
 def _constraints(schema: Mapping[str, Any]) -> t.Constraints:
