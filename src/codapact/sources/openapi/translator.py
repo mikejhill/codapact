@@ -122,6 +122,9 @@ class _Translator:
         self.pending: set[str] = set()
         self.v31 = False
         self.component_errors: dict[str, list[Diagnostic]] = {}
+        self.defining: list[str] = []  # components being translated, innermost last
+        self.depends: dict[str, set[str]] = {}  # component -> components it translated
+        self.secret_checks: list[tuple[t.TypeExpr, str, list[str], bool]] = []
         self.scalar_bases: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
 
     # ----------------------------------------------------------------- utilities
@@ -261,6 +264,7 @@ class _Translator:
             operations.append(operation)
         if not operations:
             self.diagnostics.warning("openapi.empty", "contract declares no supported operations")
+        self.check_secrets()
         api = m.Api(
             name=info["title"],
             version=str(info.get("version", "")),
@@ -279,7 +283,13 @@ class _Translator:
         self, api: m.Api, component_errors: dict[str, list[Diagnostic]], skipped: int
     ) -> None:
         """Report schema problems only for schemas the selected operations reach."""
-        reachable = reachable_types(api)
+        reachable = set(reachable_types(api))
+        pending = list(reachable)
+        while pending:  # what a reachable component copied from (allOf members, ...)
+            for name in self.depends.get(pending.pop(), ()):
+                if name not in reachable:
+                    reachable.add(name)
+                    pending.append(name)
         ignored = 0
         for name, errors in component_errors.items():
             if name in reachable:
@@ -634,11 +644,17 @@ class _Translator:
         """Translate component ``raw``, keeping its errors with it (for ``select``)."""
         name = self.component_names[raw]
         schema = self.doc["components"]["schemas"][raw]
+        if self.defining:
+            # translated on demand for another component, which may copy its fields
+            self.depends.setdefault(self.defining[-1], set()).add(name)
         mark = len(self.diagnostics.items)
+        self.defining.append(name)
         try:
             self.define(name, schema, f"components.schemas.{raw}")
         except Unsupported:
             self.add(t.Alias(name, t.Primitive(t.ScalarKind.ANY)))
+        finally:
+            self.defining.pop()
         if self.keep is not None:
             # Held back until we know whether a selected operation uses the schema.
             added = self.diagnostics.items[mark:]
@@ -762,7 +778,9 @@ class _Translator:
 
         def restated(key: str) -> bool:
             if key == "format" and schema[key] == PASSWORD:
-                return self.masked(schema["$ref"])
+                # a plain scalar target says so itself; for anything else, whether it is
+                # masked is checked on its translation, at the end (check_secrets)
+                return base is None or bool(base.get(_SECRET))
             return final is not None and _restates(final, schema, key)
 
         applicable = {k for k in siblings & (_SCALAR_SIBLINGS | {"type"}) if not restated(k)}
@@ -778,18 +796,59 @@ class _Translator:
         elif narrowed is not None:
             result = narrowed
         if skipped:
-            lost = schema.get("format") == PASSWORD and "format" in skipped
-            lost = lost or any(
-                _mentions_password(schema[k]) for k in skipped if k not in ("format", "type")
+            self.diagnostics.warning(
+                "openapi.ref-siblings-ignored",
+                f"keywords next to $ref that codapact cannot apply: {sorted(skipped)}",
+                where,
             )
-            message = f"keywords next to $ref that codapact cannot apply: {sorted(skipped)}"
-            if lost:
-                message += "; the value is not masked in traces"
-                if self.strict:
-                    self.diagnostics.error("openapi.unsupported", message, where)
-                    return result
-            self.diagnostics.warning("openapi.ref-siblings-ignored", message, where)
+        # A password asked for here must hold on the type the reference became; checked
+        # once every component is translated (see check_secrets).
+        if schema.get("format") == PASSWORD:
+            self.secret_checks.append((result, where, self.defining[-1:], False))
+        elif any(self.mentions_password(schema[k]) for k in skipped - _LITERAL_KEYWORDS):
+            self.secret_checks.append((result, where, self.defining[-1:], True))
         return result
+
+    def mentions_password(self, node: Any) -> bool:
+        """Whether a dropped schema subtree marks anything ``format: password``.
+
+        Local references are followed (once each); literal values are not schemas.
+        """
+        seen: set[str] = set()
+        pending = [node]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, dict):
+                if item.get("format") == PASSWORD:
+                    return True
+                ref = item.get("$ref")
+                if isinstance(ref, str) and ref not in seen and _fragment(ref) is not None:
+                    seen.add(ref)
+                    try:
+                        pending.append(self.pointer(ref, ""))
+                    except (ContractError, Unsupported):
+                        pass
+                pending.extend(v for k, v in item.items() if k not in _LITERAL_KEYWORDS)
+        return False
+
+    def check_secrets(self) -> None:
+        """Report each ``format: password`` next to ``$ref`` that the translation lost."""
+        for expr, where, owner, anywhere in self.secret_checks:
+            if _masks(self.definitions, expr, anywhere=anywhere):
+                continue
+            message = (
+                "format: password next to $ref is not applied; the value is not masked in traces"
+            )
+            if not self.strict:
+                self.diagnostics.warning("openapi.ref-siblings-ignored", message, where)
+                continue
+            error = Diagnostic(Severity.ERROR, "openapi.unsupported", message, where)
+            if owner and self.keep is not None:
+                self.component_errors.setdefault(owner[0], []).append(error)
+            else:
+                self.diagnostics.extend([error])
 
     def direct_target(self, ref: Any) -> dict[str, Any] | None:
         if _fragment(ref) is None:  # pragma: no cover - non-local references stop earlier
@@ -799,39 +858,6 @@ class _Translator:
         except (ContractError, Unsupported):  # pragma: no cover - already resolved
             return None
         return node if isinstance(node, dict) else None
-
-    def masked(self, ref: Any) -> bool:
-        """Whether the schema ``ref`` leads to is translated as a password scalar.
-
-        Read from the contract, not from translations, so neither the order of
-        ``components.schemas`` nor a component still being translated changes it. Plain
-        aliases and single-member ``allOf`` wrappers are followed; a ``format: password``
-        on the way counts (a refinement that cannot apply it is reported where it is).
-        """
-        seen: set[str] = set()
-        node: Any = {"$ref": ref}
-        while isinstance(node, dict):
-            if "enum" in node or "const" in node:
-                return False  # translated as an enum or literal: no password marker
-            if node.get("format") == PASSWORD:
-                types = _types_of(node)
-                return types is None or _is_scalar_types(types)
-            parts = node.get("allOf")
-            if "$ref" in node:
-                ref = node["$ref"]
-            elif isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict):
-                node = parts[0]
-                continue
-            else:
-                return False
-            if not isinstance(ref, str) or ref in seen or _fragment(ref) is None:
-                return False
-            seen.add(ref)
-            try:
-                node = self.pointer(ref, "")
-            except (ContractError, Unsupported):  # pragma: no cover - already resolved
-                return False
-        return False
 
     def scalar_base(self, ref: Any, where: str) -> dict[str, Any] | None:
         """The plain scalar schema ``ref`` stands for, folding refinements on the way.
@@ -1262,18 +1288,42 @@ _STRING_FORMATS = {
 _SCALAR_SIBLINGS = {"format", "minimum", "maximum", "minLength", "maxLength", "pattern"}
 
 
-def _mentions_password(node: Any) -> bool:
-    """Whether a schema subtree marks anything ``format: password`` (iteratively)."""
-    pending = [node]
+_LITERAL_KEYWORDS = {"enum", "const", "default", "example", "examples"}
+
+
+def _masks(definitions: Mapping[str, t.TypeDef], expr: t.TypeExpr, *, anywhere: bool) -> bool:
+    """Whether values of ``expr`` are masked: the value itself (every union variant),
+    or with ``anywhere``, any part of it."""
+    seen: set[str] = set()
+    pending = [expr]
+    found_all = True
     while pending:
-        item = pending.pop()
-        if isinstance(item, dict):
-            if item.get("format") == PASSWORD:
-                return True
-            pending.extend(item.values())
-        elif isinstance(item, list):
-            pending.extend(item)
-    return False
+        node: Any = pending.pop()
+        if isinstance(node, t.Ref):
+            if node.name in seen:
+                continue
+            seen.add(node.name)
+            node = definitions.get(node.name)
+        match node:
+            case t.Primitive(format=fmt) if fmt == PASSWORD:
+                if anywhere:
+                    return True
+            case t.Nullable(inner=inner) | t.Alias(target=inner):
+                pending.append(inner)
+            case t.Union():
+                pending.extend(v.type for v in node.variants)
+            case t.Record() | t.ListOf() | t.MapOf() if anywhere:
+                pending.extend(_parts(node))
+            case _:
+                found_all = False
+    return found_all and not anywhere
+
+
+def _parts(node: t.Record | t.ListOf | t.MapOf) -> list[t.TypeExpr]:
+    if isinstance(node, t.Record):
+        extra = [node.additional] if node.additional is not None else []
+        return [f.type for f in node.fields] + extra
+    return [node.item] if isinstance(node, t.ListOf) else [node.value]
 
 
 def _same_document(ref: Any) -> Any:

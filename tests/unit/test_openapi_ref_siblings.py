@@ -787,3 +787,101 @@ def test_reverse_declared_chains_fold_each_link_once(monkeypatch: pytest.MonkeyP
 def test_all_of_over_itself_is_unsupported() -> None:
     schemas = {"Node": {"allOf": [{"$ref": "#/components/schemas/Node"}, {"type": "object"}]}}
     assert openapi(v31(get(), schemas)).diagnostics.has_errors
+
+
+# ------------------------------------------------- Codex review pass 8, one test each
+# Masking is now verified on the translated type, so these follow from one rule.
+
+
+def test_a_oneof_secret_that_translates_unmasked_is_reported() -> None:
+    oneof = {"type": "string", "format": "password", "oneOf": [{"minLength": 1}, {"maxLength": 9}]}
+    schemas = {
+        "Odd": oneof,
+        "Holder": holder(k={"$ref": "#/components/schemas/Odd", "format": "password"}),
+    }
+    result = openapi(v31(get(), schemas))
+    if result.api is not None and _masks_field(result.api):
+        return  # the translation masks it after all: nothing to report
+    assert any("not masked" in str(d) for d in result.diagnostics)
+
+
+def _masks_field(api: Any) -> bool:
+    from codapact.runtime.redact import has_secret
+
+    return has_secret(api, record_fields(api)["k"])
+
+
+def test_dropped_properties_that_reference_a_secret_are_reported() -> None:
+    base = {"type": "object", "properties": {"pin": {"type": "string"}}}
+    sibling = {
+        "$ref": "#/components/schemas/Base",
+        "properties": {"pin": {"$ref": "#/components/schemas/Secret"}},
+    }
+    schemas = {"Base": base, "Secret": SECRET, "Holder": holder(k=sibling)}
+    assert any("not masked" in str(d) for d in openapi(v31(get(), schemas)).diagnostics)
+
+
+def test_literal_values_that_look_like_schemas_are_not_secrets() -> None:
+    sibling = {"$ref": "#/components/schemas/Base", "const": {"format": "password"}}
+    schemas = {"Base": {"type": "object"}, "Holder": holder(k=sibling)}
+    api, diagnostics = translate(v31(get(), schemas))
+    assert not any("not masked" in w for w in warned(diagnostics))
+
+
+def test_dropped_properties_already_masked_by_the_target_pass() -> None:
+    base = {"type": "object", "properties": {"pin": SECRET}}
+    sibling = {"$ref": "#/components/schemas/Base", "properties": {"pin": SECRET}}
+    api, diagnostics = translate(v31(get(), {"Base": base, "Holder": holder(k=sibling)}))
+    assert record_fields(api) == {"k": t.Ref("Base")}
+    assert not any("not masked" in w for w in warned(diagnostics))
+
+
+def test_numeric_enums_keep_their_password_marker() -> None:
+    schemas = {
+        "Code": {"type": "number", "enum": [1, 2], "format": "password"},
+        "Holder": holder(k={"$ref": "#/components/schemas/Code", "format": "password"}),
+    }
+    api, diagnostics = translate(v31(get(), schemas))
+    assert not any("not masked" in w for w in warned(diagnostics))
+
+
+def test_selected_wrappers_report_errors_of_records_they_flatten() -> None:
+    record = {"type": "object", "properties": {"bad": {"type": "object", "not": {}}}}
+    param = {"name": "q", "in": "query", "schema": {"$ref": "#/components/schemas/Wrapper"}}
+    paths = {
+        "/x": {"get": {**get()["/x"]["get"], "parameters": [param]}},
+        "/y": {"get": {"operationId": "other", "responses": {"204": {"description": "x"}}}},
+    }
+    schemas = {
+        "Wrapper": {"allOf": [{"$ref": "#/components/schemas/Rec"}, {"type": "object"}]},
+        "Rec": record,
+    }
+    document = SourceDocument("t.json", json.dumps(v31(paths, schemas)).encode())
+    result = OpenApiSource().parse(SourceInput(document, keep=lambda op: op.name == "op"))
+    codes = {d.code for d in result.diagnostics}
+    assert result.diagnostics.has_errors
+    assert "model.outside-selection" not in codes
+
+
+def test_unselected_password_errors_stay_outside_the_selection() -> None:
+    schemas = {
+        "Color": {"type": "string", "enum": ["red"]},
+        "Unused": holder(k={"$ref": "#/components/schemas/Color", "format": "password"}),
+    }
+    paths = {"/x": {"get": get()["/x"]["get"]}}
+    document = SourceDocument("t.json", json.dumps(v31(paths, schemas)).encode())
+    result = OpenApiSource().parse(SourceInput(document, keep=lambda op: True))
+    assert not result.diagnostics.has_errors
+    assert any(d.code == "model.outside-selection" for d in result.diagnostics)
+
+
+def test_remaining_reference_edges() -> None:
+    unresolved = {"Holder": holder(k={"$ref": "#/components/schemas/Nope"})}
+    assert openapi(v31(get(), unresolved)).diagnostics.has_errors
+    tags = {"type": "array", "items": {"type": "string"}}
+    dangling = {"$ref": "#/components/schemas/Tags", "properties": {"a": {"$ref": "#/nope"}}}
+    listed = {"$ref": "#/components/schemas/Tags", "properties": {"a": SECRET}}
+    schemas = {"Tags": tags, "Holder": holder(dangling=dangling, listed=listed)}
+    result = openapi(v31(get(), schemas))
+    reported = [d.location for d in result.diagnostics if "not masked" in str(d)]
+    assert reported == ["components.schemas.Holder.properties.listed"]
