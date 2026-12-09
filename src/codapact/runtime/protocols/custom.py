@@ -67,13 +67,14 @@ def send_authorized(
     exchange: Exchange,
     operation: Operation,
     request: HttpRequest,
-    arguments: Mapping[str, Any] | None = None,
+    redacted_url: str | None = None,
 ) -> HttpResponse:
     """Apply the operation's credentials to ``request`` and send it through the exchange.
 
     Static credentials become headers, cookies or query parameters as their schemes say;
     authenticators run innermost, so a retried or refreshed request is decorated again.
-    Pass the call's ``arguments`` so middleware (``--verbose`` traces) can mask secrets.
+    ``redacted_url`` is the URL with ``format: password`` values masked, for traces; without
+    it a trace hides the path and query of operations that can carry such values.
     """
     auth = resolve_auth(exchange.api, operation.auth, exchange.auth)
     headers = {**request.headers, **auth.headers}
@@ -89,7 +90,7 @@ def send_authorized(
         operation,
         HttpRequest(request.method, url, headers, request.body),
         auth.authenticators,
-        arguments,
+        redacted_url,
     )
 
 

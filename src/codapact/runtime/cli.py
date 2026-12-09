@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn, TextIO, override
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, urlsplit
 
 import yaml
 
@@ -45,8 +45,6 @@ from codapact.model.api import (
     AuthRequirement,
     AuthScheme,
 )
-from codapact.model.rewrite import unwrap
-from codapact.model.types import ListOf, Primitive, Record, Ref
 from codapact.runtime import cli_auth, cli_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
@@ -66,6 +64,7 @@ from codapact.runtime.extensions import extension_method, load_extension
 from codapact.runtime.middleware import Retry
 from codapact.runtime.oauth import TokenStore, default_store
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
+from codapact.runtime.redact import MASK, operation_has_secret
 
 EXIT_OK = 0
 EXIT_API = 1
@@ -1993,13 +1992,13 @@ class Trace:
     stream: TextIO
     secrets: tuple[str, ...] = ()
     api: Api | None = None
-    """With the model, values of ``format: password`` parameters (at any depth) are masked."""
+    """The model: with it, an operation that can carry ``format: password`` values never
+    prints an unmasked URL."""
 
     def __call__(self, request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
         """Log the request line, then the status, size, and elapsed time."""
-        url = request.url
-        secrets = (*self.secrets, *_secret_values(self.api, context))
-        for secret in sorted(secrets, key=len, reverse=True):
+        url = _traced_url(request, context, self.api)
+        for secret in sorted(self.secrets, key=len, reverse=True):
             for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
                 url = url.replace(form, "***")
         print(f"> {request.method} {url}", file=self.stream)
@@ -2011,41 +2010,18 @@ class Trace:
         return response
 
 
-def _secret_values(api: Api | None, context: CallContext) -> list[str]:
-    """Values the call sends for ``format: password`` types, wherever they sit.
+def _traced_url(request: HttpRequest, context: CallContext, api: Api | None) -> str:
+    """Return the URL to print: the adapter's copy with secrets masked.
 
-    Taken from the request's own arguments, so defaults, page cursors, list items and
-    record fields (``deepObject`` query keys) are found whatever shape carries them.
+    Without one (a custom protocol), an operation that can carry ``format: password``
+    values prints only the scheme and host.
     """
-    if api is None:
-        return []
-    found: list[str] = []
-    for param in context.operation.params:
-        if param.name in context.arguments:
-            _collect(api, param.type, context.arguments[param.name], found, 0)
-    return found
-
-
-def _collect(api: Api, expr: Any, value: Any, found: list[str], depth: int) -> None:
-    if value is None or depth > MAX_SECRET_DEPTH:
-        return
-    kind = unwrap(api, expr)
-    if isinstance(kind, Ref):
-        kind = next((d for d in api.types if d.name == kind.name), None)
-    if isinstance(kind, Primitive):
-        if kind.format == "password" and str(value):
-            found.append(str(value))
-    elif isinstance(kind, ListOf) and isinstance(value, list | tuple):
-        for item in value:
-            _collect(api, kind.item, item, found, depth + 1)
-    elif isinstance(kind, Record) and isinstance(value, Mapping):
-        for member in kind.fields:
-            for key in dict.fromkeys((member.wire, member.name)):
-                if key in value:
-                    _collect(api, member.type, value[key], found, depth + 1)
-
-
-MAX_SECRET_DEPTH = 16
+    if context.redacted_url is not None:
+        return context.redacted_url
+    if api is not None and operation_has_secret(api, context.operation):
+        parts = urlsplit(request.url)
+        return f"{parts.scheme}://{parts.netloc}/{MASK}"
+    return request.url
 
 
 def _abbreviates(word: str, flag: str) -> bool:

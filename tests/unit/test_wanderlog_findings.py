@@ -133,8 +133,8 @@ def _plugin(monkeypatch: pytest.MonkeyPatch) -> str:
 def test_hints_point_at_fields_and_the_browser_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
     chain = _chain(_plugin(monkeypatch))
     assert chain.hint(ACCOUNT) == (
-        "set TRIPS_ACCOUNT_EMAIL, TRIPS_ACCOUNT_PASSWORD (for the auth plugin, if it supports "
-        "account) or run trips auth login --scheme account"
+        "set TRIPS_ACCOUNT_EMAIL, TRIPS_ACCOUNT_PASSWORD or run trips auth login --scheme "
+        "account (for the auth plugin, if it supports account)"
     )
     assert chain.hint(BROWSER) == (
         "run trips auth login --scheme browser to sign in with a browser"
@@ -167,8 +167,10 @@ def test_fields_win_over_browser_settings(monkeypatch: pytest.MonkeyPatch) -> No
         plugin=_plugin(monkeypatch),
         configured=both,
     )
-    assert chain.hint(ACCOUNT).startswith("set TRIPS_ACCOUNT_EMAIL (for the auth plugin")
-    assert chain.hint(ACCOUNT).endswith(" or run trips auth login --scheme account")
+    assert chain.hint(ACCOUNT) == (
+        "set TRIPS_ACCOUNT_EMAIL or run trips auth login --scheme account "
+        "(for the auth plugin, if it supports account)"
+    )
     runtime = CliRuntime("trips", "TRIPS", environ={}, auth_config=both)
     account = next(s for s in runtime._auth_summary(API)["schemes"] if s["scheme"] == "account")
     assert "sign_in" not in account and account["login"] == "trips auth login --scheme account"
@@ -247,6 +249,20 @@ paths:
           style: deepObject
           explode: true
           schema: {$ref: "#/components/schemas/Account"}
+        - name: either
+          in: query
+          style: deepObject
+          explode: true
+          schema: {oneOf: [{$ref: "#/components/schemas/Account"}, {type: integer}]}
+        - name: extra
+          in: query
+          style: deepObject
+          explode: true
+          schema: {type: object, additionalProperties: {type: string, format: password}}
+        - name: blob
+          in: query
+          schema: {$ref: "#/components/schemas/Account"}
+        - {name: tree, in: query, schema: {$ref: "#/components/schemas/Tree"}}
         - {name: cursor, in: query, schema: {type: string, format: password, default: "c 0"}}
         - {name: view, in: query, schema: {type: string}}
       responses:
@@ -260,6 +276,11 @@ components:
         user: {type: string}
         password: {type: string, format: password}
         nested: {type: object, properties: {pin: {type: string, format: password}}}
+    Tree:
+      type: object
+      properties:
+        secret: {type: string, format: password}
+        child: {$ref: "#/components/schemas/Tree"}
 """
 
 
@@ -275,7 +296,14 @@ def _contract_api(tmp_path: Path) -> Api:
     return result.api
 
 
-def test_traces_hide_password_values_in_any_shape(tmp_path: Path) -> None:
+def _deep(depth: int) -> dict[str, Any]:
+    tree: dict[str, Any] = {"secret": f"deep{depth}"}
+    for level in range(depth - 1, 0, -1):
+        tree = {"secret": f"deep{level}", "child": tree}
+    return tree
+
+
+def test_traces_never_print_password_values(tmp_path: Path) -> None:
     from codapact.runtime import RuntimeClient
 
     api = _contract_api(tmp_path)
@@ -284,41 +312,77 @@ def test_traces_hide_password_values_in_any_shape(tmp_path: Path) -> None:
     client = RuntimeClient(
         api, transport=transport, middleware=(Trace(stream, ("envsecret",), api),)
     )
-    operation = api.operations[0].name
+    account = {"user": "mike", "password": 'a"pw\\1é', "nested": {"pin": "1234"}}
     client.call(
-        operation,
+        api.operations[0].name,
         {
             "key": "EDIT.KEY",
             "tokens": ["t1", "t/2"],
-            "account": {"user": "mike", "password": "pw1", "nested": {"pin": "1234"}},
+            "account": account,
+            "either": {"user": "u2", "password": "pw2"},
+            "extra": {"x": "pw3"},
+            "blob": account,
+            "tree": _deep(20),
             "view": "envsecret",
         },
     )
+    from codapact.model.api import HttpBinding as Bound
+    from codapact.runtime.auth import AppliedAuth
+    from codapact.runtime.protocols.http import _build
+
+    operation = api.operations[0]
+    binding = operation.binding(Bound)
+    assert binding is not None
+    built = _build("https://t", operation, binding, {"key": "k", "view": None}, AppliedAuth())
+    assert "view" not in built.url  # an unset value stays out of the query
     sent = transport.requests[0].url
-    assert "EDIT.KEY" in sent and "pw1" in sent  # the request itself is unchanged
+    assert "EDIT.KEY" in sent and "pw2" in sent  # the request itself is unchanged
     line = stream.getvalue().splitlines()[0]
-    for secret in ("EDIT.KEY", "t1", "t%2F2", "pw1", "1234", "c+0", "c%200", "envsecret"):
+    for secret in ("EDIT.KEY", "t1", "t%2F2", "pw", "1234", "c+0", "c%200", "envsecret", "deep"):
         assert secret not in line, line
-    assert "/trips/***/" in line and "mike" in line
+    assert "/trips/***/" in line and "mike" in line and "u2" in line
 
 
-def test_traces_without_the_model_mask_only_known_secrets() -> None:
+def test_traces_of_custom_protocols_hide_path_and_query_when_secrets_may_travel() -> None:
     stream = io.StringIO()
-    op = Operation("x", OperationKind.QUERY, (Param("k", SECRET),), None)
-    context = CallContext(op, arguments={"k": "abc"})
-    Trace(stream, ())(
-        HttpRequest("GET", "https://t/abc"), context, lambda r: HttpResponse(200, {}, b"")
+    secret_op = Operation("x", OperationKind.QUERY, (Param("k", SECRET),), None)
+    plain_op = Operation(
+        "y", OperationKind.QUERY, (Param("k", Primitive(ScalarKind.STRING)),), None
     )
-    assert "https://t/abc" in stream.getvalue()
-    deep = Api("T", "1", (op,), types=(Alias("Loop", Ref("Loop")),))
-    looped = CallContext(
-        Operation("y", OperationKind.QUERY, (Param("k", Ref("Missing")), Param("n", SECRET)), None),
-        arguments={"k": "x", "n": None},
+    api = Api("T", "1", (secret_op, plain_op))
+    trace = Trace(stream, (), api)
+    ok = lambda r: HttpResponse(200, {}, b"")  # noqa: E731
+    trace(HttpRequest("GET", "https://t.test/a/abc?k=abc"), CallContext(secret_op), ok)
+    trace(HttpRequest("GET", "https://t.test/a/abc?k=abc"), CallContext(plain_op), ok)
+    Trace(stream, ())(HttpRequest("GET", "https://t.test/b"), CallContext(secret_op), ok)
+    lines = stream.getvalue().splitlines()
+    assert lines[0] == "> GET https://t.test/***"
+    assert lines[2] == "> GET https://t.test/a/abc?k=abc"
+    assert lines[4] == "> GET https://t.test/b"  # no model, no way to know
+
+
+def test_redaction_of_types_and_values() -> None:
+    from codapact.model.types import Field, ListOf, MapOf, Record, Union, Variant
+    from codapact.runtime.redact import has_secret, redact, redact_arguments
+
+    record = Record("R", (Field("pw", SECRET, wire_name="p"),), additional=None)
+    union = Union("U", (Variant(Ref("R")), Variant(Primitive(ScalarKind.INTEGER))))
+    api = Api(
+        "T",
+        "1",
+        (),
+        types=(record, union, Alias("Loop", Ref("Loop")), Record("Open", (), additional=SECRET)),
     )
-    Trace(stream, (), deep)(
-        HttpRequest("GET", "https://t/x"), looped, lambda r: HttpResponse(200, {}, b"")
-    )
-    assert "https://t/x" in stream.getvalue()
+    assert has_secret(api, Ref("U")) and has_secret(api, MapOf(Ref("Open")))
+    assert not has_secret(api, Ref("Loop")) and not has_secret(api, Ref("Missing"))
+    assert redact(api, Ref("U"), {"p": "s", "q": "keep"}) == {"p": "***", "q": "keep"}
+    assert redact(api, Ref("U"), 5) == 5
+    assert redact(api, SECRET, "") == "" and redact(api, SECRET, None) is None
+    assert redact(api, Ref("Missing"), "v") == "v"
+    assert redact(api, MapOf(SECRET), {"a": "s"}) == {"a": "***"}
+    assert redact(api, ListOf(SECRET), "not a list") == "not a list"
+    op = Operation("o", OperationKind.QUERY, (Param("k", SECRET),), None)
+    assert redact_arguments(api, op, {"k": "s", "other": "v"}) == {"k": "***", "other": "v"}
 
 
 SECRET = Primitive(ScalarKind.STRING, "password")
