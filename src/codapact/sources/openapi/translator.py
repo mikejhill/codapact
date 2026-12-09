@@ -121,6 +121,7 @@ class _Translator:
         self.nullable_components: set[str] = set()
         self.pending: set[str] = set()
         self.v31 = False
+        self.last_target: dict[str, Any] | None = None  # set by scalar_base()
 
     # ----------------------------------------------------------------- utilities
     def unsupported(self, message: str, where: str) -> None:
@@ -136,7 +137,7 @@ class _Translator:
             self.unsupported("external references are not supported", where)
             raise AssertionError  # pragma: no cover - unsupported always raises
         if fragment and not fragment.startswith("/"):
-            raise ContractError(f"{where}: unresolved reference {ref!r}")
+            self.unsupported(f"named anchor references ({ref!r}) are not supported", where)
         node: Any = self.doc
         for token in fragment[1:].split("/") if fragment else []:
             token = token.replace("~1", "/").replace("~0", "~")
@@ -733,69 +734,93 @@ class _Translator:
     ) -> t.TypeExpr:
         """Apply OpenAPI 3.1 keywords written next to ``$ref`` (JSON Schema 2020-12).
 
-        A value must match the reference and its siblings. When the reference leads to
-        a plain scalar, the siblings' ``type``, ``format`` and bounds narrow an inline
-        copy of it (``format: password`` from either side is kept, so masking survives).
-        Anything else is reported as a warning and the reference is kept as it is: never
-        an error, never a fallback to any, and never a synthetic named type.
+        A value must match the reference and its siblings. When the reference leads
+        (through plain scalar refinements) to a plain scalar, the siblings' ``type``,
+        ``format`` and bounds narrow an inline copy of it; ``format: password`` from any
+        step is kept, so masking survives. Anything else is a warning and the reference
+        is kept as it is (never a fallback to any, never a named type), except a
+        ``format: password`` that cannot be applied: that is an error in strict mode,
+        since the value would not be masked.
         """
         result = t.Nullable(target) if schema.get("nullable") is True else target
         if isinstance(result, t.Nullable) and isinstance(result.inner, t.Nullable):
             result = result.inner
-        raw = self.raw_target(schema["$ref"])
-        base = raw if raw is not None and _plain_scalar(raw) else None
+        base = self.scalar_base(schema["$ref"], where)
+        types = _intersect_types(
+            None if base is None else _types_of(base), _types_of(schema, legacy_null=False)
+        )
+        scalar = base is not None and types is not None and types <= _SCALAR_TYPES
+        # A bare ``type`` that restates the target (an enum's, a record's) needs no copy.
+        final = base if base is not None else self.last_target
         applicable = {
             k
             for k in siblings & (_SCALAR_SIBLINGS | {"type"})
-            if raw is None or not _restates(raw, schema, k)
+            if final is None or not _restates(final, schema, k)
         }
         skipped = siblings - (_SCALAR_SIBLINGS | {"type", "nullable"})
-        if base is not None:
+        if scalar:
             skipped -= _NO_OP_ON_SCALARS  # object/array keywords say nothing about a scalar
-        if applicable:
-            narrowed = None if base is None else self.narrowed(base, schema, hint, where)
-            if narrowed is None:
-                skipped |= applicable
-            else:
-                result = narrowed
+        if base is None or skipped & _NO_OP_ON_SCALARS:
+            narrowed = None  # object or array keywords that would have to apply
+        else:
+            narrowed = self.narrowed(base, schema, hint, where) if applicable else result
+        if applicable and narrowed is None:
+            skipped |= applicable
+        elif narrowed is not None:
+            result = narrowed
         if skipped:
-            self.diagnostics.warning(
-                "openapi.ref-siblings-ignored",
-                f"keywords next to $ref that codapact cannot apply: {sorted(skipped)}",
-                where,
-            )
+            lost = schema.get("format") == PASSWORD and "format" in skipped
+            message = f"keywords next to $ref that codapact cannot apply: {sorted(skipped)}"
+            if lost:
+                message += "; the value is not masked in traces"
+                if self.strict:
+                    self.diagnostics.error("openapi.unsupported", message, where)
+                    return result
+            self.diagnostics.warning("openapi.ref-siblings-ignored", message, where)
         return result
 
-    def raw_target(self, ref: Any) -> dict[str, Any] | None:
-        """The schema a chain of plain ``$ref``s leads to (``None``: a cycle or refined)."""
+    def scalar_base(self, ref: Any, where: str) -> dict[str, Any] | None:
+        """The plain scalar schema ``ref`` stands for, folding refinements on the way.
+
+        ``None`` when the chain meets anything but plain scalar refinements, a cycle,
+        or a reference codapact cannot follow.
+        """
+        self.last_target = None
         seen: set[str] = set()
+        steps: list[dict[str, Any]] = []
         node: Any = {"$ref": ref}
         while isinstance(node, dict) and "$ref" in node:
             ref = node["$ref"]
-            extra = {k for k in node if k != "$ref" and not k.startswith("x-")}
-            if (seen and extra - SCHEMA_KEYS_IGNORED) or ref in seen:
-                return None
-            if _fragment(ref) is None:
+            if seen:
+                steps.append(node)
+            if ref in seen or _fragment(ref) is None:
                 return None
             seen.add(ref)
             try:
-                node = self.pointer(ref, "")
-            except ContractError:  # pragma: no cover - the reference already resolved
+                node = self.pointer(ref, where)
+            except (ContractError, Unsupported):  # pragma: no cover - already resolved
                 return None
-        if node is True:
-            return {}
-        return node if isinstance(node, dict) else None
+        node = {} if node is True else node
+        self.last_target = node if isinstance(node, dict) else None
+        if not isinstance(node, dict) or not _plain_scalar(node):
+            return None
+        base: dict[str, Any] | None = _scalar_part(node)
+        for step in reversed(steps):
+            if base is None or not _plain_scalar({k: v for k, v in step.items() if k != "$ref"}):
+                return None
+            base = self.combine(base, step, where)
+        return base
 
-    def narrowed(
-        self, base: dict[str, Any], schema: dict[str, Any], hint: str, where: str
-    ) -> t.TypeExpr | None:
-        """The intersection of a plain scalar ``base`` and ``schema``'s siblings."""
+    def combine(
+        self, base: dict[str, Any], schema: Mapping[str, Any], where: str
+    ) -> dict[str, Any] | None:
+        """The plain scalar schema a value matching ``base`` and ``schema`` has."""
         types = _intersect_types(_types_of(base), _types_of(schema, legacy_null=False))
         if schema.get("nullable") is True and types is not None:
             types |= {"null"}  # 3.0-style nullable next to $ref has always added null
         if types is not None and len(types - {"null"}) != 1:
             return None  # never, null only, or a union: nothing plain to narrow
-        merged = {k: v for k, v in base.items() if k in _SCALAR_SIBLINGS}
+        merged = _scalar_part(base)
         mine, theirs = _constraints(base), _constraints(schema)
         if mine.pattern and theirs.pattern and mine.pattern != theirs.pattern:
             self.diagnostics.warning(
@@ -813,15 +838,35 @@ class _Translator:
         ):
             if value is not None:
                 merged[key] = value
-        formats = [f for f in (schema.get("format"), base.get("format")) if isinstance(f, str)]
-        plain = [f for f in formats if f != PASSWORD]
+        mine_fmt, their_fmt = base.get("format"), schema.get("format")
+        if PASSWORD in (mine_fmt, their_fmt, merged.get(_SECRET)):
+            merged[_SECRET] = True
+        mine_fmt = None if mine_fmt == PASSWORD else mine_fmt
+        their_fmt = None if their_fmt == PASSWORD or not isinstance(their_fmt, str) else their_fmt
+        if mine_fmt and their_fmt and mine_fmt != their_fmt:
+            self.diagnostics.warning(
+                "openapi.ref-siblings-ignored",
+                f"format {their_fmt!r} next to $ref conflicts with {mine_fmt!r}; "
+                "codapact keeps the referenced one",
+                where,
+            )
         merged.pop("format", None)
-        if plain:
-            merged["format"] = plain[0]
+        if fmt := mine_fmt or their_fmt:
+            merged["format"] = fmt
         if types is not None:
             merged["type"] = sorted(types)
+        return merged
+
+    def narrowed(
+        self, base: dict[str, Any], schema: dict[str, Any], hint: str, where: str
+    ) -> t.TypeExpr | None:
+        """The intersection of a plain scalar ``base`` and ``schema``'s siblings."""
+        merged = self.combine(base, schema, where)
+        if merged is None:
+            return None
+        secret = merged.pop(_SECRET, False)
         expr = self.structural(merged, hint, where, named=False)
-        return _marked(expr) if PASSWORD in formats else expr
+        return _marked(expr) if secret else expr
 
     def shape(
         self, schema: dict[str, Any], concrete: list[str], hint: str, where: str, *, named: bool
@@ -863,7 +908,9 @@ class _Translator:
             case "boolean":
                 return t.Primitive(t.ScalarKind.BOOLEAN)
             case None:
-                return t.Primitive(t.ScalarKind.ANY)
+                # an untyped secret is still a secret
+                fmt = PASSWORD if schema.get("format") == PASSWORD else None
+                return t.Primitive(t.ScalarKind.ANY, fmt)
         raise ContractError(f"{where}: unknown schema type {kind!r}")
 
     def object(self, schema: dict[str, Any], hint: str, where: str, *, named: bool) -> t.TypeExpr:
@@ -1045,7 +1092,10 @@ class _Translator:
             expr = self.structural(member, f"{name}Option{index + 1}", where, named=False)
             tag = None
             if discriminator and isinstance(member, dict) and "$ref" in member:
-                tag = mapping.get(member["$ref"], member["$ref"].rsplit("/", 1)[-1])
+                ref = member["$ref"]
+                fragment = _fragment(ref) or str(ref)
+                implicit = fragment.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
+                tag = mapping.get(ref, implicit)
             variants.append(t.Variant(expr, tag))
         if len(variants) == 1:
             self.pending.discard(name)
@@ -1119,6 +1169,7 @@ def _fragment(ref: Any) -> str | None:
 
 
 _SCALAR_TYPES = {"string", "integer", "number", "boolean", "null"}
+_SECRET = "x-codapact-secret"  # noqa: S105 - internal key: a password marker in narrowing
 _NO_OP_ON_SCALARS = {
     "properties",
     "required",
@@ -1144,11 +1195,20 @@ def _restates(base: Mapping[str, Any], schema: Mapping[str, Any], key: str) -> b
     """Whether sibling ``key`` adds nothing the referenced ``base`` does not already say."""
     if key == "type":
         have = _types_of(base)
-        return (
-            have is not None
-            and _intersect_types(have, _types_of(schema, legacy_null=False)) == have
-        )
+        sibling = _types_of(schema, legacy_null=False)
+        return have is not None and _intersect_types(have, sibling) == have
+    if key == "format" and schema[key] == PASSWORD:
+        return bool(base.get(_SECRET))
     return key in base and base[key] == schema[key]
+
+
+def _scalar_part(node: Mapping[str, Any]) -> dict[str, Any]:
+    """The keywords of a plain scalar schema that narrowing reads (secret marker folded)."""
+    keep = _SCALAR_SIBLINGS | {"type", "nullable", _SECRET}
+    part = {k: v for k, v in node.items() if k in keep}
+    if part.get("format") == PASSWORD:
+        part[_SECRET] = True
+    return part
 
 
 def _types_of(schema: Mapping[str, Any], *, legacy_null: bool = True) -> set[str] | None:

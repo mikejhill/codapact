@@ -228,12 +228,12 @@ def test_siblings_codapact_cannot_apply_keep_the_secret_reference(
             {"$ref": "#/components/schemas/Base", "properties": {"b": {}}, "required": ["b"]},
         ),
         (
-            {"A": {"$ref": "#/components/schemas/B"}, "B": {"$ref": "#/components/schemas/A"}},
-            {"$ref": "#/components/schemas/A", "minLength": 1},
+            {"Picked": {"$ref": "#/components/schemas/Key", "enum": ["a"]}, "Key": KEY},
+            {"$ref": "#/components/schemas/Picked", "minLength": 1},
         ),
         (
-            {"Refined": {"$ref": "#/components/schemas/Key", "maxLength": 9}, "Key": KEY},
-            {"$ref": "#/components/schemas/Refined", "minLength": 2},
+            {"A": {"$ref": "#/components/schemas/B"}, "B": {"$ref": "#/components/schemas/A"}},
+            {"$ref": "#/components/schemas/A", "minLength": 1},
         ),
     ],
 )
@@ -340,3 +340,97 @@ def test_remaining_scalar_shapes() -> None:
         "untyped": t.Primitive(t.ScalarKind.ANY, "password"),
         "true_schema": t.Primitive(t.ScalarKind.BOOLEAN),
     }
+
+
+def test_refined_scalar_chains_fold_and_keep_the_secret() -> None:
+    schemas = {
+        "Key": KEY,
+        "Short": {"$ref": "#/components/schemas/Key", "maxLength": 9},
+        "Hidden": {"$ref": "#/components/schemas/Short", "format": "password"},
+        "Holder": holder(
+            narrower={"$ref": "#/components/schemas/Short", "minLength": 2},
+            secret={"$ref": "#/components/schemas/Short", "format": "password"},
+            still_secret={"$ref": "#/components/schemas/Hidden", "maxLength": 4},
+        ),
+    }
+    got = fields_of(v31(get(), schemas))
+    assert got == {
+        "narrower": t.Primitive(STRING, None, t.Constraints(min_length=2, max_length=9)),
+        "secret": t.Primitive(STRING, "password", t.Constraints(min_length=1, max_length=9)),
+        "still_secret": t.Primitive(STRING, "password", t.Constraints(min_length=1, max_length=4)),
+    }
+
+
+def test_a_password_that_cannot_be_applied_is_an_error_in_strict_mode() -> None:
+    schemas = {
+        "Color": {"type": "string", "enum": ["red"]},
+        "Holder": holder(k={"$ref": "#/components/schemas/Color", "format": "password"}),
+    }
+    strict = openapi(v31(get(), schemas))
+    assert any(
+        "not masked" in str(d) for d in strict.diagnostics if d.code == "openapi.unsupported"
+    )
+    _, diagnostics = translate(v31(get(), schemas), strict=False)
+    assert any("not masked" in w for w in warned(diagnostics))
+
+
+def test_untyped_secrets_are_marked_and_restating_them_is_a_no_op() -> None:
+    schemas = {
+        "Secret": {"format": "password"},
+        "Holder": holder(k={"$ref": "#/components/schemas/Secret", "format": "password"}),
+    }
+    api, diagnostics = translate(v31(get(), schemas))
+    assert api.type("Secret") == t.Alias("Secret", t.Primitive(t.ScalarKind.ANY, "password"))
+    assert record_fields(api) == {"k": t.Ref("Secret")}
+    assert not warned(diagnostics)
+
+
+@pytest.mark.parametrize(
+    "sibling",
+    [
+        {"type": "object", "properties": {"a": SECRET}, "required": ["a"]},
+        {"properties": {"a": SECRET}},
+        {"type": "array", "minItems": 1},
+    ],
+)
+def test_object_and_array_keywords_on_an_untyped_target_are_reported(
+    sibling: dict[str, Any],
+) -> None:
+    schemas = {"Free": {}, "Holder": holder(k={"$ref": "#/components/schemas/Free", **sibling})}
+    api, diagnostics = translate(v31(get(), schemas))
+    assert record_fields(api) == {"k": t.Ref("Free")}
+    assert warned(diagnostics)
+
+
+def test_conflicting_formats_keep_the_referenced_kind() -> None:
+    schemas = {
+        "Blob": {"type": "string", "format": "binary"},
+        "Holder": holder(k={"$ref": "#/components/schemas/Blob", "format": "uuid"}),
+    }
+    api, diagnostics = translate(v31(get(), schemas))
+    assert record_fields(api) == {"k": t.Primitive(t.ScalarKind.BYTES, "binary")}
+    assert any("conflicts" in w for w in warned(diagnostics))
+
+
+def test_named_anchors_degrade_in_lenient_mode() -> None:
+    schemas = {"Key": KEY, "Holder": holder(k={"$ref": "#myAnchor"}, ok={"type": "string"})}
+    assert openapi(v31(get(), schemas)).diagnostics.has_errors
+    result = openapi(v31(get(), schemas), strict=False)
+    assert result.api is not None
+    assert record_fields(result.api)["ok"] == t.Primitive(STRING)
+
+
+def test_implicit_discriminator_tags_use_decoded_names() -> None:
+    dog = {"type": "object", "properties": {"kind": {"type": "string"}}}
+    schemas = {
+        "Dog": dog,
+        "Cat": dog,
+        "Pet": {
+            "oneOf": [{"$ref": "#/components/schemas/%44og"}, {"$ref": "#/components/schemas/Cat"}],
+            "discriminator": {"propertyName": "kind"},
+        },
+    }
+    api, _ = translate(v31(get(), schemas))
+    pet = api.type("Pet")
+    assert isinstance(pet, t.Union)
+    assert [v.tag for v in pet.variants] == ["Dog", "Cat"]
