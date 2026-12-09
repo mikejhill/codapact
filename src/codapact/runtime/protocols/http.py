@@ -80,7 +80,10 @@ class HttpAdapter:
             headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
         url = exchange.base_url + path + (f"?{urlencode(query)}" if query else "")
         response = exchange.send(
-            operation, HttpRequest(binding.method, url, headers, body), auth.authenticators
+            operation,
+            HttpRequest(binding.method, url, headers, body),
+            auth.authenticators,
+            arguments,
         )
         return self._outcome(operation, binding, response)
 

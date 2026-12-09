@@ -50,7 +50,7 @@ class GraphQLAdapter:
             url += ("&" if "?" in url else "?") + urlencode(auth.query)
         body = json.dumps(payload, allow_nan=False).encode("utf-8")
         response = exchange.send(
-            operation, HttpRequest("POST", url, headers, body), auth.authenticators
+            operation, HttpRequest("POST", url, headers, body), auth.authenticators, arguments
         )
         if response.status in (401, 403) or 300 <= response.status < 400:
             # The credential was refused (or a login page answered): keep the HTTP status,

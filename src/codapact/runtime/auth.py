@@ -158,8 +158,8 @@ class EnvAuth:
         if scheme.kind is AuthKind.CUSTOM:
             declared = self._fields.get(scheme.name)
             names = ", ".join(env_variable(base, name) for name in declared or ())
-            if declared and self._plugin:
-                return f"set {names}"
+            if declared and self._plugin:  # inputs only a plugin that supports the scheme reads
+                return f"set {names} (for the auth plugin, if it supports {scheme.name})"
             plugin = f"{scheme.name} is a custom scheme: set {self.prefix}_AUTH_PLUGIN"
             if declared:  # the fields are inputs for a plugin, which nothing configured
                 return f"{plugin} (it reads {names})"

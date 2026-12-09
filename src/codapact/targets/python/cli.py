@@ -175,11 +175,13 @@ def _auth_help(request: GenerationRequest) -> str:
         fields = config.get(scheme.name, {}).get("fields")
         if isinstance(fields, dict):
             names = ", ".join(env_variable(base, n) for n in fields)
-            plugin = (
-                f" (used by {prefix}_AUTH_PLUGIN)"
-                if scheme.kind is AuthKind.CUSTOM and not request.options.get("auth_plugin")
-                else ""
-            )
+            plugin = ""
+            if scheme.kind is AuthKind.CUSTOM:
+                plugin = (
+                    " (for the built-in auth plugin, if it supports it)"
+                    if request.options.get("auth_plugin")
+                    else f" (used by {prefix}_AUTH_PLUGIN)"
+                )
             lines.append(f"  {scheme.name}: set {names}, or run '{program} auth login'{plugin}")
             continue
         if config.get(scheme.name, {}).get("browser") is not None:

@@ -11,8 +11,8 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Protocol, override
 
 from codapact.core.net import HttpRequest, HttpResponse
@@ -48,6 +48,8 @@ class CallContext:
 
     operation: Operation
     attempt: int = 1
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+    """The operation's wire-encoded arguments (what the request was built from)."""
 
 
 Next = Callable[[HttpRequest], HttpResponse]

@@ -26,6 +26,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, override
 
+from codapact.core.errors import ConfigError
 from codapact.core.naming import env_variable
 from codapact.model.api import Api, AuthKind, AuthScheme
 from codapact.runtime.abstractions import (
@@ -434,6 +435,10 @@ def cli_auth(
     if plugin:
         context = AuthContext(api, program, prefix, environ, store, http, configured)
         providers.append(load_plugin(plugin, context))
+    for name, spec in configured.items():
+        fields = (spec or {}).get("fields") if isinstance(spec, Mapping) else None
+        if fields is not None and not isinstance(fields, Mapping):
+            raise ConfigError(f"auth.{name}.fields must map field names to settings")
     fielded = {name: tuple(field_specs(spec)) for name, spec in configured.items()}
     fielded = {name: names for name, names in fielded.items() if names}
     browsers = {

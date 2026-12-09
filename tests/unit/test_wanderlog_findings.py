@@ -15,17 +15,15 @@ from codapact.model.api import (
     Api,
     AuthKind,
     AuthScheme,
-    HttpBinding,
-    HttpParam,
     Operation,
     OperationKind,
     Param,
     ParamLocation,
 )
-from codapact.model.types import Alias, ListOf, Nullable, Primitive, Ref, ScalarKind
+from codapact.model.types import Alias, Primitive, Ref, ScalarKind
 from codapact.plugins.protocol import GenerationRequest
 from codapact.runtime.abstractions import CallContext
-from codapact.runtime.cli import CliRuntime, Trace, _mask_params
+from codapact.runtime.cli import CliRuntime, Trace
 from codapact.runtime.credentials import cli_auth
 from codapact.runtime.oauth import MemoryTokenStore
 from codapact.runtime.selftest import Suite
@@ -135,7 +133,8 @@ def _plugin(monkeypatch: pytest.MonkeyPatch) -> str:
 def test_hints_point_at_fields_and_the_browser_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
     chain = _chain(_plugin(monkeypatch))
     assert chain.hint(ACCOUNT) == (
-        "set TRIPS_ACCOUNT_EMAIL, TRIPS_ACCOUNT_PASSWORD or run trips auth login --scheme account"
+        "set TRIPS_ACCOUNT_EMAIL, TRIPS_ACCOUNT_PASSWORD (for the auth plugin, if it supports "
+        "account) or run trips auth login --scheme account"
     )
     assert chain.hint(BROWSER) == (
         "run trips auth login --scheme browser to sign in with a browser"
@@ -168,7 +167,8 @@ def test_fields_win_over_browser_settings(monkeypatch: pytest.MonkeyPatch) -> No
         plugin=_plugin(monkeypatch),
         configured=both,
     )
-    assert chain.hint(ACCOUNT) == "set TRIPS_ACCOUNT_EMAIL or run trips auth login --scheme account"
+    assert chain.hint(ACCOUNT).startswith("set TRIPS_ACCOUNT_EMAIL (for the auth plugin")
+    assert chain.hint(ACCOUNT).endswith(" or run trips auth login --scheme account")
     runtime = CliRuntime("trips", "TRIPS", environ={}, auth_config=both)
     account = next(s for s in runtime._auth_summary(API)["schemes"] if s["scheme"] == "account")
     assert "sign_in" not in account and account["login"] == "trips auth login --scheme account"
@@ -194,6 +194,7 @@ def test_generated_help_names_the_browser_sign_in_and_a_baked_in_plugin() -> Non
     assert "(used by TRIPS_AUTH_PLUGIN)" in plain
     baked = _auth_help(_request({"auth_plugin": "p:f"}))
     assert "  signed: custom; the built-in auth plugin, if it supports it" in baked
+    assert "(for the built-in auth plugin, if it supports it)" in baked
     assert "AUTH_PLUGIN" not in baked
     assert _auth_fields(_request({})) == {"account": ("email", "password")}
 
@@ -228,99 +229,117 @@ def test_the_cli_target_passes_declared_fields_to_the_suite() -> None:
 
 # ---------------------------------------------------------------- traces
 
+TRIPS_CONTRACT = """
+openapi: 3.0.3
+info: {title: Trips, version: "1"}
+servers: [{url: "https://trips.test/api"}]
+paths:
+  /trips/{key}/:
+    get:
+      operationId: getTrip
+      parameters:
+        - {name: key, in: path, required: true, schema: {$ref: "#/components/schemas/Key"}}
+        - name: tokens
+          in: query
+          schema: {type: array, items: {$ref: "#/components/schemas/Key"}}
+        - name: account
+          in: query
+          style: deepObject
+          explode: true
+          schema: {$ref: "#/components/schemas/Account"}
+        - {name: cursor, in: query, schema: {type: string, format: password, default: "c 0"}}
+        - {name: view, in: query, schema: {type: string}}
+      responses:
+        "200": {description: ok, content: {application/json: {schema: {type: object}}}}
+components:
+  schemas:
+    Key: {type: string, format: password}
+    Account:
+      type: object
+      properties:
+        user: {type: string}
+        password: {type: string, format: password}
+        nested: {type: object, properties: {pin: {type: string, format: password}}}
+"""
 
-def _trips(kind: Any, cursor: Any = None) -> Api:
-    """``get_trip`` reads ``/trips/{key}/days?view=&cursor=``; key and cursor may be secret."""
-    params = (
-        Param("key", kind),
-        Param("view", Primitive(ScalarKind.STRING), required=False),
-        Param("cursor", cursor or Primitive(ScalarKind.STRING), required=False),
+
+def _contract_api(tmp_path: Path) -> Api:
+    from codapact.sources.base import SourceInput
+    from codapact.sources.loader import Fetcher
+    from codapact.sources.openapi import OpenApiSource
+
+    path = tmp_path / "trips.yaml"
+    path.write_text(TRIPS_CONTRACT)
+    result = OpenApiSource().parse(SourceInput(Fetcher().fetch(str(path))))
+    assert result.api is not None, [str(d) for d in result.diagnostics]
+    return result.api
+
+
+def test_traces_hide_password_values_in_any_shape(tmp_path: Path) -> None:
+    from codapact.runtime import RuntimeClient
+
+    api = _contract_api(tmp_path)
+    stream = io.StringIO()
+    transport = FakeTransport(lambda r: json_response(200, {}))
+    client = RuntimeClient(
+        api, transport=transport, middleware=(Trace(stream, ("envsecret",), api),)
     )
-    binding = HttpBinding(
-        "GET",
-        "/trips/{trip-key}/days",
-        (
-            HttpParam("key", ParamLocation.PATH, "trip-key"),
-            HttpParam("view", ParamLocation.QUERY, "view"),
-            HttpParam("cursor", ParamLocation.QUERY, "cursor"),
-        ),
-        (),
+    operation = api.operations[0].name
+    client.call(
+        operation,
+        {
+            "key": "EDIT.KEY",
+            "tokens": ["t1", "t/2"],
+            "account": {"user": "mike", "password": "pw1", "nested": {"pin": "1234"}},
+            "view": "envsecret",
+        },
     )
-    get = Operation("get_trip", OperationKind.QUERY, params, None, bindings=(binding,))
-    secret = Alias("Secret", Primitive(ScalarKind.STRING, "password"))
-    return Api("Trips", "1", (get,), types=(secret,))
+    sent = transport.requests[0].url
+    assert "EDIT.KEY" in sent and "pw1" in sent  # the request itself is unchanged
+    line = stream.getvalue().splitlines()[0]
+    for secret in ("EDIT.KEY", "t1", "t%2F2", "pw1", "1234", "c+0", "c%200", "envsecret"):
+        assert secret not in line, line
+    assert "/trips/***/" in line and "mike" in line
+
+
+def test_traces_without_the_model_mask_only_known_secrets() -> None:
+    stream = io.StringIO()
+    op = Operation("x", OperationKind.QUERY, (Param("k", SECRET),), None)
+    context = CallContext(op, arguments={"k": "abc"})
+    Trace(stream, ())(
+        HttpRequest("GET", "https://t/abc"), context, lambda r: HttpResponse(200, {}, b"")
+    )
+    assert "https://t/abc" in stream.getvalue()
+    deep = Api("T", "1", (op,), types=(Alias("Loop", Ref("Loop")),))
+    looped = CallContext(
+        Operation("y", OperationKind.QUERY, (Param("k", Ref("Missing")), Param("n", SECRET)), None),
+        arguments={"k": "x", "n": None},
+    )
+    Trace(stream, (), deep)(
+        HttpRequest("GET", "https://t/x"), looped, lambda r: HttpResponse(200, {}, b"")
+    )
+    assert "https://t/x" in stream.getvalue()
 
 
 SECRET = Primitive(ScalarKind.STRING, "password")
-
-
-@pytest.mark.parametrize("kind", [SECRET, Nullable(SECRET), Ref("Secret")])
-def test_traces_hide_parameters_marked_format_password(kind: Any) -> None:
-    api = _trips(kind, cursor=kind)
-    sensitive = CliRuntime("trips", "TRIPS", environ={}, model=lambda: api)._sensitive_params()
-    assert sensitive == {"get_trip": frozenset({"key", "cursor"})}
-    stream = io.StringIO()
-    trace = Trace(stream, (), sensitive)
-    context = CallContext(api.operations[0])
-    for url in (  # every page: the cursor changes per request
-        "https://trips.test/api/trips/EDITKEY/days?view=full&cursor=c1",
-        "https://trips.test/api/trips/EDITKEY/days?cursor=c%202&view=full",
-    ):
-        trace(HttpRequest("GET", url), context, lambda r: HttpResponse(200, {}, b"{}"))
-    lines = stream.getvalue().splitlines()
-    assert lines[0] == "> GET https://trips.test/api/trips/***/days?view=full&cursor=***"
-    assert lines[2] == "> GET https://trips.test/api/trips/***/days?cursor=***&view=full"
-
-
-def test_masking_leaves_other_requests_alone() -> None:
-    api = _trips(SECRET)
-    operation = api.operations[0]
-    sensitive = {"get_trip": frozenset({"key"})}
-    other = "https://trips.test/elsewhere/x?view=1"  # the template does not match
-    assert _mask_params(other, operation, sensitive) == other
-    empty = "https://trips.test/trips//days?cursor="
-    assert _mask_params(empty, operation, {"get_trip": frozenset({"key", "cursor"})}) == empty
-    assert _mask_params("https://t/trips/k/days", operation, {}) == "https://t/trips/k/days"
-    unbound = Operation("x", OperationKind.QUERY, (), None)
-    assert _mask_params("https://t/x", unbound, {"x": frozenset({"k"})}) == "https://t/x"
-    assert CliRuntime("trips", "TRIPS", environ={})._sensitive_params() == {}
-
-
-def test_a_shared_segment_is_masked_whole_and_lists_of_secrets_count() -> None:
-    files = Operation(
-        "get_file",
-        OperationKind.QUERY,
-        (
-            Param("name", Primitive(ScalarKind.STRING)),
-            Param("key", SECRET),
-            Param("tokens", ListOf(Ref("Secret")), required=False),
-        ),
-        None,
-        bindings=(
-            HttpBinding(
-                "GET",
-                "/files/{name}.{key}/raw-{key}",
-                (
-                    HttpParam("name", ParamLocation.PATH, "name"),
-                    HttpParam("key", ParamLocation.PATH, "key"),
-                    HttpParam("tokens", ParamLocation.QUERY, "t"),
-                ),
-                (),
-            ),
-        ),
-    )
-    api = Api("F", "1", (files,), types=(Alias("Secret", SECRET),))
-    sensitive = CliRuntime("f", "F", environ={}, model=lambda: api)._sensitive_params()
-    assert sensitive == {"get_file": frozenset({"key", "tokens"})}
-    url = "https://f.test/v1/files/report.a.b/raw-a.b?t=s1&t=s2&x=1"
-    assert _mask_params(url, files, sensitive) == (
-        "https://f.test/v1/files/***/raw-***?t=***&t=***&x=1"
-    )
-    short = "https://f.test/files"
-    assert _mask_params(short, files, sensitive) == short
 
 
 def test_browser_variables_only_when_login_uses_the_browser() -> None:
     both = {"account": {"fields": {"email": {}}, "browser": SIGN_IN}}
     found = CliRuntime("trips", "TRIPS", environ={}, auth_config=both)._environment(API)
     assert "TRIPS_BROWSER" not in found and "TRIPS_SIGNIN_FLOW" not in found
+
+
+def test_malformed_fields_settings_are_a_configuration_error() -> None:
+    from codapact.core.errors import ConfigError
+
+    with pytest.raises(ConfigError, match=r"auth\.account\.fields must map"):
+        cli_auth(
+            API,
+            program="trips",
+            prefix="TRIPS",
+            environ={},
+            store=MemoryTokenStore(),
+            http=FakeTransport(lambda r: json_response(200, {})),
+            configured={"account": {"fields": "email"}},
+        )

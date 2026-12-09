@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn, TextIO, override
-from urllib.parse import quote, quote_plus, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import quote, quote_plus
 
 import yaml
 
@@ -44,12 +44,9 @@ from codapact.model.api import (
     AuthKind,
     AuthRequirement,
     AuthScheme,
-    HttpBinding,
-    Operation,
-    ParamLocation,
 )
 from codapact.model.rewrite import unwrap
-from codapact.model.types import ListOf, Primitive
+from codapact.model.types import ListOf, Primitive, Record, Ref
 from codapact.runtime import cli_auth, cli_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
@@ -189,8 +186,8 @@ def _windows_console(stream: TextIO) -> bool:  # pragma: no cover - Windows only
 
     try:
         handle = getattr(msvcrt, "get_osfhandle")(stream.fileno())  # noqa: B009 - Windows only
-    except (OSError, ValueError, io.UnsupportedOperation):
-        return False
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False  # no file descriptor: a capture
     mode = ctypes.c_ulong()
     kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009 - Windows only
     return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
@@ -1756,7 +1753,8 @@ class CliRuntime:
             options["middleware"] = ()
         elif getattr(args, "verbose", False):
             secrets = self._secrets() + self._resolved_secrets(options.get("auth"))
-            options["middleware"] = (Retry(), Trace(err, secrets, self._sensitive_params()))
+            model = self.model() if self.model is not None else None
+            options["middleware"] = (Retry(), Trace(err, secrets, model))
         hooks = [
             hook
             for extension in self.loaded_extensions()
@@ -1766,21 +1764,6 @@ class CliRuntime:
         if hooks:
             options["hooks"] = tuple(hooks)
         return options
-
-    def _sensitive_params(self) -> dict[str, frozenset[str]]:
-        """Per operation, the parameters the contract marks ``format: password``.
-
-        Some APIs put capabilities in the URL (a share key, a signed token); traces hide them.
-        """
-        if self.model is None:
-            return {}
-        api = self.model()
-        found = {}
-        for operation in api.operations:
-            names = frozenset(p.name for p in operation.params if _secret_type(api, p.type))
-            if names:
-                found[operation.name] = names
-        return found
 
     def _resolved_secrets(self, chain: Any) -> tuple[str, ...]:
         """Return static secrets the chain hands out (command output, saved logins)."""
@@ -2009,13 +1992,14 @@ class Trace:
 
     stream: TextIO
     secrets: tuple[str, ...] = ()
-    sensitive: Mapping[str, frozenset[str]] = field(default_factory=dict)
-    """Per operation, parameters whose values are masked where they appear in the URL."""
+    api: Api | None = None
+    """With the model, values of ``format: password`` parameters (at any depth) are masked."""
 
     def __call__(self, request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
         """Log the request line, then the status, size, and elapsed time."""
-        url = _mask_params(request.url, context.operation, self.sensitive)
-        for secret in sorted(self.secrets, key=len, reverse=True):
+        url = request.url
+        secrets = (*self.secrets, *_secret_values(self.api, context))
+        for secret in sorted(secrets, key=len, reverse=True):
             for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
                 url = url.replace(form, "***")
         print(f"> {request.method} {url}", file=self.stream)
@@ -2027,72 +2011,41 @@ class Trace:
         return response
 
 
-def _secret_type(api: Api, expr: Any) -> bool:
-    """Whether ``expr`` is ``format: password`` text, or a list of it (aliases followed)."""
+def _secret_values(api: Api | None, context: CallContext) -> list[str]:
+    """Values the call sends for ``format: password`` types, wherever they sit.
+
+    Taken from the request's own arguments, so defaults, page cursors, list items and
+    record fields (``deepObject`` query keys) are found whatever shape carries them.
+    """
+    if api is None:
+        return []
+    found: list[str] = []
+    for param in context.operation.params:
+        if param.name in context.arguments:
+            _collect(api, param.type, context.arguments[param.name], found, 0)
+    return found
+
+
+def _collect(api: Api, expr: Any, value: Any, found: list[str], depth: int) -> None:
+    if value is None or depth > MAX_SECRET_DEPTH:
+        return
     kind = unwrap(api, expr)
-    if isinstance(kind, ListOf):
-        kind = unwrap(api, kind.item)
-    return isinstance(kind, Primitive) and kind.format == "password"
+    if isinstance(kind, Ref):
+        kind = next((d for d in api.types if d.name == kind.name), None)
+    if isinstance(kind, Primitive):
+        if kind.format == "password" and str(value):
+            found.append(str(value))
+    elif isinstance(kind, ListOf) and isinstance(value, list | tuple):
+        for item in value:
+            _collect(api, kind.item, item, found, depth + 1)
+    elif isinstance(kind, Record) and isinstance(value, Mapping):
+        for member in kind.fields:
+            for key in dict.fromkeys((member.wire, member.name)):
+                if key in value:
+                    _collect(api, member.type, value[key], found, depth + 1)
 
 
-def _mask_params(url: str, operation: Operation, sensitive: Mapping[str, frozenset[str]]) -> str:
-    """Replace the values of ``operation``'s sensitive path and query parameters in ``url``.
-
-    Works on each request as sent, so values filled in later (defaults, page cursors)
-    are masked too.
-    """
-    names = sensitive.get(operation.name)
-    binding = operation.binding(HttpBinding)
-    if not names or binding is None:
-        return url
-    placements = [p for p in binding.params if p.param in names]
-    parts = urlsplit(url)
-    path, query = parts.path, parts.query
-    hidden = {p.wire_name for p in placements if p.location is ParamLocation.PATH}
-    if hidden:
-        path = _mask_path(path, binding.path, hidden)
-    keys = {p.wire_name for p in placements if p.location is ParamLocation.QUERY}
-    if keys and query:
-        query = "&".join(
-            f"{item.partition('=')[0]}=***"
-            if unquote_plus(item.partition("=")[0]) in keys and item.partition("=")[2]
-            else item
-            for item in query.split("&")
-        )
-    return urlunsplit(parts._replace(path=path, query=query))
-
-
-def _mask_path(path: str, template: str, hidden: set[str]) -> str:
-    """Mask ``hidden`` placeholders of ``template`` (matched against the end of ``path``).
-
-    A segment that holds a hidden placeholder next to another one (``{name}.{key}``) is
-    masked whole: where one value ends and the next begins is not knowable.
-    """
-    shapes = template.strip("/").split("/")
-    segments = path.split("/")
-    if len(segments) < len(shapes):
-        return path
-    offset = len(segments) - len(shapes)
-    masked = list(segments)
-    for index, shape in enumerate(shapes):
-        pieces = re.split(r"\{([^{}]+)\}", shape)
-        pattern = "".join(
-            re.escape(piece) if i % 2 == 0 else f"(?P<p{i}>.*?)" for i, piece in enumerate(pieces)
-        )
-        match = re.fullmatch(pattern, segments[offset + index])
-        if match is None:
-            return path  # not this route: leave it as sent
-        names = pieces[1::2]
-        if not hidden & set(names) or not segments[offset + index]:
-            continue
-        if len(names) > 1:
-            masked[offset + index] = "***"
-            continue
-        begin, finish = match.span("p1")
-        if finish > begin:
-            value = segments[offset + index]
-            masked[offset + index] = value[:begin] + "***" + value[finish:]
-    return "/".join(masked)
+MAX_SECRET_DEPTH = 16
 
 
 def _abbreviates(word: str, flag: str) -> bool:

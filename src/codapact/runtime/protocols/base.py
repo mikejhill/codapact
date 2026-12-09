@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,6 +49,7 @@ class Exchange:
         operation: Operation,
         request: HttpRequest,
         authenticators: Sequence[tuple[AuthScheme, Authenticator]] = (),
+        arguments: Mapping[str, Any] | None = None,
     ) -> HttpResponse:
         """Run the request through middleware, then authenticators, then the transport.
 
@@ -63,7 +64,8 @@ class Exchange:
         terminal = self.transport.send
         if authenticators:
             terminal = _authenticated(self.transport, tuple(authenticators))
-        return chain(self.middleware, CallContext(operation), terminal)(request)
+        context = CallContext(operation, arguments=dict(arguments or {}))
+        return chain(self.middleware, context, terminal)(request)
 
     def decode(self, value: Any, expr: Any, path: str) -> Any:
         """Decode a response value according to ``response_validation``.
