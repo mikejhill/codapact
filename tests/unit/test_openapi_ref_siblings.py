@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from codapact.model import types as t
-from codapact.runtime.redact import operation_has_secret
+from codapact.runtime.redact import operation_has_secret, redact
 from codapact.sources.base import SourceInput
 from codapact.sources.loader import SourceDocument
 from codapact.sources.openapi import OpenApiSource
@@ -434,3 +434,112 @@ def test_implicit_discriminator_tags_use_decoded_names() -> None:
     pet = api.type("Pet")
     assert isinstance(pet, t.Union)
     assert [v.tag for v in pet.variants] == ["Dog", "Cat"]
+
+
+# ------------------------------------------------- Codex review pass 4, one test each
+
+
+def test_untyped_secret_containers_are_masked_whole() -> None:
+    api, operation, _ = path_param(
+        {"$ref": "#/components/schemas/Free", "format": "password"}, {"Free": {}}
+    )
+    secret = operation.params[0].type
+    assert redact(api, secret, {"a": "b"}) == "***"
+    assert redact(api, secret, ["a", "b"]) == "***"
+    assert redact(api, secret, "plain") == "***"
+
+
+def test_a_container_type_with_a_password_is_not_a_success() -> None:
+    sibling = {"$ref": "#/components/schemas/Free", "type": "array", "format": "password"}
+    schemas = {"Free": {}, "Holder": holder(k=sibling)}
+    strict = openapi(v31(get(), schemas))
+    assert any(
+        "not masked" in str(d) for d in strict.diagnostics if d.code == "openapi.unsupported"
+    )
+
+
+def test_restated_passwords_follow_the_translated_target() -> None:
+    schemas = {
+        "Flag": {"type": "boolean", "format": "password"},
+        "Secret": SECRET,
+        "Wrapped": {"allOf": [{"$ref": "#/components/schemas/Secret"}]},
+        "Holder": holder(
+            flag={"$ref": "#/components/schemas/Flag", "format": "password"},
+            wrapped={"$ref": "#/components/schemas/Wrapped", "format": "password"},
+        ),
+    }
+    api, diagnostics = translate(v31(get(), schemas))
+    assert api.type("Flag") == t.Alias("Flag", t.Primitive(t.ScalarKind.BOOLEAN, "password"))
+    assert record_fields(api) == {"flag": t.Ref("Flag"), "wrapped": t.Ref("Wrapped")}
+    assert not warned(diagnostics)
+
+
+def test_a_narrowed_away_legacy_null_stays_away() -> None:
+    schemas = {
+        "Legacy": {"type": "string", "nullable": True},
+        "Holder": holder(k={"$ref": "#/components/schemas/Legacy", "type": "string"}),
+    }
+    assert fields_of(v31(get(), schemas)) == {"k": t.Primitive(STRING)}
+
+
+def test_bounds_on_an_untyped_target_are_reported() -> None:
+    schemas = {
+        "Free": {},
+        "Holder": holder(k={"$ref": "#/components/schemas/Free", "minLength": 4}),
+    }
+    api, diagnostics = translate(v31(get(), schemas))
+    assert record_fields(api) == {"k": t.Ref("Free")}
+    assert warned(diagnostics)
+
+
+def test_scalar_no_ops_fold_through_alias_chains() -> None:
+    schemas = {
+        "Key": KEY,
+        "Str": {"$ref": "#/components/schemas/Key", "minItems": 1},
+        "Holder": holder(k={"$ref": "#/components/schemas/Str", "format": "password"}),
+    }
+    got = fields_of(v31(get(), schemas))
+    assert got == {"k": t.Primitive(STRING, "password", t.Constraints(min_length=1, max_length=64))}
+
+
+def test_explicit_discriminator_mappings_match_encoded_references() -> None:
+    dog = {"type": "object", "properties": {"kind": {"type": "string"}}}
+    schemas = {
+        "Dog": dog,
+        "Cat": dog,
+        "Pet": {
+            "oneOf": [
+                {"$ref": "#/components/schemas/%44og"},
+                {"$ref": "#/components/schemas/Cat"},
+            ],
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"canine": "#/components/schemas/Dog"},
+            },
+        },
+    }
+    api, _ = translate(v31(get(), schemas))
+    pet = api.type("Pet")
+    assert isinstance(pet, t.Union)
+    assert [v.tag for v in pet.variants] == ["canine", "Cat"]
+
+
+def test_chain_conflicts_are_reported_once_where_they_arise() -> None:
+    schemas = {
+        "A": {"type": "string", "pattern": "^a"},
+        "B": {"$ref": "#/components/schemas/A", "pattern": "z$"},
+        "C": {"$ref": "#/components/schemas/B", "maxLength": 3},
+        "D": {"$ref": "#/components/schemas/C", "minLength": 1},
+    }
+    _, diagnostics = translate(v31(get(), schemas))
+    conflicts = [d for d in diagnostics if "patterns" in str(d)]
+    assert [d.location for d in conflicts] == ["components.schemas.B"]
+
+
+def test_all_of_over_an_alias_cycle_is_unsupported_not_a_hang() -> None:
+    schemas = {
+        "A": {"$ref": "#/components/schemas/B"},
+        "B": {"$ref": "#/components/schemas/A"},
+        "C": {"allOf": [{"$ref": "#/components/schemas/A"}, {"type": "object"}]},
+    }
+    assert openapi(v31(get(), schemas)).diagnostics.has_errors

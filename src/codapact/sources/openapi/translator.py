@@ -122,6 +122,7 @@ class _Translator:
         self.pending: set[str] = set()
         self.v31 = False
         self.last_target: dict[str, Any] | None = None  # set by scalar_base()
+        self.scalar_bases: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
 
     # ----------------------------------------------------------------- utilities
     def unsupported(self, message: str, where: str) -> None:
@@ -749,14 +750,17 @@ class _Translator:
         types = _intersect_types(
             None if base is None else _types_of(base), _types_of(schema, legacy_null=False)
         )
-        scalar = base is not None and types is not None and types <= _SCALAR_TYPES
+        scalar = base is not None and _is_scalar_types(types)
         # A bare ``type`` that restates the target (an enum's, a record's) needs no copy.
         final = base if base is not None else self.last_target
-        applicable = {
-            k
-            for k in siblings & (_SCALAR_SIBLINGS | {"type"})
-            if final is None or not _restates(final, schema, k)
-        }
+        masked = self.masked(target)
+
+        def restated(key: str) -> bool:
+            if key == "format" and schema[key] == PASSWORD and masked is not None:
+                return masked  # what the translated target does decides, not its source
+            return final is not None and _restates(final, schema, key)
+
+        applicable = {k for k in siblings & (_SCALAR_SIBLINGS | {"type"}) if not restated(k)}
         skipped = siblings - (_SCALAR_SIBLINGS | {"type", "nullable"})
         if scalar:
             skipped -= _NO_OP_ON_SCALARS  # object/array keywords say nothing about a scalar
@@ -779,13 +783,38 @@ class _Translator:
             self.diagnostics.warning("openapi.ref-siblings-ignored", message, where)
         return result
 
+    def masked(self, expr: t.TypeExpr) -> bool | None:
+        """Whether translated ``expr`` is a password scalar (``None``: not translated yet)."""
+        seen: set[str] = set()
+        while True:
+            if isinstance(expr, t.Nullable):
+                expr = expr.inner
+            elif isinstance(expr, t.Ref) and expr.name not in seen:
+                seen.add(expr.name)
+                definition = self.definitions.get(expr.name)
+                if definition is None:
+                    return None
+                if not isinstance(definition, t.Alias):
+                    return False
+                expr = definition.target
+            else:
+                return isinstance(expr, t.Primitive) and expr.format == PASSWORD
+
     def scalar_base(self, ref: Any, where: str) -> dict[str, Any] | None:
         """The plain scalar schema ``ref`` stands for, folding refinements on the way.
 
         ``None`` when the chain meets anything but plain scalar refinements, a cycle,
-        or a reference codapact cannot follow.
+        or a reference codapact cannot follow. ``last_target`` is left at the schema
+        the chain ends at. Results are cached per reference, and folding reports
+        nothing: each step's conflicts are reported where that step is translated.
         """
-        self.last_target = None
+        key = str(ref)
+        if key not in self.scalar_bases:
+            self.scalar_bases[key] = self.fold(ref, where)
+        self.last_target, base = self.scalar_bases[key]
+        return base
+
+    def fold(self, ref: Any, where: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         seen: set[str] = set()
         steps: list[dict[str, Any]] = []
         node: Any = {"$ref": ref}
@@ -794,35 +823,42 @@ class _Translator:
             if seen:
                 steps.append(node)
             if ref in seen or _fragment(ref) is None:
-                return None
+                return None, None
             seen.add(ref)
             try:
                 node = self.pointer(ref, where)
             except (ContractError, Unsupported):  # pragma: no cover - already resolved
-                return None
+                return None, None
         node = {} if node is True else node
-        self.last_target = node if isinstance(node, dict) else None
-        if not isinstance(node, dict) or not _plain_scalar(node):
-            return None
-        base: dict[str, Any] | None = _scalar_part(node)
+        final = node if isinstance(node, dict) else None
+        if final is None or not _plain_scalar(final):
+            return final, None
+        base: dict[str, Any] | None = _scalar_part(final)
         for step in reversed(steps):
-            if base is None or not _plain_scalar({k: v for k, v in step.items() if k != "$ref"}):
-                return None
-            base = self.combine(base, step, where)
-        return base
+            keys = {k for k in step if k != "$ref" and not k.startswith("x-")}
+            keys -= SCHEMA_KEYS_IGNORED
+            if base is not None and _is_scalar_types(_types_of(base)):
+                keys -= _NO_OP_ON_SCALARS
+            if base is None or keys - _SCALAR_SIBLINGS - {"type", "nullable"}:
+                return final, None
+            base = self.combine(base, step, where, report=False)
+        return final, base
 
     def combine(
-        self, base: dict[str, Any], schema: Mapping[str, Any], where: str
+        self, base: dict[str, Any], schema: Mapping[str, Any], where: str, *, report: bool = True
     ) -> dict[str, Any] | None:
         """The plain scalar schema a value matching ``base`` and ``schema`` has."""
         types = _intersect_types(_types_of(base), _types_of(schema, legacy_null=False))
         if schema.get("nullable") is True and types is not None:
             types |= {"null"}  # 3.0-style nullable next to $ref has always added null
-        if types is not None and len(types - {"null"}) != 1:
-            return None  # never, null only, or a union: nothing plain to narrow
+        if types is not None and (len(types - {"null"}) != 1 or not _is_scalar_types(types)):
+            return None  # never, null only, a union or a container: nothing plain to narrow
+        if types is None and set(schema) & (_SCALAR_SIBLINGS - {"format"}):
+            return None  # bounds bind only some JSON types; any cannot say which
         merged = _scalar_part(base)
+        merged.pop("nullable", None)  # folded into ``types``
         mine, theirs = _constraints(base), _constraints(schema)
-        if mine.pattern and theirs.pattern and mine.pattern != theirs.pattern:
+        if report and mine.pattern and theirs.pattern and mine.pattern != theirs.pattern:
             self.diagnostics.warning(
                 "openapi.ref-siblings-ignored",
                 "two different patterns apply next to $ref; codapact keeps the referenced one",
@@ -843,7 +879,7 @@ class _Translator:
             merged[_SECRET] = True
         mine_fmt = None if mine_fmt == PASSWORD else mine_fmt
         their_fmt = None if their_fmt == PASSWORD or not isinstance(their_fmt, str) else their_fmt
-        if mine_fmt and their_fmt and mine_fmt != their_fmt:
+        if report and mine_fmt and their_fmt and mine_fmt != their_fmt:
             self.diagnostics.warning(
                 "openapi.ref-siblings-ignored",
                 f"format {their_fmt!r} next to $ref conflicts with {mine_fmt!r}; "
@@ -906,7 +942,8 @@ class _Translator:
             case "number":
                 return t.Primitive(t.ScalarKind.FLOAT, schema.get("format"), constraints)
             case "boolean":
-                return t.Primitive(t.ScalarKind.BOOLEAN)
+                fmt = PASSWORD if schema.get("format") == PASSWORD else None
+                return t.Primitive(t.ScalarKind.BOOLEAN, fmt)
             case None:
                 # an untyped secret is still a secret
                 fmt = PASSWORD if schema.get("format") == PASSWORD else None
@@ -1084,7 +1121,7 @@ class _Translator:
         non_null = [s for s in members if not (isinstance(s, dict) and s.get("type") == "null")]
         nullable = len(non_null) != len(members)
         discriminator = schema.get("discriminator") or {}
-        mapping = {v: k for k, v in (discriminator.get("mapping") or {}).items()}
+        mapping = {_same_document(v): k for k, v in (discriminator.get("mapping") or {}).items()}
         name = hint if named else self.unique_name(hint)
         self.pending.add(name)
         variants = []
@@ -1095,7 +1132,7 @@ class _Translator:
                 ref = member["$ref"]
                 fragment = _fragment(ref) or str(ref)
                 implicit = fragment.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
-                tag = mapping.get(ref, implicit)
+                tag = mapping.get(_same_document(ref), implicit)
             variants.append(t.Variant(expr, tag))
         if len(variants) == 1:
             self.pending.discard(name)
@@ -1157,6 +1194,12 @@ _STRING_FORMATS = {
 _SCALAR_SIBLINGS = {"format", "minimum", "maximum", "minLength", "maxLength", "pattern"}
 
 
+def _same_document(ref: Any) -> Any:
+    """A key that equal same-document references share, however they are encoded."""
+    fragment = _fragment(ref)
+    return ("#", fragment) if fragment is not None else ref
+
+
 def _fragment(ref: Any) -> str | None:
     """The decoded JSON Pointer of a same-document ``$ref`` (``None`` for any other URI).
 
@@ -1181,6 +1224,10 @@ _NO_OP_ON_SCALARS = {
     "minProperties",
     "maxProperties",
 }
+
+
+def _is_scalar_types(types: set[str] | None) -> bool:
+    return types is not None and types <= _SCALAR_TYPES
 
 
 def _plain_scalar(node: Mapping[str, Any]) -> bool:
