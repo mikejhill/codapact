@@ -1992,7 +1992,7 @@ class Trace:
 
     def __call__(self, request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
         """Log the request line, then the status, size, and elapsed time."""
-        url = context.trace_url() if context.trace_url is not None else request.url
+        url = context.trace_url(request.url) if context.trace_url is not None else request.url
         for secret in sorted(self.secrets, key=len, reverse=True):
             for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
                 url = url.replace(form, "***")
@@ -2007,7 +2007,7 @@ class Trace:
 
 def _show_masked_url(request: HttpRequest, context: CallContext, call_next: Next) -> HttpResponse:
     """Dry-run middleware: the printed request shows ``format: password`` values masked."""
-    url = context.trace_url() if context.trace_url is not None else request.url
+    url = context.trace_url(request.url) if context.trace_url is not None else request.url
     return call_next(HttpRequest(request.method, url, request.headers, request.body))
 
 

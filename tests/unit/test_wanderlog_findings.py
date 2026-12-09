@@ -482,3 +482,35 @@ def test_dry_runs_show_password_values_masked(tmp_path: Path) -> None:
     plain = CallContext(Operation("x", OperationKind.QUERY, (), None))
     with pytest.raises(DryRun):
         _show_masked_url(HttpRequest("GET", "https://t/x"), plain, DryRunTransport().send)
+
+
+def test_numbers_and_additional_readings_are_masked_too() -> None:
+    from codapact.model.types import Field, Record, Union, Variant
+    from codapact.runtime.redact import redact
+
+    plain = Record("P", (Field("k", Primitive(ScalarKind.STRING)),))
+    open_ = Record("O", (), additional=SECRET)
+    api = Api(
+        "T", "1", (), types=(plain, open_, Union("U", (Variant(Ref("P")), Variant(Ref("O")))))
+    )
+    assert redact(api, Ref("U"), {"k": "s"}) == {"k": "***"}
+    assert redact(api, SECRET, 1234) == "***"
+
+
+def test_a_rewritten_url_falls_back_to_the_origin(tmp_path: Path) -> None:
+    from codapact.runtime import RuntimeClient
+
+    api = _contract_api(tmp_path)
+    stream = io.StringIO()
+
+    def rewrite(request: HttpRequest, context: CallContext, call_next: Any) -> HttpResponse:
+        url = request.url.replace("trips.test", "mirror.test")
+        return call_next(HttpRequest(request.method, url, request.headers, request.body))
+
+    client = RuntimeClient(
+        api,
+        transport=FakeTransport(lambda r: json_response(200, {})),
+        middleware=(rewrite, Trace(stream)),
+    )
+    client.call(api.operations[0].name, {"key": "EDITKEY"})
+    assert stream.getvalue().splitlines()[0] == "> GET https://trips.test/***"

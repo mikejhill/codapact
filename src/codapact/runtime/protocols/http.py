@@ -18,7 +18,7 @@ from codapact.runtime.abstractions import HttpRequest, HttpResponse
 from codapact.runtime.auth import AppliedAuth, resolve_auth
 from codapact.runtime.errors import ApiError, ValidationError
 from codapact.runtime.protocols.base import Exchange, parse_json
-from codapact.runtime.redact import MASK, PLACEHOLDER, operation_has_secret, redact_arguments
+from codapact.runtime.redact import MASK, PLACEHOLDER, has_secret, redact_arguments
 
 _JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
 
@@ -41,15 +41,21 @@ class HttpAdapter:
         auth = resolve_auth(exchange.api, operation.auth, exchange.auth)
         request = _build(exchange.base_url, operation, binding, arguments, auth)
 
-        def trace_url() -> str:
+        def trace_url(current: str) -> str:
             """Rebuild the URL with ``format: password`` values in path and query masked."""
-            if not operation_has_secret(exchange.api, operation):
-                return request.url
+            types = {param.name: param.type for param in operation.params}
             in_url = {
                 p.param
                 for p in binding.params
                 if p.location in (ParamLocation.PATH, ParamLocation.QUERY)
+                and p.param in arguments
+                and p.param in types
+                and has_secret(exchange.api, types[p.param])
             }
+            if not in_url:
+                return current
+            if current != request.url:  # middleware rewrote it: the mask no longer fits
+                return exchange.origin_url()
             masked = redact_arguments(exchange.api, operation, arguments, in_url, PLACEHOLDER)
             url = _build(exchange.base_url, operation, binding, masked, auth, body_too=False).url
             return url.replace(PLACEHOLDER, MASK)

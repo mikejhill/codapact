@@ -53,7 +53,7 @@ class GraphQLAdapter:
             operation,
             HttpRequest("POST", url, headers, body),
             auth.authenticators,
-            lambda: url,  # variables travel in the body: the URL holds no arguments
+            lambda current: current,  # variables travel in the body, not the URL
         )
         if response.status in (401, 403) or 300 <= response.status < 400:
             # The credential was refused (or a login page answered): keep the HTTP status,

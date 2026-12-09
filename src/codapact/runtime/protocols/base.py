@@ -52,7 +52,7 @@ class Exchange:
         operation: Operation,
         request: HttpRequest,
         authenticators: Sequence[tuple[AuthScheme, Authenticator]] = (),
-        trace_url: Callable[[], str] | None = None,
+        trace_url: Callable[[str], str] | None = None,
     ) -> HttpResponse:
         """Run the request through middleware, then authenticators, then the transport.
 
@@ -68,14 +68,16 @@ class Exchange:
         if authenticators:
             terminal = _authenticated(self.transport, tuple(authenticators))
         if trace_url is None:  # the adapter cannot mask its own URL (a custom protocol)
-            trace_url = partial(self._guarded_url, operation, request.url)
+            trace_url = partial(self._guarded_url, operation)
         context = CallContext(operation, trace_url=trace_url)
         return chain(self.middleware, context, terminal)(request)
 
     def _guarded_url(self, operation: Operation, url: str) -> str:
         """Show only the base URL's origin when ``operation`` may carry secrets."""
-        if not operation_has_secret(self.api, operation):
-            return url
+        return self.origin_url() if operation_has_secret(self.api, operation) else url
+
+    def origin_url(self) -> str:
+        """The base URL's scheme, host and port (no userinfo), then ``/***``."""
         base = urlsplit(self.base_url)
         port = f":{base.port}" if base.port else ""
         return f"{base.scheme}://{base.hostname or ''}{port}/{MASK}"

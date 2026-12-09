@@ -117,14 +117,12 @@ def _redact(api: Api, types: tuple[TypeExpr | TypeDef, ...], value: Any, mask: s
     if value is None:
         return None
     kinds = _resolve(api, types)
-    if isinstance(value, str):
-        return mask if value and any(_is_secret(k) for k in kinds) else value
+    if not isinstance(value, list | tuple | Mapping):  # numbers too: they are sent as text
+        return mask if value != "" and any(_is_secret(k) for k in kinds) else value
     if isinstance(value, list | tuple):
         items = tuple(k.item for k in kinds if isinstance(k, ListOf))
         return [_redact(api, items, v, mask) for v in value] if items else value
-    if isinstance(value, Mapping):
-        return _redact_mapping(api, kinds, value, mask)
-    return value
+    return _redact_mapping(api, kinds, value, mask)
 
 
 def _redact_mapping(
@@ -142,9 +140,7 @@ def _redact_mapping(
                 extra.append(kind.additional)
     masked: dict[str, Any] = {}
     for key, item in value.items():
-        candidates = by_key.get(key)
-        if candidates is None:
-            candidates = extra
+        candidates = by_key.get(key, []) + extra  # every reading that may apply
         masked[key] = _redact(api, tuple(candidates), item, mask) if candidates else item
     return masked
 

@@ -67,13 +67,14 @@ def send_authorized(
     exchange: Exchange,
     operation: Operation,
     request: HttpRequest,
-    trace_url: Callable[[], str] | None = None,
+    trace_url: Callable[[str], str] | None = None,
 ) -> HttpResponse:
     """Apply the operation's credentials to ``request`` and send it through the exchange.
 
     Static credentials become headers, cookies or query parameters as their schemes say;
     authenticators run innermost, so a retried or refreshed request is decorated again.
-    ``trace_url`` builds the URL to show in traces with ``format: password`` values masked;
+    ``trace_url`` maps the URL being sent to the one traces show, ``format: password`` values
+    masked;
     without it, traces of operations that can carry such values show only the base URL's
     origin.
     """
