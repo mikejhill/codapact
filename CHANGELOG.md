@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.22.3](https://github.com/mikejhill/codapact/compare/v0.22.2...v0.22.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** check out the tag run's own commit ([#122](https://github.com/mikejhill/codapact/issues/122)) ([0bfc7ea](https://github.com/mikejhill/codapact/commit/0bfc7ea7ef34f649f0c85c0b545c98600f85573c))
+
 ## [0.22.2](https://github.com/mikejhill/codapact/compare/v0.22.1...v0.22.2) (2026-12-09)
 
 
