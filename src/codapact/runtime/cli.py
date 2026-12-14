@@ -145,6 +145,14 @@ def json_value(text: str) -> Any:
     return NULL if value is None else value
 
 
+def json_present(text: str) -> Any:
+    """Parse like ``json_value`` for an option whose request cannot carry ``null``."""
+    value = json_value(text)
+    if value is NULL:
+        raise argparse.ArgumentTypeError("null is not allowed here")
+    return value
+
+
 def binary_value(text: str) -> Any:
     """Parse a binary argument: ``@path`` is a file (sent with its name), ``@-`` reads stdin.
 

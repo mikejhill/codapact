@@ -47,7 +47,12 @@ from codapact.runtime.credentials import describe_source
 from codapact.runtime.errors import ApiError, AuthError
 
 SHELLS = ("bash", "zsh", "fish", "powershell")
-TYPE_NAMES = {"integer": "integer", "number": "number", "json_value": "json"}
+TYPE_NAMES = {
+    "integer": "integer",
+    "number": "number",
+    "json_value": "json",
+    "json_present": "json",
+}
 
 # ---------------------------------------------------------------- tree walking
 
@@ -322,6 +327,8 @@ def describe_command(
             argument["required"] = argument["required"] or action.dest in required
             argument["nullable"] = True
             argument["clear_flag"] = clear.option_strings[0]
+        elif getattr(action.type, "__name__", "") == "json_value":
+            argument["nullable"] = True  # takes JSON null as its value
         arguments.append(argument)
     extras = [
         action.option_strings[0]

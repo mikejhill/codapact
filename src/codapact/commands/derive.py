@@ -22,7 +22,7 @@ from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
 from codapact.model.api import Api, HttpBinding, ParamLocation
-from codapact.model.rewrite import admits_null, carries_null, unwrap
+from codapact.model.rewrite import sends_null, unwrap
 from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
 from codapact.surface.model import Method, Namespace, Surface
 
@@ -122,8 +122,9 @@ def _command(
             and kind in (ArgKind.SCALAR, ArgKind.ENUM)
             else None
         )
+        nullable = _takes_null(api, method, param.source.param, param.type)
         # --flag also brings --clear-flag where the request can carry an explicit null
-        cleared = position is None and _clearable(api, method, param.source.param, param.type)
+        cleared = nullable and position is None and not _any(api, param.type)
         while (
             flag.kebab in blocked
             or flag.kebab in used
@@ -157,6 +158,7 @@ def _command(
                 ),
                 positional=position,
                 clear=Name(("clear",) + flag.words) if cleared else None,
+                nullable=nullable,
             )
         )
     return Command(
@@ -175,20 +177,21 @@ def _command(
     )
 
 
-def _clearable(api: Api, method: Method, param: str, expr: TypeExpr) -> bool:
-    """Whether ``--clear-NAME`` can send JSON null for this argument.
+def _takes_null(api: Api, method: Method, param: str, expr: TypeExpr) -> bool:
+    """Whether the argument may be given null: the request sends it (``sends_null``).
 
-    The type must admit null (other than the ``any`` scalar, whose JSON option already
-    takes ``null``), the value must travel where null survives (``carries_null``), and
-    it must not be the parameter pagination advances, which treats null as "first page".
+    The parameter pagination advances is excluded: paging reads null as "first page".
     """
-    resolved = unwrap(api, expr)
-    if isinstance(resolved, Primitive) and resolved.scalar is ScalarKind.ANY:
-        return False
     operation = api.operation(method.operation)
     if operation.pagination is not None and operation.pagination.param == param:
         return False
-    return admits_null(api, expr) and carries_null(api, operation, param)
+    return sends_null(api, operation, param, expr)
+
+
+def _any(api: Api, expr: TypeExpr) -> bool:
+    """Whether ``expr`` is the ``any`` scalar, whose JSON option already takes ``null``."""
+    resolved = unwrap(api, expr)
+    return isinstance(resolved, Primitive) and resolved.scalar is ScalarKind.ANY
 
 
 def _one_of(api: Api, method: Method, args: list[Arg]) -> tuple[tuple[str, ...], ...]:

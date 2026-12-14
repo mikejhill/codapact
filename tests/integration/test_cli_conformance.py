@@ -307,7 +307,15 @@ def test_every_nullable_option_sends_null_with_its_clear_flag(cli: Cli) -> None:
     for listed in cli.json("describe")["commands"]:
         command = cli.json("describe", *listed["command"].split())
         for argument in command["arguments"]:
-            if not argument.get("nullable"):
+            if argument["type"] == "json" and "clear_flag" not in argument:
+                # Without a clear flag, a JSON option takes null only where it is sent.
+                argv = [*sample_argv(command), argument["flag"], "null", "--dry-run"]
+                code, out, err = cli(*argv)
+                if argument.get("nullable"):
+                    assert code == 0, (argv, err)
+                else:
+                    assert code == 2 and "null is not allowed" in err, (argv, err)
+            if "clear_flag" not in argument:
                 continue
             seen += 1
             argv = sample_argv(command)

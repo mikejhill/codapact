@@ -443,7 +443,16 @@ def render_cli(
         "from typing import Any\n",
         *used_imports(
             "codapact.runtime.cli",
-            ["NULL", "CliRuntime", "binary_value", "compact", "integer", "json_value", "number"],
+            [
+                "NULL",
+                "CliRuntime",
+                "binary_value",
+                "compact",
+                "integer",
+                "json_present",
+                "json_value",
+                "number",
+            ],
             "\n".join(handlers + parser_lines) + runtime,
             code_only=True,
         ),
@@ -764,7 +773,8 @@ def _argument(arg: Arg, hint: Callable[[Arg], str] = lambda arg: "") -> list[str
             if not arg.choices:
                 parts.append(f"metavar={_metavar(arg)!r}")
         case ArgKind.JSON:
-            parts += ["type=json_value", 'metavar="JSON"']
+            parser = "json_value" if arg.nullable else "json_present"
+            parts += [f"type={parser}", 'metavar="JSON"']
         case ArgKind.SCALAR:
             parts.extend(_scalar(arg.scalar))
             parts.append(f"metavar={_metavar(arg)!r}")

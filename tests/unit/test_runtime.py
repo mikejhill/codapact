@@ -23,7 +23,7 @@ from codapact.runtime import (
     ValidationError,
 )
 from codapact.runtime.arguments import NULL, UNSET, call_args
-from codapact.runtime.cli import CliRuntime, compact, json_value, render
+from codapact.runtime.cli import CliRuntime, compact, json_present, json_value, render
 from codapact.runtime.codec import Codec
 from codapact.shaping.engine import Shaper
 from tests.support import FakeTransport, Library, Petstore, json_response, library_api, petstore_api
@@ -320,6 +320,9 @@ def test_cli_render_formats() -> None:
 def test_cli_null_is_kept_apart_from_not_given() -> None:
     assert json_value("null") is NULL and json_value('"null"') == "null"
     assert repr(NULL) == "NULL" and type(NULL)() is NULL
+    assert json_present("[]") == []
+    with pytest.raises(argparse.ArgumentTypeError, match="null is not allowed"):
+        json_present("null")
     assert compact({"a": None, "b": NULL, "c": "null"}) == {"b": None, "c": "null"}
 
 
@@ -440,3 +443,40 @@ def test_empty_cursors_end_paging_but_zero_does_not() -> None:
 
     assert all(_ended(c) for c in (None, False, "", [], {}))
     assert not any(_ended(c) for c in (0, 0.0, "0", "a", [1]))
+
+
+def test_sends_null_follows_the_binding_that_runs() -> None:
+    from codapact.model import Alias, Nullable, Ref
+    from codapact.model.api import CustomBinding
+    from codapact.model.rewrite import sends_null
+
+    api = petstore_api()
+    listing = api.operation("list_pets")
+    nullable = Nullable(Primitive(ScalarKind.INTEGER))
+    assert not sends_null(api, listing, "limit", nullable)  # a query value drops null
+    custom = dataclasses.replace(listing, bindings=(CustomBinding("rpc"), *listing.bindings))
+    assert sends_null(api, custom, "limit", nullable)  # the custom handler gets None
+    assert not sends_null(api, custom, "limit", Primitive(ScalarKind.STRING))
+    unbound = dataclasses.replace(listing, bindings=())
+    assert sends_null(api, unbound, "limit", nullable)
+    graphql = library_api()
+    titles = graphql.operation("book_titles")
+    graphql = dataclasses.replace(
+        graphql, types=(*graphql.types, Alias("DateTime", Primitive(ScalarKind.ANY)))
+    )
+    # GraphQL custom scalars alias the any scalar; only an explicit Nullable takes null.
+    assert not sends_null(graphql, titles, "genre", Ref("DateTime"))
+    assert sends_null(graphql, titles, "genre", Nullable(Ref("DateTime")))
+
+
+def test_describe_marks_json_options_that_take_null() -> None:
+    from codapact.runtime.cli_tools import Leaf, describe_command
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--payload", dest="p_payload", type=json_value)
+    parser.add_argument("--filter", dest="p_filter", type=json_present)
+    arguments = describe_command("x", Leaf(("cmd",), parser, ""))["arguments"]
+    assert [(a["flag"], a["type"], a.get("nullable")) for a in arguments] == [
+        ("--payload", "json", True),
+        ("--filter", "json", None),
+    ]

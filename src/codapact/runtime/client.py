@@ -18,7 +18,7 @@ from codapact import __version__
 from codapact.core.errors import ConfigError
 from codapact.core.net import SafeHttpClient, validate_url
 from codapact.model.api import Api, CursorPagination, HttpBinding, Operation, PagePagination
-from codapact.model.rewrite import admits_null, carries_null, unwrap
+from codapact.model.rewrite import sends_null, unwrap
 from codapact.model.serialize import loads
 from codapact.model.types import Primitive, ScalarKind
 from codapact.runtime.abstractions import AuthProvider, Middleware, ProtocolAdapter, Transport
@@ -193,8 +193,8 @@ class RuntimeClient:
                 if param.required:
                     raise ValidationError(f"{operation.name}.{param.name}", "is required")
                 continue
-            if arguments[param.name] is None and not (
-                admits_null(self.api, param.type) and carries_null(self.api, operation, param.name)
+            if arguments[param.name] is None and not sends_null(
+                self.api, operation, param.name, param.type
             ):
                 # None means "omit" unless null can be sent: the type admits it and the
                 # binding carries it (a JSON body, GraphQL variables).
