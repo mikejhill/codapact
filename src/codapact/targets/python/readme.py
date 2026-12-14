@@ -223,6 +223,7 @@ def _source(api: Api, settings: ReadmeSettings, name: str, version: str) -> str:
     if not _has_source(settings):
         return ""
     rows = []
+    hashed = False
     if settings.docs:
         rows.append(("API", f"[{name}]({settings.docs})"))
     for contract_settings in settings.contracts or (None,):
@@ -245,18 +246,30 @@ def _source(api: Api, settings: ReadmeSettings, name: str, version: str) -> str:
             contract += f", pinned copy of <{one.upstream}>"
         if settings.contracts and one.sha256:
             contract += f", SHA-256 `{one.sha256}`"
+            hashed = True
         rows.append((label, contract))
     if api.version:
         rows.append(("Version", f"`{api.version}`"))
     if settings.sha256 and not settings.contracts:
         rows.append(("SHA-256", f"`{settings.sha256}`"))
+        hashed = True
     rows.append(("Generator", f"[Codapact]({CODAPACT_URL}) `{version}`"))
     table = "".join(f"| {key} | {value} |\n" for key, value in rows)
+    note = (
+        "\nThe SHA-256 of a UTF-8 contract reads CRLF line endings as LF, so every "
+        "checkout matches:\n\n"
+        "```\n"
+        "python -c \"import hashlib, sys; data = open(sys.argv[1], 'rb').read(); "
+        "print(hashlib.sha256(data.replace(b'\\r\\n', b'\\n')).hexdigest())\" FILE\n"
+        "```\n"
+        if hashed
+        else ""
+    )
     return (
         "## API source\n\n"
         "Generated from this exact contract; regenerating it with the same Codapact "
         "version reproduces the code byte for byte.\n\n"
-        f"| | |\n| --- | --- |\n{table}"
+        f"| | |\n| --- | --- |\n{table}{note}"
     )
 
 

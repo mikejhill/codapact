@@ -54,6 +54,24 @@ def _lf(data: bytes) -> bytes:
     return data.replace(b"\r\n", b"\n")
 
 
+def input_digest(data: bytes) -> str:
+    """SHA-256 of an input file (project file, contract), ignoring CRLF line endings.
+
+    Git's ``core.autocrlf=true`` checks text files out with CRLF endings on Windows;
+    the same file must record the same digest on every platform, or a manifest
+    regenerated there looks like drift. Only UTF-8 text is normalized: in UTF-16
+    or UTF-32 (e.g. JSON) the bytes ``0D 0A`` need not be a line break. Those
+    encodings put NUL bytes in ASCII text, which UTF-8 text never contains.
+    """
+    if b"\r\n" not in data or b"\x00" in data:
+        return _digest(data)
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _digest(data)
+    return _digest(_lf(data))
+
+
 def _pristine(current: bytes, digest: str | None) -> bool:
     """Whether ``current`` is the generated file, perhaps checked out with CRLF endings.
 

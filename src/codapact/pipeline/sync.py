@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import difflib
-import hashlib
 import os
 import tempfile
 from dataclasses import dataclass
@@ -13,7 +12,7 @@ from typing import Any
 
 from codapact.core.errors import CodapactError
 from codapact.pipeline.config import ProjectConfig, SourceConfig
-from codapact.pipeline.writer import read_manifest
+from codapact.pipeline.writer import input_digest, read_manifest
 from codapact.sources.loader import Fetcher, SourceDocument, parse_structured
 
 
@@ -103,7 +102,7 @@ def sync(
     written = write and state is not SyncState.CURRENT
     if written:
         _atomic(local, remote.content)
-    digest = hashlib.sha256(local.read_bytes()).hexdigest() if local.is_file() else None
+    digest = input_digest(local.read_bytes()) if local.is_file() else None
     order = tuple(s.name for s in config.sources) if config.merged else ()
     behind = tuple(
         root

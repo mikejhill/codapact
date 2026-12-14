@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import io
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -136,6 +139,44 @@ def test_writer_accepts_crlf_checkouts(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_bytes(b"one\r\nedited\r\n")
     with pytest.raises(OwnershipError, match="not an unmodified"):
         writer.plan(tmp_path, files[:1])
+
+
+def test_manifest_digests_ignore_crlf_inputs(tmp_path: Path) -> None:
+    """A Windows (core.autocrlf) checkout of the inputs records the same manifest."""
+
+    def manifest(root: Path, endings: bytes) -> dict[str, Any]:
+        root.mkdir()
+        for name in ("codapact.yaml", "openapi.yaml"):
+            data = (EXAMPLES / "petstore" / name).read_bytes().replace(b"\r\n", b"\n")
+            (root / name).write_bytes(data.replace(b"\n", endings))
+        (root / "ops.graphql").write_bytes(b"query A { a }" + endings)
+        config = ProjectConfig.load(root / "codapact.yaml")
+        source = dataclasses.replace(config.source, documents=("ops.graphql",))
+        config = dataclasses.replace(config, source=source, sources=(source,))
+        result = Pipeline(default_registry()).run(config)
+        assert not result.diagnostics.has_errors
+        data = json.loads((root / "generated/python" / writer.MANIFEST).read_text("utf-8"))
+        return {k: v for k, v in data.items() if k != "generated_at"}
+
+    lf, crlf = manifest(tmp_path / "lf", b"\n"), manifest(tmp_path / "crlf", b"\r\n")
+    assert lf == crlf
+    assert lf["config_sha256"] == writer.input_digest(
+        (tmp_path / "crlf" / "codapact.yaml").read_bytes()
+    )
+    assert lf["source"]["documents"] == {"ops.graphql": writer.input_digest(b"query A { a }\n")}
+
+
+def test_input_digest_only_normalizes_crlf() -> None:
+    assert writer.input_digest(b"a\r\nb\r\n") == writer.input_digest(b"a\nb\n")
+    assert writer.input_digest(b"a\rb") != writer.input_digest(b"a\nb")  # lone CR is content
+    assert writer.input_digest(b"a\n") == hashlib.sha256(b"a\n").hexdigest()  # LF unchanged
+    utf16 = '{"x": "\u0a0d"}'.encode("utf-16-le")  # holds 0D 0A, no line break
+    assert b"\r\n" in utf16
+    assert writer.input_digest(utf16) == hashlib.sha256(utf16).hexdigest()
+    big = b"x" * 1000 + "\U0001f600\n".encode()  # LF only: hashed without decoding
+    assert writer.input_digest(big) == hashlib.sha256(big).hexdigest()
+    latin1 = "caf\xe9\r\n".encode("latin-1")  # not UTF-8: hashed as is
+    assert writer.input_digest(latin1) == hashlib.sha256(latin1).hexdigest()
 
 
 def test_writer_rejects_symlinks_and_collisions(tmp_path: Path) -> None:
