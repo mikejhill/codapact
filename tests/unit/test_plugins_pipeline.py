@@ -4,6 +4,7 @@ import io
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -261,3 +262,32 @@ def test_cli_reports_errors(tmp_path: Path) -> None:
         "inspect", "model", "--source", str(tmp_path / "x.yaml"), "--target", "python", "--out", "o"
     )
     assert code == 1
+
+
+def test_external_targets_get_null_options_only_when_they_declare_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import codapact.plugins.external as external
+    from codapact.plugins.protocol import COMMAND_NULLS
+
+    sent: list[str] = []
+
+    def run(argv: list[str], stdin: str, timeout: float) -> str:
+        sent.append(stdin)
+        return json.dumps({"protocol_version": 1, "files": []})
+
+    monkeypatch.setattr(external, "_run", run)
+
+    def arg_keys(text: str) -> set[str]:
+        def walk(group: dict[str, Any]) -> set[str]:
+            found = {k for c in group.get("commands", []) for a in c["args"] for k in a}
+            return found.union(*(walk(g) for g in group.get("groups", [])))
+
+        return walk(json.loads(text)["commands"]["root"])
+
+    request = request_for(library_api())  # GraphQL arguments are nullable
+    ExternalTarget("old", ("x",), frozenset(), True).generate(request)
+    ExternalTarget("new", ("x",), frozenset({COMMAND_NULLS}), True).generate(request)
+    assert not {"clear", "nullable"} & arg_keys(sent[0])
+    assert {"clear", "nullable"} <= arg_keys(sent[1])
+    decode_request(sent[0])

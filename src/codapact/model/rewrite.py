@@ -73,22 +73,36 @@ def admits_null(api: Api, expr: TypeExpr, *, any_scalar: bool = True) -> bool:
     return False
 
 
-def sends_null(api: Api, operation: Operation, param: str, expr: TypeExpr) -> bool:
+def sends_null(
+    api: Api, operation: Operation, param: str, expr: TypeExpr, protocol: str | None = None
+) -> bool:
     """Whether ``None`` for a value of type ``expr`` under ``param`` is sent as JSON null.
 
     ``param`` is the operation parameter carrying the value (a flattened field's
-    record). A custom protocol binding wins and receives any value its type admits.
-    GraphQL marks nullability explicitly, so its custom scalars (aliases of ``any``)
-    do not admit null by themselves. Over HTTP only a JSON request body (or a field of
-    one) carries null: query, header, cookie, and path values and form or multipart
-    bodies drop it or cannot spell it.
+    record). ``protocol`` names the adapter that runs the operation (``custom``,
+    ``http``, ``graphql``, or another name for an adapter of the caller's own); by
+    default it is the first binding in the runtime's default order: custom, HTTP,
+    GraphQL. A custom protocol receives any value its type admits. GraphQL marks
+    nullability explicitly, so its custom scalars (aliases of ``any``) do not admit
+    null by themselves. Over HTTP only a JSON request body (or a field of one)
+    carries null: query, header, cookie, and path values and form or multipart bodies
+    drop it or cannot spell it.
     """
-    # The same order RuntimeClient tries: custom protocols, then HTTP, then GraphQL.
-    if operation.binding(CustomBinding) is not None:
-        return admits_null(api, expr)
+    if protocol is None:
+        protocol = (
+            "custom"
+            if operation.binding(CustomBinding) is not None
+            else "http"
+            if operation.binding(HttpBinding) is not None
+            else "graphql"
+            if operation.binding(GraphQLBinding) is not None
+            else ""
+        )
     binding = operation.binding(HttpBinding)
-    if binding is None:
-        return admits_null(api, expr, any_scalar=operation.binding(GraphQLBinding) is None)
+    if protocol == "graphql":
+        return admits_null(api, expr, any_scalar=False)
+    if protocol != "http" or binding is None:
+        return admits_null(api, expr)
     placement = next((p for p in binding.params if p.param == param), None)
     if placement is None or placement.location is not ParamLocation.BODY:
         return False

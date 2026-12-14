@@ -122,11 +122,10 @@ class RuntimeClient:
         """Run ``before`` hooks, encode, and execute; the result is not yet hooked."""
         if self._hooks:
             arguments = run_before(self._hooks, operation, arguments)
-        encoded = self._encode(operation, arguments)
-        for adapter in self._adapters:
-            if adapter.supports(operation):
-                return adapter.call(operation, encoded)
-        raise ClientError(f"no protocol adapter can execute {operation.name!r}")
+        adapter = next((a for a in self._adapters if a.supports(operation)), None)
+        if adapter is None:
+            raise ClientError(f"no protocol adapter can execute {operation.name!r}")
+        return adapter.call(operation, self._encode(operation, arguments, _protocol(adapter)))
 
     def paginate(
         self, operation_name: str, arguments: dict[str, Any], *, max_items: int | None = None
@@ -180,7 +179,9 @@ class RuntimeClient:
         except KeyError:
             raise ClientError(f"unknown operation {name!r}") from None
 
-    def _encode(self, operation: Operation, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _encode(
+        self, operation: Operation, arguments: dict[str, Any], protocol: str | None = None
+    ) -> dict[str, Any]:
         known = {p.name for p in operation.params}
         unknown = set(arguments) - known
         if unknown:
@@ -194,7 +195,7 @@ class RuntimeClient:
                     raise ValidationError(f"{operation.name}.{param.name}", "is required")
                 continue
             if arguments[param.name] is None and not sends_null(
-                self.api, operation, param.name, param.type
+                self.api, operation, param.name, param.type, protocol
             ):
                 # None means "omit" unless null can be sent: the type admits it and the
                 # binding carries it (a JSON body, GraphQL variables).
@@ -211,6 +212,17 @@ class RuntimeClient:
                 else value
             )
         return encoded
+
+
+def _protocol(adapter: ProtocolAdapter) -> str:
+    """Name the protocol an adapter speaks, for ``sends_null``."""
+    if isinstance(adapter, CustomAdapter):
+        return "custom"
+    if isinstance(adapter, HttpAdapter):
+        return "http"
+    if isinstance(adapter, GraphQLAdapter):
+        return "graphql"
+    return type(adapter).__name__
 
 
 _LINK = re.compile(r"(?i)https?://|\.{0,2}/")

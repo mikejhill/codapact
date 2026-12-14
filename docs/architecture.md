@@ -107,6 +107,11 @@ Enforced by `tests/unit/test_architecture.py` (AST import scan):
 missing any token fails before generation with `CapabilityError`, rather than emitting code
 that silently mishandles the feature.
 
+Optional tokens add data to the request rather than gate it: a target that lists
+`commands:nulls` gets each command argument's `clear` (the `--clear-NAME` flag that sends
+JSON null) and `nullable`; other targets get a command tree without them, so decoders
+that reject unknown fields keep working.
+
 ## Runtime
 
 - `RuntimeClient(api, base_url, auth, transport, middleware, adapters, …)`:

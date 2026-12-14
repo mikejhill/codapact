@@ -502,3 +502,51 @@ def test_argument_schemas_refuse_null_where_the_option_does() -> None:
     jsonschema.validate({"a": None}, strict)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(None, strict)
+
+
+def test_null_rules_follow_the_adapter_the_client_runs() -> None:
+    from codapact.model import Nullable
+    from codapact.runtime.protocols.graphql import GraphQLAdapter
+
+    api = petstore_api()
+    graphql_binding = dataclasses.replace(
+        library_api().operation("book_titles").bindings[0], variables=(("limit", "limit"),)
+    )
+    api = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(
+                o,
+                params=tuple(
+                    dataclasses.replace(p, type=Nullable(Primitive(ScalarKind.INTEGER)))
+                    if p.name == "limit"
+                    else p
+                    for p in o.params
+                ),
+                bindings=(*o.bindings, graphql_binding),
+            )
+            if o.name == "list_pets"
+            else o
+            for o in api.operations
+        ),
+    )
+    transport = FakeTransport(lambda r: json_response(200, {"data": {"books": []}}))
+    client = RuntimeClient(
+        api,
+        transport=transport,
+        auth=AUTH,
+        middleware=(),
+        adapters=(GraphQLAdapter,),
+        response_validation="off",
+    )
+    client.call("list_pets", {"limit": None})  # GraphQL sends the null HTTP would drop
+    assert json.loads(transport.requests[0].body or b"")["variables"]["limit"] is None
+
+
+def test_client_names_protocols_of_custom_adapters() -> None:
+    from codapact.runtime.client import _protocol
+
+    class Mine:
+        pass
+
+    assert _protocol(Mine()) == "Mine"  # ty: ignore[invalid-argument-type]

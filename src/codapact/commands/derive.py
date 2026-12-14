@@ -21,7 +21,7 @@ from __future__ import annotations
 from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
-from codapact.model.api import Api, HttpBinding, ParamLocation
+from codapact.model.api import Api, HttpBinding, Operation, ParamLocation
 from codapact.model.rewrite import sends_null, unwrap
 from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
 from codapact.surface.model import Method, Namespace, Surface
@@ -110,11 +110,12 @@ def _command(
     used: set[str] = set()
     shadows: list[str] = []
     positions = _path_positions(api, method)
+    operation = api.operation(method.operation)
     for param in method.params:
         flag = param.name
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
-        nullable = _takes_null(api, method, param.source.param, param.type)
+        nullable = _takes_null(api, operation, param.source.param, param.type)
         # A value that may be null (a custom protocol's path input) stays an option, so
         # its --clear-flag can stand in for it.
         position = (
@@ -180,12 +181,11 @@ def _command(
     )
 
 
-def _takes_null(api: Api, method: Method, param: str, expr: TypeExpr) -> bool:
+def _takes_null(api: Api, operation: Operation, param: str, expr: TypeExpr) -> bool:
     """Whether the argument may be given null: the request sends it (``sends_null``).
 
     The parameter pagination advances is excluded: paging reads null as "first page".
     """
-    operation = api.operation(method.operation)
     if operation.pagination is not None and operation.pagination.param == param:
         return False
     return sends_null(api, operation, param, expr)
