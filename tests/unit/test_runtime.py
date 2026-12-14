@@ -597,3 +597,22 @@ def test_clear_flags_must_be_written_in_full() -> None:
     _no_abbreviated_switches(parser, ["--clear-name-suffix", "--name", "x"])
     with pytest.raises(SystemExit):
         _no_abbreviated_switches(parser, ["--clear-name"])
+
+
+def test_abbreviation_guard_reads_short_option_clusters_like_argparse() -> None:
+    from codapact.runtime.cli import _no_abbreviated_switches
+
+    runtime = CliRuntime("p", "P", {})
+    root = argparse.ArgumentParser()
+    root.add_argument("-v", action="store_true")
+    root.add_argument("-o")
+    commands = root.add_subparsers(dest="command")
+    commands.add_parser("table")
+    update = commands.add_parser("update")
+    group = update.add_mutually_exclusive_group()
+    group.add_argument("--name-suffix", dest="p_name_suffix")
+    runtime.add_clear_option(update, group, "--clear-name-suffix", "p_name_suffix", "--name-suffix")
+    for words in (["-vo", "table"], ["-vojson"], ["-v", "-o", "table"]):
+        with pytest.raises(SystemExit):
+            _no_abbreviated_switches(root, [*words, "update", "--clear-name"])
+    _no_abbreviated_switches(root, ["-vo", "table", "update", "--clear-name-suffix"])

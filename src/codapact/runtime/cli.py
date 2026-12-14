@@ -2341,10 +2341,18 @@ def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[st
         if name.startswith("--") and name not in options:
             found = {options[o] for o in options if o.startswith(name)}
             action = found.pop() if len(found) == 1 else None
+        elif name.startswith("--"):
+            action = options.get(name)
         else:
-            action = options.get(name[:2] if not name.startswith("--") else name)
-            if action is not None and not name.startswith("--") and len(name) > 2:
-                eq = "="  # -ojson carries its value
+            # A short-option cluster (-vo json, -vojson): switches up to the first option
+            # that takes a value, which takes the rest of the word or the next word.
+            action = None
+            for index in range(1, len(name)):
+                action = options.get("-" + name[index])
+                if action is None or action.nargs != 0:
+                    if action is not None and index + 1 < len(name):
+                        eq = "="  # -ojson carries its value
+                    break
         skip = action is not None and action.nargs != 0 and not eq
         if name in options or not name.startswith("--"):
             continue
