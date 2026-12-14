@@ -111,36 +111,41 @@ def _command(
     shadows: list[str] = []
     positions = _path_positions(api, method)
     operation = api.operation(method.operation)
+    natural = {param.name.kebab for param in method.params}
     for param in method.params:
         flag = param.name
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
         nullable = _takes_null(api, operation, param.source.param, param.type)
-        # A value that may be null (a custom protocol's path input) stays an option, so
-        # its --clear-flag can stand in for it.
         position = (
             positions.get(param.source.param)
             if param.required
             and param.default is None
             and param.source.field is None
             and kind in (ArgKind.SCALAR, ArgKind.ENUM)
-            and not nullable
             else None
         )
-        # --flag also brings --clear-flag where the request can carry an explicit null
-        cleared = nullable and position is None and not _any(api, param.type)
         while (
             flag.kebab in blocked
             or flag.kebab in used
             or (negated and f"no-{flag.kebab}" in used | blocked)
-            or (cleared and f"clear-{flag.kebab}" in used | blocked)
         ):
             flag = Name(("arg",) + flag.words)
         used.add(flag.kebab)
         if negated:
             used.add(f"no-{flag.kebab}")
+        # --flag also brings --clear-flag where the request can carry an explicit null.
+        # The clear flag is extra: it never renames a parameter's flag or moves a
+        # positional, and is left out where any parameter's own name already takes it.
+        clear = Name(("clear",) + flag.words)
+        cleared = (
+            nullable
+            and position is None
+            and not _any(api, param.type)
+            and clear.kebab not in used | blocked | natural
+        )
         if cleared:
-            used.add(f"clear-{flag.kebab}")
+            used.add(clear.kebab)
         if flag.kebab in GLOBAL_FLAGS:
             shadows.append(flag.kebab)
         args.append(
@@ -161,7 +166,7 @@ def _command(
                     if part is not None
                 ),
                 positional=position,
-                clear=Name(("clear",) + flag.words) if cleared else None,
+                clear=clear if cleared else None,
                 nullable=nullable,
             )
         )

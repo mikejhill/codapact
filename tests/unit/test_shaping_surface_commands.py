@@ -222,6 +222,7 @@ def _clear_flags(
     path: str = "/pets",
     paging: bool = False,
     custom: bool = False,
+    second: str = "clear_note",
 ) -> dict[str, str | None]:
     """Derive ``list_pets`` with ``limit`` renamed to ``note`` and ``cursor`` to ``clear_note``.
 
@@ -231,7 +232,7 @@ def _clear_flags(
     from codapact.model import Union as UnionDef
 
     del Nullable, Primitive, ScalarKind
-    steps = [{"rename": {"params": {"list_pets.limit": "note", "list_pets.cursor": "clear_note"}}}]
+    steps = [{"rename": {"params": {"list_pets.limit": "note", "list_pets.cursor": second}}}]
     if paging:
         steps.insert(0, PAGINATE)
     api = shape(*steps).api
@@ -285,11 +286,14 @@ def test_nullable_body_options_get_a_clear_flag_that_does_not_collide() -> None:
 
     note = Nullable(Primitive(ScalarKind.STRING))
     found = _clear_flags({"note": note, "status": Ref("MaybeText")})
-    # note comes first and takes --clear-note, so the cursor param becomes --arg-clear-note.
-    assert found == {"note": "clear-note", "arg-clear-note": None, "status": "clear-status"}
+    # The cursor param's own name is --clear-note, so note gets no clear flag and no
+    # parameter is renamed: an existing invocation keeps its meaning.
+    assert found == {"note": None, "clear-note": None, "status": "clear-status"}
+    found = _clear_flags({"note": note}, second="memo")
+    assert found == {"note": "clear-note", "memo": None, "status": None}
     # A null literal, and a union with a null-admitting variant, also admit null.
-    found = _clear_flags({"note": Literal(None), "status": Ref("TextOrNothing")})
-    assert found == {"note": "clear-note", "arg-clear-note": None, "status": "clear-status"}
+    found = _clear_flags({"note": Literal(None), "status": Ref("TextOrNothing")}, second="memo")
+    assert found == {"note": "clear-note", "memo": None, "status": "clear-status"}
     # A body value whose type does not admit null gets no clear flag.
     assert _clear_flags({"note": note})["status"] is None
 
@@ -302,11 +306,12 @@ def test_clear_flags_only_where_the_request_can_carry_null() -> None:
     assert _clear_flags({"note": note}, "query") == unclearable
     assert _clear_flags({"note": note}, "header") == unclearable
     assert _clear_flags({"note": note}, media="application/x-www-form-urlencoded") == unclearable
-    assert _clear_flags({"note": note}, media="application/vnd.api+json")["note"] == "clear-note"
+    json_api = _clear_flags({"note": note}, media="application/vnd.api+json", second="memo")
+    assert json_api["note"] == "clear-note"
     # The parameter pagination advances treats null as "first page": no clear flag.
-    cursor: dict[str, TypeExpr] = {"note": note, "clear_note": note}
-    assert _clear_flags(cursor)["arg-clear-note"] == "clear-arg-clear-note"
-    assert _clear_flags(cursor, paging=True)["arg-clear-note"] is None
+    cursor: dict[str, TypeExpr] = {"note": note, "memo": note}
+    assert _clear_flags(cursor, second="memo")["memo"] == "clear-memo"
+    assert _clear_flags(cursor, paging=True, second="memo")["memo"] is None
     # The any scalar takes JSON null directly, so it gets no extra flag.
     assert _clear_flags({"note": Primitive(ScalarKind.ANY)}) == unclearable
     # A positional path parameter emits no clear flag, so it reserves no name either.
@@ -314,11 +319,11 @@ def test_clear_flags_only_where_the_request_can_carry_null() -> None:
         {"note": note}, "mixed", required=frozenset({"note"}), path="/pets/{limit}"
     )
     assert found == {"note": None, "clear-note": None, "status": None}
-    # A custom protocol takes null even through its placeholder path: an option, cleared.
+    # A custom protocol's placeholder path input stays positional, as before: no clear flag.
     found = _clear_flags(
         {"note": note}, "mixed", required=frozenset({"note"}), path="/pets/{limit}", custom=True
     )
-    assert found["note"] == "clear-note"
+    assert found["note"] is None
 
 
 def test_reserved_flags_are_prefixed() -> None:

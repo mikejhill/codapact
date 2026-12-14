@@ -550,3 +550,17 @@ def test_client_names_protocols_of_custom_adapters() -> None:
         pass
 
     assert _protocol(Mine()) == "Mine"  # ty: ignore[invalid-argument-type]
+
+
+def test_clear_option_yields_to_an_extension_option() -> None:
+    runtime = CliRuntime("p", "P", {})
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--clear-cache", action="store_true")  # from cli.extensions
+    parser = argparse.ArgumentParser(parents=[common])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cache", dest="p_cache")
+    runtime.add_clear_option(parser, group, "--clear-cache", "p_cache", "--cache")
+    group.add_argument("--note", dest="p_note")
+    runtime.add_clear_option(parser, group, "--clear-note", "p_note", "--note")
+    args = parser.parse_args(["--clear-cache", "--clear-note"])
+    assert args.clear_cache is True and args.p_cache is None and args.p_note is NULL

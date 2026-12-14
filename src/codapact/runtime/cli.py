@@ -836,6 +836,25 @@ class CliRuntime:
         if getattr(args, dest, None) is None:
             raise CodapactError(f"missing required argument {label}")
 
+    def add_clear_option(
+        self,
+        parser: argparse.ArgumentParser,
+        group: argparse._MutuallyExclusiveGroup,
+        flag: str,
+        dest: str,
+        target: str,
+    ) -> None:
+        """Add ``--clear-NAME``, which sends JSON null for ``target``, to its group.
+
+        Skipped when the command already has ``flag`` (a ``cli.extensions`` option),
+        so an extension never stops the CLI from starting.
+        """
+        if flag in parser._option_string_actions:
+            return
+        group.add_argument(
+            flag, dest=dest, action="store_const", const=NULL, help=f"send null for {target}"
+        )
+
     def add_confirm_option(self, parser: argparse.ArgumentParser) -> None:
         """Add ``--yes`` to a destructive command."""
         parser.add_argument("--yes", "-y", action="store_true", help="do not ask for confirmation")

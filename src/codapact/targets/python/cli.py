@@ -444,7 +444,6 @@ def render_cli(
         *used_imports(
             "codapact.runtime.cli",
             [
-                "NULL",
                 "CliRuntime",
                 "binary_value",
                 "compact",
@@ -683,15 +682,15 @@ def _command_parser(
         # a required option.
         parts = [p for p in parts if p != "required=True"]
         clear = [
+            var,
+            "g",
             repr("--" + arg.clear.kebab),
-            f"dest={_dest(arg)!r}",
-            'action="store_const"',
-            "const=NULL",
-            f"help={'send null for --' + arg.flag.kebab!r}",
+            repr(_dest(arg)),
+            repr("--" + arg.flag.kebab),
         ]
         lines.append(f"    g = {var}.add_mutually_exclusive_group(required={arg.required})")
         lines.append(f"    g.add_argument({', '.join(parts)})")
-        lines.append(f"    g.add_argument({', '.join(clear)})")
+        lines.append(f"    RUNTIME.add_clear_option({', '.join(clear)})")
     if command.paginated:
         lines.append(f"    RUNTIME.add_paging_options({var})")
     if command.destructive:
