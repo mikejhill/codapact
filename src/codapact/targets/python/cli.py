@@ -443,7 +443,15 @@ def render_cli(
         "from typing import Any\n",
         *used_imports(
             "codapact.runtime.cli",
-            ["CliRuntime", "binary_value", "compact", "integer", "json_value", "number"],
+            [
+                "CliRuntime",
+                "binary_value",
+                "compact",
+                "integer",
+                "json_present",
+                "json_value",
+                "number",
+            ],
             "\n".join(handlers + parser_lines) + runtime,
             code_only=True,
         ),
@@ -666,7 +674,23 @@ def _command_parser(
         return f"{fields} Schema: {schema_at}" if fields else ""
 
     for arg in command.args:
-        lines.append(f"    {var}.add_argument({', '.join(_argument(arg, with_schema))})")
+        parts = _argument(arg, with_schema)
+        if arg.clear is None:
+            lines.append(f"    {var}.add_argument({', '.join(parts)})")
+            continue
+        # A nullable option and its --clear-NAME exclude each other; either satisfies
+        # a required option.
+        parts = [p for p in parts if p != "required=True"]
+        clear = [
+            var,
+            "g",
+            repr("--" + arg.clear.kebab),
+            repr(_dest(arg)),
+            repr("--" + arg.flag.kebab),
+        ]
+        lines.append(f"    g = {var}.add_mutually_exclusive_group(required={arg.required})")
+        lines.append(f"    g.add_argument({', '.join(parts)})")
+        lines.append(f"    RUNTIME.add_clear_option({', '.join(clear)})")
     if command.paginated:
         lines.append(f"    RUNTIME.add_paging_options({var})")
     if command.destructive:
@@ -695,9 +719,10 @@ def _usage(command: Command) -> str:
     for arg in command.args:
         if arg.required and arg.positional is None:
             if arg.kind is ArgKind.ENUM:
-                parts.append(f"--{arg.flag.kebab} {{{','.join(arg.choices)}}}")
+                option = f"--{arg.flag.kebab} {{{','.join(arg.choices)}}}"
             else:
-                parts.append(_required_option(arg))
+                option = _required_option(arg)
+            parts.append(f"({option} | --{arg.clear.kebab})" if arg.clear else option)
     return " ".join(["%(prog)s", *(p.replace("%", "%%") for p in parts), "[options]"])
 
 
@@ -747,7 +772,8 @@ def _argument(arg: Arg, hint: Callable[[Arg], str] = lambda arg: "") -> list[str
             if not arg.choices:
                 parts.append(f"metavar={_metavar(arg)!r}")
         case ArgKind.JSON:
-            parts += ["type=json_value", 'metavar="JSON"']
+            parser = "json_value" if arg.nullable else "json_present"
+            parts += [f"type={parser}", 'metavar="JSON"']
         case ArgKind.SCALAR:
             parts.extend(_scalar(arg.scalar))
             parts.append(f"metavar={_metavar(arg)!r}")

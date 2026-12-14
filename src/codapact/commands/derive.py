@@ -9,6 +9,7 @@ Mapping rules:
 | required path param        | positional ``VALUE`` (or ``--flag``) |
 | scalar argument            | ``--flag VALUE``                     |
 | boolean argument           | ``--flag`` / ``--no-flag``           |
+| nullable argument          | also ``--clear-flag`` (sends null)   |
 | enum argument              | ``--flag {choices}``                 |
 | list of scalars or enums   | repeated ``--flag``                  |
 | record, union, map, any    | ``--flag JSON`` or ``--flag @file``  |
@@ -20,7 +21,8 @@ from __future__ import annotations
 from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
-from codapact.model.api import Api, HttpBinding, ParamLocation
+from codapact.model.api import Api, HttpBinding, Operation, ParamLocation
+from codapact.model.rewrite import sends_null, unwrap
 from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
 from codapact.surface.model import Method, Namespace, Surface
 
@@ -108,10 +110,21 @@ def _command(
     used: set[str] = set()
     shadows: list[str] = []
     positions = _path_positions(api, method)
+    operation = api.operation(method.operation)
+    natural = {param.name.kebab for param in method.params}
     for param in method.params:
         flag = param.name
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
+        nullable = _takes_null(api, operation, param.source.param, param.type)
+        position = (
+            positions.get(param.source.param)
+            if param.required
+            and param.default is None
+            and param.source.field is None
+            and kind in (ArgKind.SCALAR, ArgKind.ENUM)
+            else None
+        )
         while (
             flag.kebab in blocked
             or flag.kebab in used
@@ -121,16 +134,22 @@ def _command(
         used.add(flag.kebab)
         if negated:
             used.add(f"no-{flag.kebab}")
+        # --flag also brings --clear-flag where the request can carry an explicit null.
+        # The clear flag is extra: it never renames a parameter's flag or moves a
+        # positional, and is left out where any parameter's own name already takes it.
+        clear = Name(("clear",) + flag.words)
+        cleared = (
+            nullable
+            and position is None
+            and not _any(api, param.type)
+            and clear.kebab not in used | blocked
+            # nor would it take over a parameter's flag or an abbreviation of one
+            and not any(name.startswith(clear.kebab) for name in natural)
+        )
+        if cleared:
+            used.add(clear.kebab)
         if flag.kebab in GLOBAL_FLAGS:
             shadows.append(flag.kebab)
-        position = (
-            positions.get(param.source.param)
-            if param.required
-            and param.default is None
-            and param.source.field is None
-            and kind in (ArgKind.SCALAR, ArgKind.ENUM)
-            else None
-        )
         args.append(
             Arg(
                 flag,
@@ -149,6 +168,8 @@ def _command(
                     if part is not None
                 ),
                 positional=position,
+                clear=clear if cleared else None,
+                nullable=nullable,
             )
         )
     return Command(
@@ -165,6 +186,22 @@ def _command(
         requires_one_of=_one_of(api, method, args),
         shadows=tuple(sorted(shadows)),
     )
+
+
+def _takes_null(api: Api, operation: Operation, param: str, expr: TypeExpr) -> bool:
+    """Whether the argument may be given null: the request sends it (``sends_null``).
+
+    The parameter pagination advances is excluded: paging reads null as "first page".
+    """
+    if operation.pagination is not None and operation.pagination.param == param:
+        return False
+    return sends_null(api, operation, param, expr)
+
+
+def _any(api: Api, expr: TypeExpr) -> bool:
+    """Whether ``expr`` is the ``any`` scalar, whose JSON option already takes ``null``."""
+    resolved = unwrap(api, expr)
+    return isinstance(resolved, Primitive) and resolved.scalar is ScalarKind.ANY
 
 
 def _one_of(api: Api, method: Method, args: list[Arg]) -> tuple[tuple[str, ...], ...]:

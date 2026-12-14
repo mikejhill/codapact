@@ -9,6 +9,7 @@ answer with JSON on stdout. Both paths go through ``encode_request`` /
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from abc import abstractmethod
@@ -17,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Protocol
 
-from codapact.commands.model import CommandTree
+from codapact.commands.model import CommandTree, Group
 from codapact.core.diagnostics import Diagnostic
 from codapact.core.errors import PluginError
 from codapact.model.api import (
@@ -36,6 +37,12 @@ from codapact.model.types import Literal, MapOf, Union
 from codapact.surface.model import Surface
 
 PROTOCOL_VERSION = 1
+COMMAND_NULLS = "commands:nulls"
+"""Capability of a target that reads ``Arg.clear`` and ``Arg.nullable`` in command trees.
+
+Requests to targets without it leave both out, so decoders that reject unknown
+fields (as protocol-1 decoders before these fields did) keep working.
+"""
 SAFE_PATH = re.compile(r"[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)*\Z")
 
 
@@ -126,6 +133,27 @@ def required_capabilities(api: Api) -> frozenset[str]:
         elif isinstance(node, Literal):
             needed.add("type:literal")
     return frozenset(needed)
+
+
+def without_nulls(tree: CommandTree) -> CommandTree:
+    """Return ``tree`` with every argument's ``clear`` and ``nullable`` at their defaults."""
+
+    def group(node: Group) -> Group:
+        return dataclasses.replace(
+            node,
+            commands=tuple(
+                dataclasses.replace(
+                    command,
+                    args=tuple(
+                        dataclasses.replace(arg, clear=None, nullable=False) for arg in command.args
+                    ),
+                )
+                for command in node.commands
+            ),
+            groups=tuple(group(child) for child in node.groups),
+        )
+
+    return dataclasses.replace(tree, root=group(tree.root))
 
 
 def encode_request(request: GenerationRequest) -> str:

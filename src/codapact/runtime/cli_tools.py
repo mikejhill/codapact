@@ -41,12 +41,18 @@ from codapact.model.types import (
     TypeExpr,
     Union,
 )
+from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth
 from codapact.runtime.credentials import describe_source
 from codapact.runtime.errors import ApiError, AuthError
 
 SHELLS = ("bash", "zsh", "fish", "powershell")
-TYPE_NAMES = {"integer": "integer", "number": "number", "json_value": "json"}
+TYPE_NAMES = {
+    "integer": "integer",
+    "number": "number",
+    "json_value": "json",
+    "json_present": "json",
+}
 
 # ---------------------------------------------------------------- tree walking
 
@@ -194,7 +200,11 @@ def resolve_option(
         return actions.get("-" + word[-1]), None
     if not parser.allow_abbrev:
         return None, None
-    found = {actions[o] for o in actions if o.startswith(word) and o[1] == "-"}
+    found = {
+        actions[o]
+        for o in actions
+        if o.startswith(word) and o[1] == "-" and not _is_clear(actions[o])  # as CliParser
+    }
     return (found.pop() if len(found) == 1 else None), None
 
 
@@ -250,6 +260,11 @@ def _type_name(action: argparse.Action) -> str:
     return TYPE_NAMES.get(name, "string")
 
 
+def _is_clear(action: argparse.Action) -> bool:
+    """Whether ``action`` is a ``--clear-NAME`` option, which sends JSON null."""
+    return isinstance(action, argparse._StoreConstAction) and action.const is NULL
+
+
 def _argument(action: argparse.Action, positional: argparse.Action | None) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "name": action.dest.removeprefix("p_"),
@@ -294,13 +309,32 @@ def describe_command(
     """
     meta: Mapping[str, Any] = leaf.parser.get_default("meta") or {}
     positionals = {a.dest: a for a in leaf.parser._actions if not a.option_strings}
-    arguments = [
-        _argument(action, positionals.get(action.dest))
-        for action in leaf.parser._actions
-        if action.option_strings
-        and action.dest.startswith("p_")
-        and action.help != argparse.SUPPRESS
-    ]
+    clears = {a.dest: a for a in leaf.parser._actions if _is_clear(a)}
+    required = {
+        a.dest
+        for group in leaf.parser._mutually_exclusive_groups
+        if group.required
+        for a in group._group_actions
+    }
+    arguments = []
+    for action in leaf.parser._actions:
+        if (
+            not action.option_strings
+            or not action.dest.startswith("p_")
+            or action.help == argparse.SUPPRESS
+            or _is_clear(action)
+        ):
+            continue
+        argument = _argument(action, positionals.get(action.dest))
+        if "positional" not in argument and action.dest in required:
+            argument["required"] = True  # required through its group with --clear-NAME
+        clear = clears.get(action.dest)
+        if clear is not None and "positional" not in argument:
+            argument["nullable"] = True
+            argument["clear_flag"] = clear.option_strings[0]
+        elif getattr(action.type, "__name__", "") == "json_value":
+            argument["nullable"] = True  # takes JSON null as its value
+        arguments.append(argument)
     extras = [
         action.option_strings[0]
         for action in leaf.parser._actions
@@ -336,7 +370,9 @@ def describe_command(
             if argument["type"] == "json" and source:
                 found = _source_type(api, str(operation), source)
                 if found is not None:
-                    argument["schema"] = json_schema(api, found, inputs=True)
+                    argument["schema"] = json_schema(
+                        api, found, inputs=True, null=bool(argument.get("nullable"))
+                    )
         if output is None or output:
             result = api.operation(str(operation)).result
             entry["output_schema"] = json_schema(api, result) if result is not None else None
@@ -474,12 +510,15 @@ _LIMITS = {
 }
 
 
-def json_schema(api: Api, expr: TypeExpr, *, inputs: bool = False) -> dict[str, Any]:
+def json_schema(
+    api: Api, expr: TypeExpr, *, inputs: bool = False, null: bool = True
+) -> dict[str, Any]:
     """Return a JSON Schema for values of ``expr`` as a generated CLI prints or takes them.
 
     Record members use the library's field names. Named definitions go under
     ``$defs`` so recursive types work. With ``inputs``, closed records forbid
     unknown members, as the encoder does; outputs stay open, as the decoder is.
+    Without ``null``, the value itself may not be null (members still may).
     """
     types = {definition.name: definition for definition in api.types}
     defs: dict[str, Any] = {}
@@ -547,6 +586,8 @@ def json_schema(api: Api, expr: TypeExpr, *, inputs: bool = False) -> dict[str, 
         return {"const": node.value}
 
     root = convert(expr)
+    if not null:
+        root = {**root, "not": {"type": "null"}}
     if defs:
         root = {**root, "$defs": defs}
     return {"$schema": "https://json-schema.org/draft/2020-12/schema", **root}

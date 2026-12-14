@@ -30,6 +30,27 @@ class Unset:
 UNSET: Final = Unset()
 
 
+class _Null:
+    """Marker for an argument the user set to JSON ``null`` (``None`` means not given)."""
+
+    _instance: _Null | None = None
+
+    def __new__(cls) -> _Null:
+        """Return the singleton."""
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    @override
+    def __repr__(self) -> str:
+        """Render as ``NULL``."""
+        return "NULL"
+
+
+NULL: Final = _Null()
+"""CLI value of ``--clear-NAME`` and of a JSON argument given as ``null``."""
+
+
 def fields(values: Mapping[str, Any]) -> dict[str, Any]:
     """Return ``values`` without ``UNSET`` entries (a flattened wrapper's inner record)."""
     return {key: value for key, value in values.items() if value is not UNSET}

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import io
 import json
 
+import jsonschema
 import pytest
 
 from codapact.core.errors import ConfigError, TransportError
 from codapact.core.net import HttpRequest, HttpResponse
-from codapact.model import AuthKind, AuthScheme, ParamLocation
+from codapact.model import AuthKind, AuthScheme, Literal, ParamLocation, Primitive, ScalarKind
 from codapact.runtime import (
     ApiError,
     AuthError,
@@ -21,8 +23,8 @@ from codapact.runtime import (
     StaticAuth,
     ValidationError,
 )
-from codapact.runtime.arguments import UNSET, call_args
-from codapact.runtime.cli import CliRuntime, compact, json_value, render
+from codapact.runtime.arguments import NULL, UNSET, call_args
+from codapact.runtime.cli import CliRuntime, compact, json_present, json_value, render
 from codapact.runtime.codec import Codec
 from codapact.shaping.engine import Shaper
 from tests.support import FakeTransport, Library, Petstore, json_response, library_api, petstore_api
@@ -316,6 +318,80 @@ def test_cli_render_formats() -> None:
         json_value("{")
 
 
+def test_cli_null_is_kept_apart_from_not_given() -> None:
+    assert json_value("null") is NULL and json_value('"null"') == "null"
+    assert repr(NULL) == "NULL" and type(NULL)() is NULL
+    assert json_present("[]") == []
+    with pytest.raises(argparse.ArgumentTypeError, match="null is not allowed"):
+        json_present("null")
+    assert compact({"a": None, "b": NULL, "c": "null"}) == {"b": None, "c": "null"}
+
+
+def test_none_is_null_only_for_nullable_params() -> None:
+    client, transport = library_client()
+    client.call("book_titles", {"genre": None})  # GraphQL arguments are nullable
+    payload = json.loads(transport.requests[0].body or b"")
+    assert payload["variables"] == {"genre": None}
+    client, transport = petstore_client()
+    client.call("list_pets", {"limit": None})  # not nullable: None leaves it out
+    assert "limit" not in transport.requests[0].url
+
+
+def test_null_is_refused_or_omitted_where_the_request_cannot_carry_it() -> None:
+    client, transport = petstore_client()
+    with pytest.raises(ValidationError, match="cannot be null"):
+        client.call("get_pet", {"pet_id": None})  # a required path parameter
+    assert transport.requests == []
+    api = petstore_api()
+    form = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(
+                o,
+                params=(
+                    dataclasses.replace(
+                        o.params[0], type=Primitive(ScalarKind.ANY), required=False
+                    ),
+                ),
+                bindings=tuple(
+                    dataclasses.replace(b, request_media_type="application/x-www-form-urlencoded")
+                    for b in o.bindings
+                ),
+            )
+            if o.name == "create_pet"
+            else o
+            for o in api.operations
+        ),
+    )
+    created = {"id": 1, "name": "x", "status": "available"}
+    transport = FakeTransport(lambda r: json_response(201, created))
+    client = RuntimeClient(form, transport=transport, auth=AUTH, middleware=())
+    client.call("create_pet", {"body": None})  # a form body cannot be null: omitted
+    assert transport.requests[0].body is None
+
+
+@pytest.mark.parametrize("body", [Primitive(ScalarKind.ANY), Literal(None)])
+def test_a_body_that_admits_null_sends_null(body) -> None:
+    api = petstore_api()
+    api = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(
+                o, params=(dataclasses.replace(o.params[0], type=body, required=False),)
+            )
+            if o.name == "create_pet"
+            else o
+            for o in api.operations
+        ),
+    )
+    transport = FakeTransport(
+        lambda r: json_response(201, {"id": 1, "name": "x", "status": "available"})
+    )
+    client = RuntimeClient(api, transport=transport, auth=AUTH, middleware=())
+    client.call("create_pet", {"body": None})
+    assert transport.requests[0].body == b"null"
+
+
 def test_next_page_links_yield_their_cursor() -> None:
     from codapact.runtime.client import _cursor
     from tests.support import petstore_api
@@ -368,3 +444,187 @@ def test_empty_cursors_end_paging_but_zero_does_not() -> None:
 
     assert all(_ended(c) for c in (None, False, "", [], {}))
     assert not any(_ended(c) for c in (0, 0.0, "0", "a", [1]))
+
+
+def test_sends_null_follows_the_binding_that_runs() -> None:
+    from codapact.model import Alias, Nullable, Ref
+    from codapact.model.api import CustomBinding, is_json_media
+    from codapact.model.rewrite import sends_null
+
+    api = petstore_api()
+    listing = api.operation("list_pets")
+    nullable = Nullable(Primitive(ScalarKind.INTEGER))
+    assert not sends_null(api, listing, "limit", nullable)  # a query value drops null
+    custom = dataclasses.replace(listing, bindings=(CustomBinding("rpc"), *listing.bindings))
+    assert sends_null(api, custom, "limit", nullable)  # the custom handler gets None
+    assert not sends_null(api, custom, "limit", Primitive(ScalarKind.STRING))
+    unbound = dataclasses.replace(listing, bindings=())
+    assert sends_null(api, unbound, "limit", nullable)
+    graphql_binding = library_api().operation("book_titles").bindings[0]
+    both = dataclasses.replace(listing, bindings=(*listing.bindings, graphql_binding))
+    assert not sends_null(api, both, "limit", nullable)  # HTTP runs before GraphQL
+    alone = dataclasses.replace(listing, bindings=(graphql_binding,))
+    assert sends_null(api, alone, "limit", nullable)
+    assert is_json_media(None) and is_json_media("application/vnd.api+json; charset=utf-8")
+    assert not is_json_media("model/gltf+json") and not is_json_media("text/plain")
+    graphql = library_api()
+    titles = graphql.operation("book_titles")
+    graphql = dataclasses.replace(
+        graphql, types=(*graphql.types, Alias("DateTime", Primitive(ScalarKind.ANY)))
+    )
+    # GraphQL custom scalars alias the any scalar; only an explicit Nullable takes null.
+    assert not sends_null(graphql, titles, "genre", Ref("DateTime"))
+    assert sends_null(graphql, titles, "genre", Nullable(Ref("DateTime")))
+
+
+def test_describe_marks_json_options_that_take_null() -> None:
+    from codapact.runtime.cli_tools import Leaf, describe_command
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--payload", dest="p_payload", type=json_value)
+    parser.add_argument("--filter", dest="p_filter", type=json_present)
+    arguments = describe_command("x", Leaf(("cmd",), parser, ""))["arguments"]
+    assert [(a["flag"], a["type"], a.get("nullable")) for a in arguments] == [
+        ("--payload", "json", True),
+        ("--filter", "json", None),
+    ]
+
+
+def test_argument_schemas_refuse_null_where_the_option_does() -> None:
+    from codapact.model import Nullable
+    from codapact.runtime.cli_tools import json_schema
+
+    api = petstore_api()
+    nullable = Nullable(Primitive(ScalarKind.ANY))
+    assert "not" not in json_schema(api, nullable, inputs=True)
+    strict = json_schema(api, nullable, inputs=True, null=False)
+    assert strict["not"] == {"type": "null"}
+    jsonschema.validate({"a": None}, strict)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(None, strict)
+
+
+def test_null_rules_follow_the_adapter_the_client_runs() -> None:
+    from codapact.model import Nullable
+    from codapact.runtime.protocols.graphql import GraphQLAdapter
+
+    api = petstore_api()
+    graphql_binding = dataclasses.replace(
+        library_api().operation("book_titles").bindings[0], variables=(("limit", "limit"),)
+    )
+    api = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(
+                o,
+                params=tuple(
+                    dataclasses.replace(p, type=Nullable(Primitive(ScalarKind.INTEGER)))
+                    if p.name == "limit"
+                    else p
+                    for p in o.params
+                ),
+                bindings=(*o.bindings, graphql_binding),
+            )
+            if o.name == "list_pets"
+            else o
+            for o in api.operations
+        ),
+    )
+    transport = FakeTransport(lambda r: json_response(200, {"data": {"books": []}}))
+    client = RuntimeClient(
+        api,
+        transport=transport,
+        auth=AUTH,
+        middleware=(),
+        adapters=(GraphQLAdapter,),
+        response_validation="off",
+    )
+    client.call("list_pets", {"limit": None})  # GraphQL sends the null HTTP would drop
+    assert json.loads(transport.requests[0].body or b"")["variables"]["limit"] is None
+
+
+def test_client_names_protocols_of_custom_adapters() -> None:
+    from codapact.runtime.client import _protocol
+
+    class Mine:
+        pass
+
+    assert _protocol(Mine()) == "Mine"  # ty: ignore[invalid-argument-type]
+
+
+def test_clear_option_yields_to_an_extension_option() -> None:
+    runtime = CliRuntime("p", "P", {})
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--clear-cache", action="store_true")  # from cli.extensions
+    parser = argparse.ArgumentParser(parents=[common])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cache", dest="p_cache")
+    runtime.add_clear_option(parser, group, "--clear-cache", "p_cache", "--cache")
+    group.add_argument("--note", dest="p_note")
+    runtime.add_clear_option(parser, group, "--clear-note", "p_note", "--note")
+    args = parser.parse_args(["--clear-cache", "--clear-note"])
+    assert args.clear_cache is True and args.p_cache is None and args.p_note is NULL
+    common.add_argument("--clear-name-cache", action="store_true")
+    parser = argparse.ArgumentParser(parents=[common])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--name", dest="p_name")
+    runtime.add_clear_option(parser, group, "--clear-name", "p_name", "--name")
+    args = parser.parse_args(["--clear-name"])  # still abbreviates the extension option
+    assert args.clear_name_cache is True and args.p_name is None
+
+
+def test_a_required_option_whose_clear_flag_an_extension_took_stays_required() -> None:
+    from codapact.runtime.cli_tools import Leaf, describe_command
+
+    runtime = CliRuntime("p", "P", {})
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--clear-name", action="store_true")  # from cli.extensions
+    parser = argparse.ArgumentParser(
+        parents=[common], usage="%(prog)s (--name {a,(b)|c} | --clear-name) [options]"
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--name", dest="p_name")
+    runtime.add_clear_option(parser, group, "--clear-name", "p_name", "--name")
+    assert parser.usage == "%(prog)s --name {a,(b)|c} [options]"
+    entry = describe_command("p", Leaf(("cmd",), parser, ""))
+    assert entry["arguments"] == [
+        {"name": "name", "flag": "--name", "type": "string", "required": True, "repeated": False}
+    ]
+
+
+def test_clear_flags_must_be_written_in_full() -> None:
+    from codapact.runtime.cli import CliParser
+
+    runtime = CliRuntime("p", "P", {})
+    root = CliParser(prog="p")
+    root.add_argument("--config")
+    commands = root.add_subparsers(dest="command")
+    update = commands.add_parser("update")
+    update.add_argument("--name", dest="p_name")
+    update.add_argument("--color", nargs="?")  # an extension option with an optional value
+    group = update.add_mutually_exclusive_group()
+    group.add_argument("--name-suffix", dest="p_name_suffix")
+    runtime.add_clear_option(update, group, "--clear-name-suffix", "p_name_suffix", "--name-suffix")
+    args = root.parse_args(["--c", "x", "update", "--name-s", "y"])
+    assert args.p_name_suffix == "y" and args.config == "x"  # other options still abbreviate
+    args = root.parse_args(["update", "--clear-name-suffix"])
+    assert args.p_name_suffix is NULL
+    for words in (
+        ["update", "--clear-name"],
+        ["update", "--color", "--clear-n"],
+        ["--", "update", "--clear-n"],
+    ):
+        with pytest.raises(SystemExit):
+            root.parse_args(words)
+
+
+def test_option_resolution_skips_clear_flags_like_the_parser() -> None:
+    from codapact.runtime.cli_tools import resolve_option
+
+    runtime = CliRuntime("p", "P", {})
+    parser = argparse.ArgumentParser()
+    config = parser.add_argument("--config")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--name", dest="p_name")
+    runtime.add_clear_option(parser, group, "--clear-name", "p_name", "--name")
+    assert resolve_option(parser, "--c") == (config, None)

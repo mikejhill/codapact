@@ -281,6 +281,85 @@ def test_every_command_dry_runs_from_its_describe_entry(cli: Cli) -> None:
         assert "Authorization" not in request["headers"] or "$" in str(request["headers"])
 
 
+def _differences(given: Any, cleared: Any, path: tuple[Any, ...] = ()) -> list[Any]:
+    """Return ``(path, given value, cleared value)`` for every place the requests differ."""
+    if isinstance(given, dict) and isinstance(cleared, dict):
+        return [
+            found
+            for key in sorted(set(given) | set(cleared), key=str)
+            for found in _differences(given.get(key, ...), cleared.get(key, ...), (*path, key))
+        ]
+    if isinstance(given, list) and isinstance(cleared, list) and len(given) == len(cleared):
+        return [
+            found
+            for index, (left, right) in enumerate(zip(given, cleared, strict=True))
+            for found in _differences(left, right, (*path, index))
+        ]
+    return [] if given == cleared else [(path, given, cleared)]
+
+
+def test_every_nullable_option_sends_null_with_its_clear_flag(cli: Cli) -> None:
+    """``--clear-NAME`` sends null where ``--NAME`` sends its value, and nothing else changes.
+
+    It satisfies a required option and cannot be combined with ``--NAME``.
+    """
+    seen = 0
+    for listed in cli.json("describe")["commands"]:
+        command = cli.json("describe", *listed["command"].split())
+        for argument in command["arguments"]:
+            if argument["type"] == "json" and "clear_flag" not in argument:
+                # Without a clear flag, a JSON option takes null only where it is sent.
+                argv = [*sample_argv(command), argument["flag"], "null", "--dry-run"]
+                code, out, err = cli(*argv)
+                if argument.get("nullable"):
+                    assert code == 0, (argv, err)
+                else:
+                    assert code == 2 and "null is not allowed" in err, (argv, err)
+            if "clear_flag" not in argument:
+                continue
+            seen += 1
+            argv = sample_argv(command)
+            flag = argument["flag"]
+            if flag in argv and argument["type"] != "boolean":
+                index = argv.index(flag)
+                del argv[index : index + 2]
+            elif flag in argv:
+                argv.remove(flag)
+            value = [] if argument["type"] == "boolean" else [sample(argument)]
+            code, out, err = cli(*argv, flag, *value, "--dry-run")
+            assert code == 0, (argv, argument, err)
+            given = json.loads(out)
+            code, out, err = cli(*argv, argument["clear_flag"], "--dry-run")
+            assert code == 0, (argv, argument, err)
+            cleared = json.loads(out)
+            assert "body" in cleared, (argv, argument, cleared)
+            changes = _differences(given, cleared)
+            assert len(changes) == 1, (argv, argument, changes)
+            (where, before, after) = changes[0]
+            assert where[:1] == ("body",) and before is not ... and after is None, changes
+            code, _, err = cli(*argv, flag, *value, argument["clear_flag"], "--dry-run")
+            assert code == 2 and "not allowed with" in err, (argv, argument, err)
+    if cli.example.program == "ynab":
+        assert seen > 20
+
+
+def test_settings_defaults_satisfy_a_required_nullable_option(cli: Cli, tmp_path: Path) -> None:
+    if cli.example.program != "ynab":
+        pytest.skip("uses the YNAB contract's required nullable category name")
+    argv = ["categories", "create", "--category-group-id", "G", "--dry-run"]
+    code, _, err = cli(*argv)
+    assert code == 2 and "--name --clear-name" in err
+    usage = cli.json("describe", "categories", "create")["usage"]
+    assert "(--name NAME | --clear-name)" in usage
+    code, _, err = cli("categories", "update", "C1", "--clear-not", "--dry-run")
+    assert code == 2 and "--clear-not" in err
+    settings = tmp_path / "ynab.json"
+    settings.write_text(json.dumps({"defaults": {"name": "Groceries"}}))
+    code, out, err = cli("--config", str(settings), *argv)
+    assert code == 0, err
+    assert json.loads(out)["body"]["category"]["name"] == "Groceries"
+
+
 def test_output_formats_and_pick(cli: Cli) -> None:
     command = next(c for c in cli.json("describe")["commands"] if c["read_only"])
     argv = [*sample_argv(command), "--dry-run"]

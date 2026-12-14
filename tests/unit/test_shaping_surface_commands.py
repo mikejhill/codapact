@@ -8,7 +8,9 @@ from codapact.commands.derive import classify, derive_commands
 from codapact.commands.model import ArgKind
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
-from codapact.model import CursorPagination, HttpBinding, Record, Ref
+from codapact.model import CursorPagination, HttpBinding, Literal, Record, Ref
+from codapact.model.api import CustomBinding
+from codapact.model.types import TypeExpr
 from codapact.shaping.engine import Shaper
 from codapact.surface.derive import SurfaceOptions, derive_surface
 from tests.support import library_api, petstore_api
@@ -209,6 +211,123 @@ def test_boolean_negation_does_not_collide() -> None:
     command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
     flags = [a.flag.kebab for a in command.args]
     assert flags == ["verbose", "arg-no-verbose", "arg-arg-no-verbose"]
+
+
+def _clear_flags(
+    types: dict[str, TypeExpr],
+    location: str = "body",
+    media: str | None = "application/json",
+    *,
+    required: frozenset[str] = frozenset(),
+    path: str = "/pets",
+    paging: bool = False,
+    custom: bool = False,
+    second: str = "clear_note",
+) -> dict[str, str | None]:
+    """Derive ``list_pets`` with ``limit`` renamed to ``note`` and ``cursor`` to ``clear_note``.
+
+    ``types`` replaces parameter types, ``location`` places every parameter.
+    """
+    from codapact.model import Alias, Nullable, ParamLocation, Primitive, ScalarKind, Variant
+    from codapact.model import Union as UnionDef
+
+    del Nullable, Primitive, ScalarKind
+    steps = [{"rename": {"params": {"list_pets.limit": "note", "list_pets.cursor": second}}}]
+    if paging:
+        steps.insert(0, PAGINATE)
+    api = shape(*steps).api
+    op = api.operation("list_pets")
+    params = tuple(
+        dataclasses.replace(
+            p, type=types.get(p.name, p.type), required=p.name in required or p.required
+        )
+        for p in op.params
+    )
+    binding = op.binding(HttpBinding)
+    assert binding is not None
+    placed = dataclasses.replace(
+        binding,
+        path=path,
+        request_media_type=media,
+        params=tuple(
+            dataclasses.replace(h, location=ParamLocation(location)) for h in binding.params
+        )
+        if location != "mixed"
+        else tuple(
+            dataclasses.replace(
+                h, location=ParamLocation.PATH if h.param == "note" else ParamLocation.BODY
+            )
+            for h in binding.params
+        ),
+    )
+    api = dataclasses.replace(
+        api,
+        types=(
+            *api.types,
+            Alias("MaybeText", types["note"]) if "note" in types else Alias("MaybeText", Ref("x")),
+            UnionDef("TextOrNothing", (Variant(Ref("MaybeText")), Variant(Ref("Pet")))),
+        ),
+        operations=tuple(
+            dataclasses.replace(
+                o, params=params, bindings=(CustomBinding("rpc"), placed) if custom else (placed,)
+            )
+            if o.name == "list_pets"
+            else o
+            for o in api.operations
+        ),
+    )
+    tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
+    command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
+    return {a.flag.kebab: a.clear.kebab if a.clear else None for a in command.args}
+
+
+def test_nullable_body_options_get_a_clear_flag_that_does_not_collide() -> None:
+    from codapact.model import Nullable, Primitive, ScalarKind
+
+    note = Nullable(Primitive(ScalarKind.STRING))
+    found = _clear_flags({"note": note, "status": Ref("MaybeText")})
+    # The cursor param's own name is --clear-note, so note gets no clear flag and no
+    # parameter is renamed: an existing invocation keeps its meaning.
+    assert found == {"note": None, "clear-note": None, "status": "clear-status"}
+    found = _clear_flags({"note": note}, second="memo")
+    assert found == {"note": "clear-note", "memo": None, "status": None}
+    # Nor when its name begins another parameter's flag: --clear-note abbreviated
+    # --clear-note-text before, and keeps doing so.
+    found = _clear_flags({"note": note}, second="clear_note_text")
+    assert found == {"note": None, "clear-note-text": None, "status": None}
+    # A null literal, and a union with a null-admitting variant, also admit null.
+    found = _clear_flags({"note": Literal(None), "status": Ref("TextOrNothing")}, second="memo")
+    assert found == {"note": "clear-note", "memo": None, "status": "clear-status"}
+    # A body value whose type does not admit null gets no clear flag.
+    assert _clear_flags({"note": note})["status"] is None
+
+
+def test_clear_flags_only_where_the_request_can_carry_null() -> None:
+    from codapact.model import Nullable, Primitive, ScalarKind
+
+    note = Nullable(Primitive(ScalarKind.STRING))
+    unclearable = {"note": None, "clear-note": None, "status": None}
+    assert _clear_flags({"note": note}, "query") == unclearable
+    assert _clear_flags({"note": note}, "header") == unclearable
+    assert _clear_flags({"note": note}, media="application/x-www-form-urlencoded") == unclearable
+    json_api = _clear_flags({"note": note}, media="application/vnd.api+json", second="memo")
+    assert json_api["note"] == "clear-note"
+    # The parameter pagination advances treats null as "first page": no clear flag.
+    cursor: dict[str, TypeExpr] = {"note": note, "memo": note}
+    assert _clear_flags(cursor, second="memo")["memo"] == "clear-memo"
+    assert _clear_flags(cursor, paging=True, second="memo")["memo"] is None
+    # The any scalar takes JSON null directly, so it gets no extra flag.
+    assert _clear_flags({"note": Primitive(ScalarKind.ANY)}) == unclearable
+    # A positional path parameter emits no clear flag, so it reserves no name either.
+    found = _clear_flags(
+        {"note": note}, "mixed", required=frozenset({"note"}), path="/pets/{limit}"
+    )
+    assert found == {"note": None, "clear-note": None, "status": None}
+    # A custom protocol's placeholder path input stays positional, as before: no clear flag.
+    found = _clear_flags(
+        {"note": note}, "mixed", required=frozenset({"note"}), path="/pets/{limit}", custom=True
+    )
+    assert found["note"] is None
 
 
 def test_reserved_flags_are_prefixed() -> None:

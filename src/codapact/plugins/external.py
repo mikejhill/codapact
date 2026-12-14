@@ -7,6 +7,7 @@ Commands come from trusted project configuration, like a build script.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess  # noqa: S404 - plugins are explicit, trusted executables
 from collections.abc import Sequence
@@ -14,10 +15,12 @@ from dataclasses import dataclass
 
 from codapact.core.errors import PluginError
 from codapact.plugins.protocol import (
+    COMMAND_NULLS,
     GenerationRequest,
     GenerationResponse,
     decode_response,
     encode_request,
+    without_nulls,
 )
 
 MAX_OUTPUT = 50_000_000
@@ -52,6 +55,8 @@ class ExternalTarget:
 
     def generate(self, request: GenerationRequest) -> GenerationResponse:
         """Send the request and parse the response."""
+        if COMMAND_NULLS not in self.capabilities and request.commands is not None:
+            request = dataclasses.replace(request, commands=without_nulls(request.commands))
         output = _run([*self.command, "generate"], encode_request(request), self.timeout)
         return decode_response(output)
 

@@ -7,6 +7,7 @@ specific protocol carries it. Generators read semantics; runtimes read bindings.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -14,6 +15,13 @@ from codapact.model.types import TypeDef, TypeExpr
 from codapact.model.values import JsonValue
 
 MODEL_VERSION = 4
+
+_JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
+
+
+def is_json_media(media: str | None) -> bool:
+    """Whether a request body of ``media`` is sent as JSON (``None`` means JSON)."""
+    return media is None or _JSON_MEDIA.match(media.split(";")[0].strip()) is not None
 
 
 class OperationKind(StrEnum):

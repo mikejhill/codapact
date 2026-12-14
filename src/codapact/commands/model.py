@@ -41,6 +41,10 @@ class Arg:
     source: tuple[str, ...] = ()
     positional: int | None = None
     """Position among positional arguments (required path params without a default)."""
+    clear: Name | None = None
+    """Flag that sends JSON ``null`` for a nullable argument (``--clear-NAME``)."""
+    nullable: bool = False
+    """Whether the request can send JSON ``null`` for this argument."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -48,6 +48,7 @@ from codapact.model.api import (
 from codapact.runtime import cli_auth, cli_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
+from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth, FunctionAuthenticator
 from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES, RuntimeClient
 from codapact.runtime.credentials import cli_auth as build_cli_auth
@@ -124,7 +125,10 @@ _parse_state: ContextVar[tuple[argparse.ArgumentParser, tuple[str, ...]] | None]
 
 
 def json_value(text: str) -> Any:
-    """Parse ``JSON`` or ``@path`` (``@-`` reads stdin) into a value."""
+    """Parse ``JSON`` or ``@path`` (``@-`` reads stdin) into a value.
+
+    JSON ``null`` parses to ``NULL`` so the request sends it instead of dropping it.
+    """
     if text.startswith("@"):
         source = text[1:]
         try:
@@ -135,9 +139,18 @@ def json_value(text: str) -> Any:
             raise argparse.ArgumentTypeError(f"cannot read {source}: {error.strerror}") from None
         text = raw
     try:
-        return json.loads(text)
+        value = json.loads(text)
     except ValueError:
         raise argparse.ArgumentTypeError("expected JSON or @file") from None
+    return NULL if value is None else value
+
+
+def json_present(text: str) -> Any:
+    """Parse like ``json_value`` for an option whose request cannot carry ``null``."""
+    value = json_value(text)
+    if value is NULL:
+        raise argparse.ArgumentTypeError("null is not allowed here")
+    return value
 
 
 def binary_value(text: str) -> Any:
@@ -247,8 +260,10 @@ def number(text: str) -> float:
 
 
 def compact(values: dict[str, Any]) -> dict[str, Any]:
-    """Drop arguments the user did not supply."""
-    return {key: value for key, value in values.items() if value is not None}
+    """Drop arguments the user did not supply; ``NULL`` becomes ``None`` (sent as null)."""
+    return {
+        key: None if value is NULL else value for key, value in values.items() if value is not None
+    }
 
 
 def emit_error(
@@ -289,6 +304,19 @@ class CliParser(argparse.ArgumentParser):
       long choice lists are shortened.
     - Errors honour ``--error-format json``.
     """
+
+    @override
+    def _get_option_tuples(self, option_string: str) -> list[tuple[Any, ...]]:
+        """Match abbreviated options, but never a ``--clear-NAME`` flag.
+
+        A prefix of a clear flag could clear a field the user did not name, so clear
+        flags only match when written in full (an exact match never comes here).
+        """
+        return [
+            found
+            for found in super()._get_option_tuples(option_string)
+            if not (isinstance(found[0], argparse._StoreConstAction) and found[0].const is NULL)
+        ]
 
     @override
     def error(self, message: str) -> NoReturn:
@@ -821,6 +849,34 @@ class CliRuntime:
         if getattr(args, dest, None) is None:
             raise CodapactError(f"missing required argument {label}")
 
+    def add_clear_option(
+        self,
+        parser: argparse.ArgumentParser,
+        group: argparse._MutuallyExclusiveGroup,
+        flag: str,
+        dest: str,
+        target: str,
+    ) -> None:
+        """Add ``--clear-NAME``, which sends JSON null for ``target``, to its group.
+
+        Skipped when the command already has ``flag``, or an option it abbreviates (a
+        ``cli.extensions`` option): an extension never stops the CLI from starting, and
+        a shortened extension option keeps its meaning.
+        """
+        if any(option.startswith(flag) for option in parser._option_string_actions):
+            if parser.usage:  # drop the alternative the usage line offers
+                start = parser.usage.find(f"({target} ")
+                end = parser.usage.find(f" | {flag})", start)
+                if start >= 0 and end >= 0:
+                    tail = end + len(f" | {flag})")
+                    parser.usage = (
+                        parser.usage[:start] + parser.usage[start + 1 : end] + parser.usage[tail:]
+                    )
+            return
+        group.add_argument(
+            flag, dest=dest, action="store_const", const=NULL, help=f"send null for {target}"
+        )
+
     def add_confirm_option(self, parser: argparse.ArgumentParser) -> None:
         """Add ``--yes`` to a destructive command."""
         parser.add_argument("--yes", "-y", action="store_true", help="do not ask for confirmation")
@@ -1159,6 +1215,9 @@ class CliRuntime:
             for action in _actions(parser):
                 if action.required and action.dest in dests:
                     action.required = False
+            for group in _exclusive_groups(parser):
+                if group.required and any(a.dest in dests for a in group._group_actions):
+                    group.required = False  # a nullable option and its --clear-NAME
             args, extras = parser.parse_known_args(words)
             command = selected(parser, args)
             if extras:
@@ -2049,6 +2108,17 @@ def _actions(parser: argparse.ArgumentParser) -> Iterator[argparse.Action]:
         if isinstance(action, argparse._SubParsersAction):
             for sub in dict.fromkeys(action.choices.values()):
                 yield from _actions(sub)
+
+
+def _exclusive_groups(
+    parser: argparse.ArgumentParser,
+) -> Iterator[argparse._MutuallyExclusiveGroup]:
+    """Yield the mutually exclusive groups of ``parser`` and its subcommand parsers."""
+    yield from parser._mutually_exclusive_groups
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in dict.fromkeys(action.choices.values()):
+                yield from _exclusive_groups(sub)
 
 
 MAX_REPORTED_MISMATCHES = 5

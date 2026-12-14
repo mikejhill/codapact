@@ -6,13 +6,25 @@ import dataclasses
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from codapact.model.api import Api, Operation
+from codapact.model.api import (
+    Api,
+    CustomBinding,
+    GraphQLBinding,
+    HttpBinding,
+    Operation,
+    ParamLocation,
+    is_json_media,
+)
 from codapact.model.types import (
     Alias,
+    Literal,
     Nullable,
+    Primitive,
     Ref,
+    ScalarKind,
     TypeDef,
     TypeExpr,
+    Union,
     definition_refs,
     walk_refs,
 )
@@ -32,6 +44,69 @@ def unwrap(api: Api, expr: TypeExpr) -> TypeExpr:
                 expr = definition.target
                 continue
         return expr
+
+
+def admits_null(api: Api, expr: TypeExpr, *, any_scalar: bool = True) -> bool:
+    """Whether ``expr`` accepts JSON ``null``, through aliases and union variants.
+
+    True for ``Nullable``, ``Literal(None)``, the ``any`` scalar (unless ``any_scalar`` is
+    false), and a union with such a variant: the types the codec lets ``None`` through for.
+    """
+    seen: set[str] = set()
+    pending = [expr]
+    while pending:
+        current = pending.pop()
+        match current:
+            case Nullable():
+                return True
+            case Literal(value=None):
+                return True
+            case Primitive(scalar=ScalarKind.ANY) if any_scalar:
+                return True
+            case Ref(name=name) if name not in seen:
+                seen.add(name)
+                definition = next((d for d in api.types if d.name == name), None)
+                if isinstance(definition, Alias):
+                    pending.append(definition.target)
+                elif isinstance(definition, Union):
+                    pending.extend(v.type for v in definition.variants)
+    return False
+
+
+def sends_null(
+    api: Api, operation: Operation, param: str, expr: TypeExpr, protocol: str | None = None
+) -> bool:
+    """Whether ``None`` for a value of type ``expr`` under ``param`` is sent as JSON null.
+
+    ``param`` is the operation parameter carrying the value (a flattened field's
+    record). ``protocol`` names the adapter that runs the operation (``custom``,
+    ``http``, ``graphql``, or another name for an adapter of the caller's own); by
+    default it is the first binding in the runtime's default order: custom, HTTP,
+    GraphQL. A custom protocol receives any value its type admits. GraphQL marks
+    nullability explicitly, so its custom scalars (aliases of ``any``) do not admit
+    null by themselves. Over HTTP only a JSON request body (or a field of one)
+    carries null: query, header, cookie, and path values and form or multipart bodies
+    drop it or cannot spell it.
+    """
+    if protocol is None:
+        protocol = (
+            "custom"
+            if operation.binding(CustomBinding) is not None
+            else "http"
+            if operation.binding(HttpBinding) is not None
+            else "graphql"
+            if operation.binding(GraphQLBinding) is not None
+            else ""
+        )
+    binding = operation.binding(HttpBinding)
+    if protocol == "graphql":
+        return admits_null(api, expr, any_scalar=False)
+    if protocol != "http" or binding is None:
+        return admits_null(api, expr)
+    placement = next((p for p in binding.params if p.param == param), None)
+    if placement is None or placement.location is not ParamLocation.BODY:
+        return False
+    return is_json_media(binding.request_media_type) and admits_null(api, expr)
 
 
 def rewrite(node: Any, fn: Callable[[Any], Any]) -> Any:
