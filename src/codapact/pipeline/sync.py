@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import difflib
-import hashlib
 import os
 import tempfile
 from dataclasses import dataclass
@@ -103,17 +102,12 @@ def sync(
     written = write and state is not SyncState.CURRENT
     if written:
         _atomic(local, remote.content)
-    data = local.read_bytes() if local.is_file() else None
-    # Older releases hashed the raw bytes; a manifest recording either digest is current.
-    current_digests = (
-        (input_digest(data), hashlib.sha256(data).hexdigest()) if data is not None else (None,)
-    )
+    digest = input_digest(local.read_bytes()) if local.is_file() else None
     order = tuple(s.name for s in config.sources) if config.merged else ()
     behind = tuple(
         root
         for root in _outputs(config)
-        if (seen := _generated_from(root, source.name, order)) is not None
-        and seen not in current_digests
+        if _generated_from(root, source.name, order) not in (None, digest)
     )
     return SyncResult(state, local, url, old, new, added, removed, written, behind)
 

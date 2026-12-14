@@ -257,7 +257,7 @@ def _source(api: Api, settings: ReadmeSettings, name: str, version: str) -> str:
     table = "".join(f"| {key} | {value} |\n" for key, value in rows)
     note = (
         "\nThe SHA-256 of a UTF-8 contract reads CRLF line endings as LF, so every "
-        "checkout matches: `sed 's/\\r$//' FILE | sha256sum`.\n"
+        "checkout matches: `perl -pe 's/\\r\\n/\\n/' FILE | sha256sum`.\n"
         if hashed
         else ""
     )

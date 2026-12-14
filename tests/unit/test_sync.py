@@ -300,7 +300,3 @@ def test_check_ignores_a_crlf_checkout_of_the_contract(
     (out / writer.MANIFEST).write_text(json.dumps({"source": {"sha256": current}, "files": {}}))
     (project / "openapi.yaml").write_bytes(V1.replace(b"\n", b"\r\n"))  # core.autocrlf
     assert _cli(project, monkeypatch, V1, "--check")[0] == 0
-    # Earlier releases recorded the raw bytes of a CRLF contract: still current.
-    raw = hashlib.sha256(V1.replace(b"\n", b"\r\n")).hexdigest()
-    (out / writer.MANIFEST).write_text(json.dumps({"source": {"sha256": raw}, "files": {}}))
-    assert _cli(project, monkeypatch, V1, "--check")[0] == 0
