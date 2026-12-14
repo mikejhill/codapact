@@ -586,33 +586,33 @@ def test_a_required_option_whose_clear_flag_an_extension_took_stays_required() -
 
 
 def test_clear_flags_must_be_written_in_full() -> None:
-    from codapact.runtime.cli import _no_abbreviated_switches
+    from codapact.runtime.cli import _no_abbreviated_clears
 
     runtime = CliRuntime("p", "P", {})
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", dest="p_name")
+    parser.add_argument("--color", nargs="?")  # an extension option with an optional value
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--name-suffix", dest="p_name_suffix")
     runtime.add_clear_option(parser, group, "--clear-name-suffix", "p_name_suffix", "--name-suffix")
-    _no_abbreviated_switches(parser, ["--clear-name-suffix", "--name", "x"])
-    with pytest.raises(SystemExit):
-        _no_abbreviated_switches(parser, ["--clear-name"])
+    _no_abbreviated_clears(parser, ["--clear-name-suffix", "--name", "x", "--color"])
+    _no_abbreviated_clears(parser, ["--", "--clear-name"])
+    for words in (["--clear-name"], ["--color", "--clear-name"], ["--clear-name=1"]):
+        with pytest.raises(SystemExit):
+            _no_abbreviated_clears(parser, words)
 
 
 def test_abbreviation_guard_reads_short_option_clusters_like_argparse() -> None:
     from codapact.runtime.cli import _no_abbreviated_switches
 
-    runtime = CliRuntime("p", "P", {})
     root = argparse.ArgumentParser()
     root.add_argument("-v", action="store_true")
     root.add_argument("-o")
     commands = root.add_subparsers(dest="command")
-    commands.add_parser("table")
-    update = commands.add_parser("update")
-    group = update.add_mutually_exclusive_group()
-    group.add_argument("--name-suffix", dest="p_name_suffix")
-    runtime.add_clear_option(update, group, "--clear-name-suffix", "p_name_suffix", "--name-suffix")
-    for words in (["-vo", "table"], ["-vojson"], ["-v", "-o", "table"]):
+    commands.add_parser("table").add_argument("--allow")
+    commands.add_parser("update").add_argument("--allow-private", action="store_true")
+    # "table" is the value of -o, so --allow is read by update, where it is abbreviated.
+    for words in (["-vo", "table"], ["-v", "-o", "table"]):
         with pytest.raises(SystemExit):
-            _no_abbreviated_switches(root, [*words, "update", "--clear-name"])
-    _no_abbreviated_switches(root, ["-vo", "table", "update", "--clear-name-suffix"])
+            _no_abbreviated_switches(root, [*words, "update", "--allow"])
+    _no_abbreviated_switches(root, ["-vojson", "table", "--allow"])
