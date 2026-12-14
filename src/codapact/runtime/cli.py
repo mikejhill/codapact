@@ -859,10 +859,11 @@ class CliRuntime:
     ) -> None:
         """Add ``--clear-NAME``, which sends JSON null for ``target``, to its group.
 
-        Skipped when the command already has ``flag`` (a ``cli.extensions`` option),
-        so an extension never stops the CLI from starting.
+        Skipped when the command already has ``flag``, or an option it abbreviates (a
+        ``cli.extensions`` option): an extension never stops the CLI from starting, and
+        a shortened extension option keeps its meaning.
         """
-        if flag in parser._option_string_actions:
+        if any(option.startswith(flag) for option in parser._option_string_actions):
             if parser.usage:  # drop the alternative the usage line offers
                 start = parser.usage.find(f"({target} ")
                 end = parser.usage.find(f" | {flag})", start)
