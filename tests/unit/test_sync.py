@@ -251,12 +251,13 @@ def test_generate_records_source_and_config_digests(tmp_path: Path) -> None:
     manifest = _manifest(tmp_path / "out")
     assert manifest["generator"].startswith("codapact/")
     assert manifest["generated_at"].endswith("Z")
-    assert manifest["config_sha256"] == hashlib.sha256(project.read_bytes()).hexdigest()
+    lf = project.read_bytes().replace(b"\r\n", b"\n")  # write_text emits CRLF on Windows
+    assert manifest["config_sha256"] == hashlib.sha256(lf).hexdigest()
     assert manifest["source"] == {
         "type": "openapi",
         "location": "openapi.yaml",
         "upstream": URL,
-        "sha256": hashlib.sha256(spec).hexdigest(),
+        "sha256": hashlib.sha256(spec.replace(b"\r\n", b"\n")).hexdigest(),
     }
     config = ProjectConfig.load(project)
     meta = source_metadata(
@@ -298,4 +299,8 @@ def test_check_ignores_a_crlf_checkout_of_the_contract(
     current = hashlib.sha256(V1).hexdigest()  # generated from the LF file
     (out / writer.MANIFEST).write_text(json.dumps({"source": {"sha256": current}, "files": {}}))
     (project / "openapi.yaml").write_bytes(V1.replace(b"\n", b"\r\n"))  # core.autocrlf
+    assert _cli(project, monkeypatch, V1, "--check")[0] == 0
+    # Earlier releases recorded the raw bytes of a CRLF contract: still current.
+    raw = hashlib.sha256(V1.replace(b"\n", b"\r\n")).hexdigest()
+    (out / writer.MANIFEST).write_text(json.dumps({"source": {"sha256": raw}, "files": {}}))
     assert _cli(project, monkeypatch, V1, "--check")[0] == 0
