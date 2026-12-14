@@ -573,13 +573,27 @@ def test_a_required_option_whose_clear_flag_an_extension_took_stays_required() -
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--clear-name", action="store_true")  # from cli.extensions
     parser = argparse.ArgumentParser(
-        parents=[common], usage="%(prog)s (--name NAME | --clear-name) [options]"
+        parents=[common], usage="%(prog)s (--name {a,(b)|c} | --clear-name) [options]"
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--name", dest="p_name")
     runtime.add_clear_option(parser, group, "--clear-name", "p_name", "--name")
-    assert parser.usage == "%(prog)s --name NAME [options]"
+    assert parser.usage == "%(prog)s --name {a,(b)|c} [options]"
     entry = describe_command("p", Leaf(("cmd",), parser, ""))
     assert entry["arguments"] == [
         {"name": "name", "flag": "--name", "type": "string", "required": True, "repeated": False}
     ]
+
+
+def test_clear_flags_must_be_written_in_full() -> None:
+    from codapact.runtime.cli import _no_abbreviated_switches
+
+    runtime = CliRuntime("p", "P", {})
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--name", dest="p_name")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--name-suffix", dest="p_name_suffix")
+    runtime.add_clear_option(parser, group, "--clear-name-suffix", "p_name_suffix", "--name-suffix")
+    _no_abbreviated_switches(parser, ["--clear-name-suffix", "--name", "x"])
+    with pytest.raises(SystemExit):
+        _no_abbreviated_switches(parser, ["--clear-name"])

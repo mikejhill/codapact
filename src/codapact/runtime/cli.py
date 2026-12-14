@@ -851,7 +851,13 @@ class CliRuntime:
         """
         if flag in parser._option_string_actions:
             if parser.usage:  # drop the alternative the usage line offers
-                parser.usage = re.sub(rf"\(([^()|]+) \| {re.escape(flag)}\)", r"\1", parser.usage)
+                start = parser.usage.find(f"({target} ")
+                end = parser.usage.find(f" | {flag})", start)
+                if start >= 0 and end >= 0:
+                    tail = end + len(f" | {flag})")
+                    parser.usage = (
+                        parser.usage[:start] + parser.usage[start + 1 : end] + parser.usage[tail:]
+                    )
             return
         group.add_argument(
             flag, dest=dest, action="store_const", const=NULL, help=f"send null for {target}"
@@ -2347,6 +2353,9 @@ def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[st
                 if name == "--all":
                     here.error("--all: give it after a paginated command's name")
                 here.error(f"{name}: write {switch} in full")
+        if isinstance(action, argparse._StoreConstAction) and action.const is NULL:
+            # A shortened --clear-NAME could clear a field the user did not name.
+            here.error(f"{name}: write {action.option_strings[0]} in full")
 
 
 def drop_keys(value: Any, keys: Sequence[str]) -> Any:
