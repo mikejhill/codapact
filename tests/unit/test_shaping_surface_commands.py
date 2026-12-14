@@ -219,6 +219,7 @@ def _clear_flags(
     *,
     required: frozenset[str] = frozenset(),
     path: str = "/pets",
+    paging: bool = False,
 ) -> dict[str, str | None]:
     """Derive ``list_pets`` with ``limit`` renamed to ``note`` and ``cursor`` to ``clear_note``.
 
@@ -228,9 +229,10 @@ def _clear_flags(
     from codapact.model import Union as UnionDef
 
     del Nullable, Primitive, ScalarKind
-    api = shape(
-        {"rename": {"params": {"list_pets.limit": "note", "list_pets.cursor": "clear_note"}}}
-    ).api
+    steps = [{"rename": {"params": {"list_pets.limit": "note", "list_pets.cursor": "clear_note"}}}]
+    if paging:
+        steps.insert(0, PAGINATE)
+    api = shape(*steps).api
     op = api.operation("list_pets")
     params = tuple(
         dataclasses.replace(
@@ -297,6 +299,10 @@ def test_clear_flags_only_where_the_request_can_carry_null() -> None:
     assert _clear_flags({"note": note}, "header") == unclearable
     assert _clear_flags({"note": note}, media="application/x-www-form-urlencoded") == unclearable
     assert _clear_flags({"note": note}, media="application/vnd.api+json")["note"] == "clear-note"
+    # The parameter pagination advances treats null as "first page": no clear flag.
+    cursor: dict[str, TypeExpr] = {"note": note, "clear_note": note}
+    assert _clear_flags(cursor)["arg-clear-note"] == "clear-arg-clear-note"
+    assert _clear_flags(cursor, paging=True)["arg-clear-note"] is None
     # The any scalar takes JSON null directly, so it gets no extra flag.
     assert _clear_flags({"note": Primitive(ScalarKind.ANY)}) == unclearable
     # A positional path parameter emits no clear flag, so it reserves no name either.

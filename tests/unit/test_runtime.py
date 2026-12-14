@@ -333,6 +333,39 @@ def test_none_is_null_only_for_nullable_params() -> None:
     assert "limit" not in transport.requests[0].url
 
 
+def test_null_is_refused_or_omitted_where_the_request_cannot_carry_it() -> None:
+    client, transport = petstore_client()
+    with pytest.raises(ValidationError, match="cannot be null"):
+        client.call("get_pet", {"pet_id": None})  # a required path parameter
+    assert transport.requests == []
+    api = petstore_api()
+    form = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(
+                o,
+                params=(
+                    dataclasses.replace(
+                        o.params[0], type=Primitive(ScalarKind.ANY), required=False
+                    ),
+                ),
+                bindings=tuple(
+                    dataclasses.replace(b, request_media_type="application/x-www-form-urlencoded")
+                    for b in o.bindings
+                ),
+            )
+            if o.name == "create_pet"
+            else o
+            for o in api.operations
+        ),
+    )
+    created = {"id": 1, "name": "x", "status": "available"}
+    transport = FakeTransport(lambda r: json_response(201, created))
+    client = RuntimeClient(form, transport=transport, auth=AUTH, middleware=())
+    client.call("create_pet", {"body": None})  # a form body cannot be null: omitted
+    assert transport.requests[0].body is None
+
+
 @pytest.mark.parametrize("body", [Primitive(ScalarKind.ANY), Literal(None)])
 def test_a_body_that_admits_null_sends_null(body) -> None:
     api = petstore_api()

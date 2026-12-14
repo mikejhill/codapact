@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from codapact.model.api import Api, Operation
+from codapact.model.api import Api, HttpBinding, Operation, ParamLocation
 from codapact.model.types import (
     Alias,
     Literal,
@@ -63,6 +63,23 @@ def admits_null(api: Api, expr: TypeExpr) -> bool:
                 elif isinstance(definition, Union):
                     pending.extend(v.type for v in definition.variants)
     return False
+
+
+def carries_null(api: Api, operation: Operation, param: str) -> bool:
+    """Whether a JSON ``null`` for ``param`` reaches the wire.
+
+    True for a JSON request body (or a field of one) and for non-HTTP bindings such as
+    GraphQL variables. Query, header, cookie, and path values and form or multipart
+    bodies drop null or cannot spell it.
+    """
+    binding = operation.binding(HttpBinding)
+    if binding is None:
+        return True
+    placement = next((p for p in binding.params if p.param == param), None)
+    if placement is None or placement.location is not ParamLocation.BODY:
+        return False
+    media = (binding.request_media_type or "application/json").split(";")[0].strip().lower()
+    return media == "application/json" or media.endswith("+json")
 
 
 def rewrite(node: Any, fn: Callable[[Any], Any]) -> Any:
