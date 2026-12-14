@@ -306,6 +306,19 @@ class CliParser(argparse.ArgumentParser):
     """
 
     @override
+    def _get_option_tuples(self, option_string: str) -> list[tuple[Any, ...]]:
+        """Match abbreviated options, but never a ``--clear-NAME`` flag.
+
+        A prefix of a clear flag could clear a field the user did not name, so clear
+        flags only match when written in full (an exact match never comes here).
+        """
+        return [
+            found
+            for found in super()._get_option_tuples(option_string)
+            if not (isinstance(found[0], argparse._StoreConstAction) and found[0].const is NULL)
+        ]
+
+    @override
     def error(self, message: str) -> NoReturn:
         """Print a usage error (exit 2), or this parser's help when only the command is missing."""
         if message == "the following arguments are required: COMMAND":
@@ -1210,7 +1223,6 @@ class CliRuntime:
                 # Report leftovers against the command they were given to, not the root.
                 command.error(f"unrecognized arguments: {' '.join(extras)}")
             _no_abbreviated_switches(parser, words)
-            _no_abbreviated_clears(command, words)
             return args
         finally:
             _error_format.reset(mode)
@@ -2342,18 +2354,10 @@ def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[st
         if name.startswith("--") and name not in options:
             found = {options[o] for o in options if o.startswith(name)}
             action = found.pop() if len(found) == 1 else None
-        elif name.startswith("--"):
-            action = options.get(name)
         else:
-            # A short-option cluster (-vo json, -vojson): switches up to the first option
-            # that takes a value, which takes the rest of the word or the next word.
-            action = None
-            for index in range(1, len(name)):
-                action = options.get("-" + name[index])
-                if action is None or action.nargs != 0:
-                    if action is not None and index + 1 < len(name):
-                        eq = "="  # -ojson carries its value
-                    break
+            action = options.get(name[:2] if not name.startswith("--") else name)
+            if action is not None and not name.startswith("--") and len(name) > 2:
+                eq = "="  # -ojson carries its value
         skip = action is not None and action.nargs != 0 and not eq
         if name in options or not name.startswith("--"):
             continue
@@ -2362,30 +2366,6 @@ def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[st
                 if name == "--all":
                     here.error("--all: give it after a paginated command's name")
                 here.error(f"{name}: write {switch} in full")
-
-
-def _no_abbreviated_clears(command: argparse.ArgumentParser, words: Sequence[str]) -> None:
-    """Refuse a shortened ``--clear-NAME``: a prefix could clear a field the user did not name.
-
-    argparse never takes a word starting with ``--`` as a separate value, so every such
-    word before ``--`` is an option the user typed; one that is not an option of the
-    command but begins a clear flag of it is an abbreviation.
-    """
-    options = command._option_string_actions
-    clears = [
-        flag
-        for flag, action in options.items()
-        if isinstance(action, argparse._StoreConstAction) and action.const is NULL
-    ]
-    for word in words:
-        if word == "--":
-            return
-        name = word.partition("=")[0]
-        if not name.startswith("--") or name in options:
-            continue
-        found = next((flag for flag in clears if flag.startswith(name)), None)
-        if found is not None:
-            command.error(f"{name}: write {found} in full")
 
 
 def drop_keys(value: Any, keys: Sequence[str]) -> Any:

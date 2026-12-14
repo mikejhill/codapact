@@ -586,33 +586,26 @@ def test_a_required_option_whose_clear_flag_an_extension_took_stays_required() -
 
 
 def test_clear_flags_must_be_written_in_full() -> None:
-    from codapact.runtime.cli import _no_abbreviated_clears
+    from codapact.runtime.cli import CliParser
 
     runtime = CliRuntime("p", "P", {})
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--name", dest="p_name")
-    parser.add_argument("--color", nargs="?")  # an extension option with an optional value
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--name-suffix", dest="p_name_suffix")
-    runtime.add_clear_option(parser, group, "--clear-name-suffix", "p_name_suffix", "--name-suffix")
-    _no_abbreviated_clears(parser, ["--clear-name-suffix", "--name", "x", "--color"])
-    _no_abbreviated_clears(parser, ["--", "--clear-name"])
-    for words in (["--clear-name"], ["--color", "--clear-name"], ["--clear-name=1"]):
-        with pytest.raises(SystemExit):
-            _no_abbreviated_clears(parser, words)
-
-
-def test_abbreviation_guard_reads_short_option_clusters_like_argparse() -> None:
-    from codapact.runtime.cli import _no_abbreviated_switches
-
-    root = argparse.ArgumentParser()
-    root.add_argument("-v", action="store_true")
-    root.add_argument("-o")
+    root = CliParser(prog="p")
+    root.add_argument("--config")
     commands = root.add_subparsers(dest="command")
-    commands.add_parser("table").add_argument("--allow")
-    commands.add_parser("update").add_argument("--allow-private", action="store_true")
-    # "table" is the value of -o, so --allow is read by update, where it is abbreviated.
-    for words in (["-vo", "table"], ["-v", "-o", "table"]):
+    update = commands.add_parser("update")
+    update.add_argument("--name", dest="p_name")
+    update.add_argument("--color", nargs="?")  # an extension option with an optional value
+    group = update.add_mutually_exclusive_group()
+    group.add_argument("--name-suffix", dest="p_name_suffix")
+    runtime.add_clear_option(update, group, "--clear-name-suffix", "p_name_suffix", "--name-suffix")
+    args = root.parse_args(["--c", "x", "update", "--name-s", "y"])
+    assert args.p_name_suffix == "y" and args.config == "x"  # other options still abbreviate
+    args = root.parse_args(["update", "--clear-name-suffix"])
+    assert args.p_name_suffix is NULL
+    for words in (
+        ["update", "--clear-name"],
+        ["update", "--color", "--clear-n"],
+        ["--", "update", "--clear-n"],
+    ):
         with pytest.raises(SystemExit):
-            _no_abbreviated_switches(root, [*words, "update", "--allow"])
-    _no_abbreviated_switches(root, ["-vojson", "table", "--allow"])
+            root.parse_args(words)

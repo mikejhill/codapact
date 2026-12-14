@@ -352,7 +352,7 @@ def test_settings_defaults_satisfy_a_required_nullable_option(cli: Cli, tmp_path
     usage = cli.json("describe", "categories", "create")["usage"]
     assert "(--name NAME | --clear-name)" in usage
     code, _, err = cli("categories", "update", "C1", "--clear-not", "--dry-run")
-    assert code == 2 and "write --clear-note in full" in err
+    assert code == 2 and "--clear-not" in err
     settings = tmp_path / "ynab.json"
     settings.write_text(json.dumps({"defaults": {"name": "Groceries"}}))
     code, out, err = cli("--config", str(settings), *argv)
