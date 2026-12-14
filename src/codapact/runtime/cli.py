@@ -48,6 +48,7 @@ from codapact.model.api import (
 from codapact.runtime import cli_auth, cli_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
+from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth, FunctionAuthenticator
 from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES, RuntimeClient
 from codapact.runtime.credentials import cli_auth as build_cli_auth
@@ -124,7 +125,10 @@ _parse_state: ContextVar[tuple[argparse.ArgumentParser, tuple[str, ...]] | None]
 
 
 def json_value(text: str) -> Any:
-    """Parse ``JSON`` or ``@path`` (``@-`` reads stdin) into a value."""
+    """Parse ``JSON`` or ``@path`` (``@-`` reads stdin) into a value.
+
+    JSON ``null`` parses to ``NULL`` so the request sends it instead of dropping it.
+    """
     if text.startswith("@"):
         source = text[1:]
         try:
@@ -135,9 +139,10 @@ def json_value(text: str) -> Any:
             raise argparse.ArgumentTypeError(f"cannot read {source}: {error.strerror}") from None
         text = raw
     try:
-        return json.loads(text)
+        value = json.loads(text)
     except ValueError:
         raise argparse.ArgumentTypeError("expected JSON or @file") from None
+    return NULL if value is None else value
 
 
 def binary_value(text: str) -> Any:
@@ -247,8 +252,10 @@ def number(text: str) -> float:
 
 
 def compact(values: dict[str, Any]) -> dict[str, Any]:
-    """Drop arguments the user did not supply."""
-    return {key: value for key, value in values.items() if value is not None}
+    """Drop arguments the user did not supply; ``NULL`` becomes ``None`` (sent as null)."""
+    return {
+        key: None if value is NULL else value for key, value in values.items() if value is not None
+    }
 
 
 def emit_error(
@@ -1159,6 +1166,9 @@ class CliRuntime:
             for action in _actions(parser):
                 if action.required and action.dest in dests:
                     action.required = False
+            for group in _exclusive_groups(parser):
+                if group.required and any(a.dest in dests for a in group._group_actions):
+                    group.required = False  # a nullable option and its --clear-NAME
             args, extras = parser.parse_known_args(words)
             command = selected(parser, args)
             if extras:
@@ -2049,6 +2059,17 @@ def _actions(parser: argparse.ArgumentParser) -> Iterator[argparse.Action]:
         if isinstance(action, argparse._SubParsersAction):
             for sub in dict.fromkeys(action.choices.values()):
                 yield from _actions(sub)
+
+
+def _exclusive_groups(
+    parser: argparse.ArgumentParser,
+) -> Iterator[argparse._MutuallyExclusiveGroup]:
+    """Yield the mutually exclusive groups of ``parser`` and its subcommand parsers."""
+    yield from parser._mutually_exclusive_groups
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in dict.fromkeys(action.choices.values()):
+                yield from _exclusive_groups(sub)
 
 
 MAX_REPORTED_MISMATCHES = 5

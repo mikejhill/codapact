@@ -41,6 +41,7 @@ from codapact.model.types import (
     TypeExpr,
     Union,
 )
+from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth
 from codapact.runtime.credentials import describe_source
 from codapact.runtime.errors import ApiError, AuthError
@@ -250,6 +251,11 @@ def _type_name(action: argparse.Action) -> str:
     return TYPE_NAMES.get(name, "string")
 
 
+def _is_clear(action: argparse.Action) -> bool:
+    """Whether ``action`` is a ``--clear-NAME`` option, which sends JSON null."""
+    return isinstance(action, argparse._StoreConstAction) and action.const is NULL
+
+
 def _argument(action: argparse.Action, positional: argparse.Action | None) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "name": action.dest.removeprefix("p_"),
@@ -294,13 +300,29 @@ def describe_command(
     """
     meta: Mapping[str, Any] = leaf.parser.get_default("meta") or {}
     positionals = {a.dest: a for a in leaf.parser._actions if not a.option_strings}
-    arguments = [
-        _argument(action, positionals.get(action.dest))
-        for action in leaf.parser._actions
-        if action.option_strings
-        and action.dest.startswith("p_")
-        and action.help != argparse.SUPPRESS
-    ]
+    clears = {a.dest: a for a in leaf.parser._actions if _is_clear(a)}
+    required = {
+        a.dest
+        for group in leaf.parser._mutually_exclusive_groups
+        if group.required
+        for a in group._group_actions
+    }
+    arguments = []
+    for action in leaf.parser._actions:
+        if (
+            not action.option_strings
+            or not action.dest.startswith("p_")
+            or action.help == argparse.SUPPRESS
+            or _is_clear(action)
+        ):
+            continue
+        argument = _argument(action, positionals.get(action.dest))
+        clear = clears.get(action.dest)
+        if clear is not None and "positional" not in argument:
+            argument["required"] = argument["required"] or action.dest in required
+            argument["nullable"] = True
+            argument["clear_flag"] = clear.option_strings[0]
+        arguments.append(argument)
     extras = [
         action.option_strings[0]
         for action in leaf.parser._actions

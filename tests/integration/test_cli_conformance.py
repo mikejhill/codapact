@@ -281,6 +281,42 @@ def test_every_command_dry_runs_from_its_describe_entry(cli: Cli) -> None:
         assert "Authorization" not in request["headers"] or "$" in str(request["headers"])
 
 
+def _has_null(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(v is None or _has_null(v) for v in value.values())
+    if isinstance(value, list):
+        return any(v is None or _has_null(v) for v in value)
+    return False
+
+
+def test_every_nullable_option_sends_null_with_its_clear_flag(cli: Cli) -> None:
+    """``--clear-NAME`` sends JSON null, satisfies a required option, and excludes ``--NAME``."""
+    seen = 0
+    for listed in cli.json("describe")["commands"]:
+        command = cli.json("describe", *listed["command"].split())
+        for argument in command["arguments"]:
+            if not argument.get("nullable"):
+                continue
+            seen += 1
+            argv = sample_argv(command)
+            flag = argument["flag"]
+            if flag in argv and argument["type"] != "boolean":
+                index = argv.index(flag)
+                del argv[index : index + 2]
+            elif flag in argv:
+                argv.remove(flag)
+            code, out, err = cli(*argv, argument["clear_flag"], "--dry-run")
+            assert code == 0, (argv, argument, err)
+            body = json.loads(out).get("body")
+            if isinstance(body, dict | list):
+                assert _has_null(body), (argv, argument, body)
+            value = [] if argument["type"] == "boolean" else [sample(argument)]
+            code, _, err = cli(*argv, flag, *value, argument["clear_flag"], "--dry-run")
+            assert code == 2 and "not allowed with" in err, (argv, argument, err)
+    if cli.example.program == "ynab":
+        assert seen > 20
+
+
 def test_output_formats_and_pick(cli: Cli) -> None:
     command = next(c for c in cli.json("describe")["commands"] if c["read_only"])
     argv = [*sample_argv(command), "--dry-run"]

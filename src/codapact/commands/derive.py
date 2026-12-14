@@ -9,6 +9,7 @@ Mapping rules:
 | required path param        | positional ``VALUE`` (or ``--flag``) |
 | scalar argument            | ``--flag VALUE``                     |
 | boolean argument           | ``--flag`` / ``--no-flag``           |
+| nullable argument          | also ``--clear-flag`` (sends null)   |
 | enum argument              | ``--flag {choices}``                 |
 | list of scalars or enums   | repeated ``--flag``                  |
 | record, union, map, any    | ``--flag JSON`` or ``--flag @file``  |
@@ -21,6 +22,7 @@ from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
 from codapact.model.api import Api, HttpBinding, ParamLocation
+from codapact.model.rewrite import is_nullable
 from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
 from codapact.surface.model import Method, Namespace, Surface
 
@@ -112,15 +114,19 @@ def _command(
         flag = param.name
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
+        nullable = is_nullable(api, param.type)  # --flag also brings --clear-flag
         while (
             flag.kebab in blocked
             or flag.kebab in used
             or (negated and f"no-{flag.kebab}" in used | blocked)
+            or (nullable and f"clear-{flag.kebab}" in used | blocked)
         ):
             flag = Name(("arg",) + flag.words)
         used.add(flag.kebab)
         if negated:
             used.add(f"no-{flag.kebab}")
+        if nullable:
+            used.add(f"clear-{flag.kebab}")
         if flag.kebab in GLOBAL_FLAGS:
             shadows.append(flag.kebab)
         position = (
@@ -149,6 +155,7 @@ def _command(
                     if part is not None
                 ),
                 positional=position,
+                clear=Name(("clear",) + flag.words) if nullable and position is None else None,
             )
         )
     return Command(

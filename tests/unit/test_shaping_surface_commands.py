@@ -211,6 +211,41 @@ def test_boolean_negation_does_not_collide() -> None:
     assert flags == ["verbose", "arg-no-verbose", "arg-arg-no-verbose"]
 
 
+def test_nullable_options_get_a_clear_flag_that_does_not_collide() -> None:
+    from codapact.model import Alias, Nullable, Primitive, ScalarKind
+
+    api = shape(
+        {"rename": {"params": {"list_pets.limit": "note", "list_pets.cursor": "clear_note"}}}
+    ).api
+    op = api.operation("list_pets")
+    note = Nullable(Primitive(ScalarKind.STRING))
+    params = tuple(
+        dataclasses.replace(p, type=note)
+        if p.name == "note"
+        else dataclasses.replace(p, type=Ref("MaybeText"))
+        if p.name == "status"
+        else p
+        for p in op.params
+    )
+    api = dataclasses.replace(
+        api,
+        types=(*api.types, Alias("MaybeText", note)),
+        operations=tuple(
+            dataclasses.replace(o, params=params) if o.name == "list_pets" else o
+            for o in api.operations
+        ),
+    )
+    tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
+    command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
+    found = {a.flag.kebab: a.clear.kebab if a.clear else None for a in command.args}
+    # note comes first and takes --clear-note, so the cursor param becomes --arg-clear-note.
+    assert found == {
+        "note": "clear-note",
+        "arg-clear-note": None,
+        "status": "clear-status",  # nullable through an alias
+    }
+
+
 def test_reserved_flags_are_prefixed() -> None:
     assert _flags({"list_pets.limit": "help"})[0][0] == "arg-help"
     assert _flags({"list_pets.limit": "all"})[0][0] == "all"

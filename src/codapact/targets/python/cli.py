@@ -443,7 +443,7 @@ def render_cli(
         "from typing import Any\n",
         *used_imports(
             "codapact.runtime.cli",
-            ["CliRuntime", "binary_value", "compact", "integer", "json_value", "number"],
+            ["NULL", "CliRuntime", "binary_value", "compact", "integer", "json_value", "number"],
             "\n".join(handlers + parser_lines) + runtime,
             code_only=True,
         ),
@@ -666,7 +666,23 @@ def _command_parser(
         return f"{fields} Schema: {schema_at}" if fields else ""
 
     for arg in command.args:
-        lines.append(f"    {var}.add_argument({', '.join(_argument(arg, with_schema))})")
+        parts = _argument(arg, with_schema)
+        if arg.clear is None:
+            lines.append(f"    {var}.add_argument({', '.join(parts)})")
+            continue
+        # A nullable option and its --clear-NAME exclude each other; either satisfies
+        # a required option.
+        parts = [p for p in parts if p != "required=True"]
+        clear = [
+            repr("--" + arg.clear.kebab),
+            f"dest={_dest(arg)!r}",
+            'action="store_const"',
+            "const=NULL",
+            f"help={'send null for --' + arg.flag.kebab!r}",
+        ]
+        lines.append(f"    g = {var}.add_mutually_exclusive_group(required={arg.required})")
+        lines.append(f"    g.add_argument({', '.join(parts)})")
+        lines.append(f"    g.add_argument({', '.join(clear)})")
     if command.paginated:
         lines.append(f"    RUNTIME.add_paging_options({var})")
     if command.destructive:

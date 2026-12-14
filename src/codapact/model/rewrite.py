@@ -34,6 +34,21 @@ def unwrap(api: Api, expr: TypeExpr) -> TypeExpr:
         return expr
 
 
+def is_nullable(api: Api, expr: TypeExpr) -> bool:
+    """Whether ``expr`` admits JSON ``null``: ``Nullable``, possibly behind aliases."""
+    seen: set[str] = set()
+    while True:
+        if isinstance(expr, Nullable):
+            return True
+        if isinstance(expr, Ref) and expr.name not in seen:
+            seen.add(expr.name)
+            definition = next((d for d in api.types if d.name == expr.name), None)
+            if isinstance(definition, Alias):
+                expr = definition.target
+                continue
+        return False
+
+
 def rewrite(node: Any, fn: Callable[[Any], Any]) -> Any:
     """Rebuild ``node`` bottom-up, replacing each dataclass node with ``fn(node)``."""
     if dataclasses.is_dataclass(node) and not isinstance(node, type):

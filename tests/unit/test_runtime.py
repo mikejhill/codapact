@@ -21,7 +21,7 @@ from codapact.runtime import (
     StaticAuth,
     ValidationError,
 )
-from codapact.runtime.arguments import UNSET, call_args
+from codapact.runtime.arguments import NULL, UNSET, call_args
 from codapact.runtime.cli import CliRuntime, compact, json_value, render
 from codapact.runtime.codec import Codec
 from codapact.shaping.engine import Shaper
@@ -314,6 +314,21 @@ def test_cli_render_formats() -> None:
     assert json_value('{"x": 1}') == {"x": 1}
     with pytest.raises(argparse.ArgumentTypeError):
         json_value("{")
+
+
+def test_cli_null_is_kept_apart_from_not_given() -> None:
+    assert json_value("null") is NULL and json_value('"null"') == "null"
+    assert compact({"a": None, "b": NULL, "c": "null"}) == {"b": None, "c": "null"}
+
+
+def test_none_is_null_only_for_nullable_params() -> None:
+    client, transport = library_client()
+    client.call("book_titles", {"genre": None})  # GraphQL arguments are nullable
+    payload = json.loads(transport.requests[0].body or b"")
+    assert payload["variables"] == {"genre": None}
+    client, transport = petstore_client()
+    client.call("list_pets", {"limit": None})  # not nullable: None leaves it out
+    assert "limit" not in transport.requests[0].url
 
 
 def test_next_page_links_yield_their_cursor() -> None:
