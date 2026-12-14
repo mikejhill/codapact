@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.22.4](https://github.com/mikejhill/codapact/compare/v0.22.3...v0.22.4) (2026-12-14)
+
+
+### Bug Fixes
+
+* **manifest:** ignore CRLF line endings in input digests ([#124](https://github.com/mikejhill/codapact/issues/124)) ([709795d](https://github.com/mikejhill/codapact/commit/709795d333461e110e3532b714a056e7bb5a9600))
+
 ## [0.22.3](https://github.com/mikejhill/codapact/compare/v0.22.2...v0.22.3) (2026-12-10)
 
 
