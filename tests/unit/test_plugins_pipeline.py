@@ -6,6 +6,7 @@ import io
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -143,7 +144,7 @@ def test_writer_accepts_crlf_checkouts(tmp_path: Path) -> None:
 def test_manifest_digests_ignore_crlf_inputs(tmp_path: Path) -> None:
     """A Windows (core.autocrlf) checkout of the inputs records the same manifest."""
 
-    def manifest(root: Path, endings: bytes) -> dict:
+    def manifest(root: Path, endings: bytes) -> dict[str, Any]:
         root.mkdir()
         for name in ("codapact.yaml", "openapi.yaml"):
             data = (EXAMPLES / "petstore" / name).read_bytes().replace(b"\r\n", b"\n")
