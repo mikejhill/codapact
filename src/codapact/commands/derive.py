@@ -142,7 +142,9 @@ def _command(
             nullable
             and position is None
             and not _any(api, param.type)
-            and clear.kebab not in used | blocked | natural
+            and clear.kebab not in used | blocked
+            # nor would it take over a parameter's flag or an abbreviation of one
+            and not any(name.startswith(clear.kebab) for name in natural)
         )
         if cleared:
             used.add(clear.kebab)

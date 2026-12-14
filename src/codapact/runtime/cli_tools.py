@@ -200,7 +200,11 @@ def resolve_option(
         return actions.get("-" + word[-1]), None
     if not parser.allow_abbrev:
         return None, None
-    found = {actions[o] for o in actions if o.startswith(word) and o[1] == "-"}
+    found = {
+        actions[o]
+        for o in actions
+        if o.startswith(word) and o[1] == "-" and not _is_clear(actions[o])  # as CliParser
+    }
     return (found.pop() if len(found) == 1 else None), None
 
 

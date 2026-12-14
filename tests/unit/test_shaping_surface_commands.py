@@ -291,6 +291,10 @@ def test_nullable_body_options_get_a_clear_flag_that_does_not_collide() -> None:
     assert found == {"note": None, "clear-note": None, "status": "clear-status"}
     found = _clear_flags({"note": note}, second="memo")
     assert found == {"note": "clear-note", "memo": None, "status": None}
+    # Nor when its name begins another parameter's flag: --clear-note abbreviated
+    # --clear-note-text before, and keeps doing so.
+    found = _clear_flags({"note": note}, second="clear_note_text")
+    assert found == {"note": None, "clear-note-text": None, "status": None}
     # A null literal, and a union with a null-admitting variant, also admit null.
     found = _clear_flags({"note": Literal(None), "status": Ref("TextOrNothing")}, second="memo")
     assert found == {"note": "clear-note", "memo": None, "status": "clear-status"}

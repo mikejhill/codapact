@@ -609,3 +609,15 @@ def test_clear_flags_must_be_written_in_full() -> None:
     ):
         with pytest.raises(SystemExit):
             root.parse_args(words)
+
+
+def test_option_resolution_skips_clear_flags_like_the_parser() -> None:
+    from codapact.runtime.cli_tools import resolve_option
+
+    runtime = CliRuntime("p", "P", {})
+    parser = argparse.ArgumentParser()
+    config = parser.add_argument("--config")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--name", dest="p_name")
+    runtime.add_clear_option(parser, group, "--clear-name", "p_name", "--name")
+    assert resolve_option(parser, "--c") == (config, None)
