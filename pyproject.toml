@@ -1,6 +1,6 @@
 [project]
 name = "codapact"
-version = "0.22.4"
+version = "0.23.0"
 description = "Contracts into callable tools: generate libraries, then CLIs, from OpenAPI, GraphQL, and other API contracts."
 readme = "README.md"
 license = "MIT"

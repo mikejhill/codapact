@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.23.0](https://github.com/mikejhill/codapact/compare/v0.22.4...v0.23.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** --clear-NAME sends JSON null for nullable options ([#126](https://github.com/mikejhill/codapact/issues/126)) ([92e2afb](https://github.com/mikejhill/codapact/commit/92e2afbc1c97548a6ad15570ebb4f0ddb88232b9))
+
 ## [0.22.4](https://github.com/mikejhill/codapact/compare/v0.22.3...v0.22.4) (2026-12-14)
 
 
