@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, override
 
@@ -10,6 +13,7 @@ import pytest
 from codapact.core.errors import ConfigError, PluginError
 from codapact.model.api import Api, AuthKind, AuthScheme, ParamLocation
 from codapact.pipeline import pipeline as pipeline_module
+from codapact.pipeline import writer
 from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.defaults import default_registry
 from codapact.pipeline.pipeline import Pipeline
@@ -76,7 +80,6 @@ def test_github_coda_readme_has_badges_pinned_source_and_uvx_usage() -> None:
         "pinned copy of <https://pets.example.com/openapi.yaml> |"
     ) in text
     assert "| Version | `2.1.0` |" in text and f"| SHA-256 | `{'ab' * 32}` |" in text
-    assert "reads CRLF line endings as LF" in text  # how to reproduce the digest
     assert "uvx codapact-pets --help\n" in text
     assert "uvx --refresh-package codapact-pets codapact-pets --version" in text
     assert "uvx codapact-pets pets get 1 -o table\n" in text
@@ -87,6 +90,19 @@ def test_github_coda_readme_has_badges_pinned_source_and_uvx_usage() -> None:
     assert "uv run --directory gen/python pytest" in text
     assert "PETS_E2E_LIVE=1 uv run --directory gen/python pytest -k live" in text
     assert "uv tool install" not in text
+
+
+def test_readme_checksum_command_reproduces_the_manifest_digest(tmp_path: Path) -> None:
+    text = render_readme(API, CLI, CODA, "1.2.3")
+    command = text.split("reads CRLF line endings as LF")[1].split("```\n")[1].strip()
+    contract = tmp_path / "openapi.yaml"
+    for data in (b"a\r\nb\r\r\n", b'{"a": 1}\r', b"plain\n"):
+        contract.write_bytes(data)
+        program, *argv, placeholder = shlex.split(command)
+        assert (program, placeholder) == ("python", "FILE")
+        run = [sys.executable, *argv, str(contract)]
+        shown = subprocess.run(run, capture_output=True, check=True)
+        assert shown.stdout.decode().strip() == writer.input_digest(data)
 
 
 def test_coda_without_a_published_api_has_no_source_section_or_badges() -> None:
