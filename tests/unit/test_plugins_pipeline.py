@@ -170,6 +170,11 @@ def test_input_digest_only_normalizes_crlf() -> None:
     assert writer.input_digest(b"a\r\nb\r\n") == writer.input_digest(b"a\nb\n")
     assert writer.input_digest(b"a\rb") != writer.input_digest(b"a\nb")  # lone CR is content
     assert writer.input_digest(b"a\n") == hashlib.sha256(b"a\n").hexdigest()  # LF unchanged
+    utf16 = '{"x": "\u0a0d"}'.encode("utf-16-le")  # holds 0D 0A, no line break
+    assert b"\r\n" in utf16
+    assert writer.input_digest(utf16) == hashlib.sha256(utf16).hexdigest()
+    latin1 = "caf\xe9\r\n".encode("latin-1")  # not UTF-8: hashed as is
+    assert writer.input_digest(latin1) == hashlib.sha256(latin1).hexdigest()
 
 
 def test_writer_rejects_symlinks_and_collisions(tmp_path: Path) -> None:

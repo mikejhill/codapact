@@ -59,8 +59,16 @@ def input_digest(data: bytes) -> str:
 
     Git's ``core.autocrlf=true`` checks text files out with CRLF endings on Windows;
     the same file must record the same digest on every platform, or a manifest
-    regenerated there looks like drift.
+    regenerated there looks like drift. Only UTF-8 text is normalized: in UTF-16
+    or UTF-32 (e.g. JSON) the bytes ``0D 0A`` need not be a line break. Those
+    encodings put NUL bytes in ASCII text, which UTF-8 text never contains.
     """
+    if b"\x00" in data:
+        return _digest(data)
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _digest(data)
     return _digest(_lf(data))
 
 
