@@ -5,6 +5,7 @@ import dataclasses
 import io
 import json
 
+import jsonschema
 import pytest
 
 from codapact.core.errors import ConfigError, TransportError
@@ -447,7 +448,7 @@ def test_empty_cursors_end_paging_but_zero_does_not() -> None:
 
 def test_sends_null_follows_the_binding_that_runs() -> None:
     from codapact.model import Alias, Nullable, Ref
-    from codapact.model.api import CustomBinding
+    from codapact.model.api import CustomBinding, is_json_media
     from codapact.model.rewrite import sends_null
 
     api = petstore_api()
@@ -459,6 +460,13 @@ def test_sends_null_follows_the_binding_that_runs() -> None:
     assert not sends_null(api, custom, "limit", Primitive(ScalarKind.STRING))
     unbound = dataclasses.replace(listing, bindings=())
     assert sends_null(api, unbound, "limit", nullable)
+    graphql_binding = library_api().operation("book_titles").bindings[0]
+    both = dataclasses.replace(listing, bindings=(*listing.bindings, graphql_binding))
+    assert not sends_null(api, both, "limit", nullable)  # HTTP runs before GraphQL
+    alone = dataclasses.replace(listing, bindings=(graphql_binding,))
+    assert sends_null(api, alone, "limit", nullable)
+    assert is_json_media(None) and is_json_media("application/vnd.api+json; charset=utf-8")
+    assert not is_json_media("model/gltf+json") and not is_json_media("text/plain")
     graphql = library_api()
     titles = graphql.operation("book_titles")
     graphql = dataclasses.replace(
@@ -480,3 +488,17 @@ def test_describe_marks_json_options_that_take_null() -> None:
         ("--payload", "json", True),
         ("--filter", "json", None),
     ]
+
+
+def test_argument_schemas_refuse_null_where_the_option_does() -> None:
+    from codapact.model import Nullable
+    from codapact.runtime.cli_tools import json_schema
+
+    api = petstore_api()
+    nullable = Nullable(Primitive(ScalarKind.ANY))
+    assert "not" not in json_schema(api, nullable, inputs=True)
+    strict = json_schema(api, nullable, inputs=True, null=False)
+    assert strict["not"] == {"type": "null"}
+    jsonschema.validate({"a": None}, strict)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(None, strict)

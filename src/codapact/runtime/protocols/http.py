@@ -12,15 +12,13 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from codapact.core.errors import expect
-from codapact.model.api import HttpBinding, Operation, ParamLocation
+from codapact.model.api import HttpBinding, Operation, ParamLocation, is_json_media
 from codapact.model.api import HttpResponse as BoundResponse
 from codapact.runtime.abstractions import HttpRequest, HttpResponse
 from codapact.runtime.auth import AppliedAuth, resolve_auth
 from codapact.runtime.errors import ApiError, ValidationError
 from codapact.runtime.protocols.base import Exchange, parse_json
 from codapact.runtime.redact import MASK, PLACEHOLDER, has_secret, redact_arguments
-
-_JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
 
 
 class HttpAdapter:
@@ -179,7 +177,7 @@ def encode_body(value: Any, media: str | None, where: str) -> tuple[bytes, str]:
     values may be ``bytes``, a ``str``, or a path (``os.PathLike``) to read.
     """
     kind = (media or "application/json").split(";")[0].strip().lower()
-    if media is None or _JSON_MEDIA.match(kind):
+    if media is None or is_json_media(media):
         return json.dumps(value, allow_nan=False).encode("utf-8"), media or "application/json"
     if kind == "multipart/form-data":
         fields = value if isinstance(value, dict) else {"file": value}

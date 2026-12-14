@@ -114,15 +114,18 @@ def _command(
         flag = param.name
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
+        nullable = _takes_null(api, method, param.source.param, param.type)
+        # A value that may be null (a custom protocol's path input) stays an option, so
+        # its --clear-flag can stand in for it.
         position = (
             positions.get(param.source.param)
             if param.required
             and param.default is None
             and param.source.field is None
             and kind in (ArgKind.SCALAR, ArgKind.ENUM)
+            and not nullable
             else None
         )
-        nullable = _takes_null(api, method, param.source.param, param.type)
         # --flag also brings --clear-flag where the request can carry an explicit null
         cleared = nullable and position is None and not _any(api, param.type)
         while (

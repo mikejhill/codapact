@@ -365,7 +365,9 @@ def describe_command(
             if argument["type"] == "json" and source:
                 found = _source_type(api, str(operation), source)
                 if found is not None:
-                    argument["schema"] = json_schema(api, found, inputs=True)
+                    argument["schema"] = json_schema(
+                        api, found, inputs=True, null=bool(argument.get("nullable"))
+                    )
         if output is None or output:
             result = api.operation(str(operation)).result
             entry["output_schema"] = json_schema(api, result) if result is not None else None
@@ -503,12 +505,15 @@ _LIMITS = {
 }
 
 
-def json_schema(api: Api, expr: TypeExpr, *, inputs: bool = False) -> dict[str, Any]:
+def json_schema(
+    api: Api, expr: TypeExpr, *, inputs: bool = False, null: bool = True
+) -> dict[str, Any]:
     """Return a JSON Schema for values of ``expr`` as a generated CLI prints or takes them.
 
     Record members use the library's field names. Named definitions go under
     ``$defs`` so recursive types work. With ``inputs``, closed records forbid
     unknown members, as the encoder does; outputs stay open, as the decoder is.
+    Without ``null``, the value itself may not be null (members still may).
     """
     types = {definition.name: definition for definition in api.types}
     defs: dict[str, Any] = {}
@@ -576,6 +581,8 @@ def json_schema(api: Api, expr: TypeExpr, *, inputs: bool = False) -> dict[str, 
         return {"const": node.value}
 
     root = convert(expr)
+    if not null:
+        root = {**root, "not": {"type": "null"}}
     if defs:
         root = {**root, "$defs": defs}
     return {"$schema": "https://json-schema.org/draft/2020-12/schema", **root}

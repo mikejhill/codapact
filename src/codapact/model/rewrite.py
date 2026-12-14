@@ -13,6 +13,7 @@ from codapact.model.api import (
     HttpBinding,
     Operation,
     ParamLocation,
+    is_json_media,
 )
 from codapact.model.types import (
     Alias,
@@ -82,18 +83,16 @@ def sends_null(api: Api, operation: Operation, param: str, expr: TypeExpr) -> bo
     one) carries null: query, header, cookie, and path values and form or multipart
     bodies drop it or cannot spell it.
     """
+    # The same order RuntimeClient tries: custom protocols, then HTTP, then GraphQL.
     if operation.binding(CustomBinding) is not None:
         return admits_null(api, expr)
-    if operation.binding(GraphQLBinding) is not None:
-        return admits_null(api, expr, any_scalar=False)
     binding = operation.binding(HttpBinding)
     if binding is None:
-        return admits_null(api, expr)
+        return admits_null(api, expr, any_scalar=operation.binding(GraphQLBinding) is None)
     placement = next((p for p in binding.params if p.param == param), None)
     if placement is None or placement.location is not ParamLocation.BODY:
         return False
-    media = (binding.request_media_type or "application/json").split(";")[0].strip().lower()
-    return (media == "application/json" or media.endswith("+json")) and admits_null(api, expr)
+    return is_json_media(binding.request_media_type) and admits_null(api, expr)
 
 
 def rewrite(node: Any, fn: Callable[[Any], Any]) -> Any:

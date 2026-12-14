@@ -9,6 +9,7 @@ from codapact.commands.model import ArgKind
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
 from codapact.model import CursorPagination, HttpBinding, Literal, Record, Ref
+from codapact.model.api import CustomBinding
 from codapact.model.types import TypeExpr
 from codapact.shaping.engine import Shaper
 from codapact.surface.derive import SurfaceOptions, derive_surface
@@ -220,6 +221,7 @@ def _clear_flags(
     required: frozenset[str] = frozenset(),
     path: str = "/pets",
     paging: bool = False,
+    custom: bool = False,
 ) -> dict[str, str | None]:
     """Derive ``list_pets`` with ``limit`` renamed to ``note`` and ``cursor`` to ``clear_note``.
 
@@ -265,7 +267,9 @@ def _clear_flags(
             UnionDef("TextOrNothing", (Variant(Ref("MaybeText")), Variant(Ref("Pet")))),
         ),
         operations=tuple(
-            dataclasses.replace(o, params=params, bindings=(placed,))
+            dataclasses.replace(
+                o, params=params, bindings=(CustomBinding("rpc"), placed) if custom else (placed,)
+            )
             if o.name == "list_pets"
             else o
             for o in api.operations
@@ -310,6 +314,11 @@ def test_clear_flags_only_where_the_request_can_carry_null() -> None:
         {"note": note}, "mixed", required=frozenset({"note"}), path="/pets/{limit}"
     )
     assert found == {"note": None, "clear-note": None, "status": None}
+    # A custom protocol takes null even through its placeholder path: an option, cleared.
+    found = _clear_flags(
+        {"note": note}, "mixed", required=frozenset({"note"}), path="/pets/{limit}", custom=True
+    )
+    assert found["note"] == "clear-note"
 
 
 def test_reserved_flags_are_prefixed() -> None:
