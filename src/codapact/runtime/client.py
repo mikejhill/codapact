@@ -18,7 +18,7 @@ from codapact import __version__
 from codapact.core.errors import ConfigError
 from codapact.core.net import SafeHttpClient, validate_url
 from codapact.model.api import Api, CursorPagination, HttpBinding, Operation, PagePagination
-from codapact.model.rewrite import is_nullable, unwrap
+from codapact.model.rewrite import admits_null, unwrap
 from codapact.model.serialize import loads
 from codapact.model.types import Primitive, ScalarKind
 from codapact.runtime.abstractions import AuthProvider, Middleware, ProtocolAdapter, Transport
@@ -189,11 +189,11 @@ class RuntimeClient:
         for param in operation.params:
             if param.name not in arguments and param.default is not None:
                 arguments = {**arguments, param.name: param.default}
-            # None is JSON null for a nullable parameter; for any other it means "omit".
+            # None is JSON null where the type admits null; for any other it means "omit".
             if param.name not in arguments or (
                 arguments[param.name] is None
                 and not param.required
-                and not is_nullable(self.api, param.type)
+                and not admits_null(self.api, param.type)
             ):
                 if param.required:
                     raise ValidationError(f"{operation.name}.{param.name}", "is required")

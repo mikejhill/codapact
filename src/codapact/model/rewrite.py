@@ -9,10 +9,14 @@ from typing import Any
 from codapact.model.api import Api, Operation
 from codapact.model.types import (
     Alias,
+    Literal,
     Nullable,
+    Primitive,
     Ref,
+    ScalarKind,
     TypeDef,
     TypeExpr,
+    Union,
     definition_refs,
     walk_refs,
 )
@@ -34,19 +38,31 @@ def unwrap(api: Api, expr: TypeExpr) -> TypeExpr:
         return expr
 
 
-def is_nullable(api: Api, expr: TypeExpr) -> bool:
-    """Whether ``expr`` admits JSON ``null``: ``Nullable``, possibly behind aliases."""
+def admits_null(api: Api, expr: TypeExpr) -> bool:
+    """Whether ``expr`` accepts JSON ``null``, through aliases and union variants.
+
+    True for ``Nullable``, ``Literal(None)``, the ``any`` scalar, and a union with such a
+    variant: the types the codec lets ``None`` through for.
+    """
     seen: set[str] = set()
-    while True:
-        if isinstance(expr, Nullable):
-            return True
-        if isinstance(expr, Ref) and expr.name not in seen:
-            seen.add(expr.name)
-            definition = next((d for d in api.types if d.name == expr.name), None)
-            if isinstance(definition, Alias):
-                expr = definition.target
-                continue
-        return False
+    pending = [expr]
+    while pending:
+        current = pending.pop()
+        match current:
+            case Nullable():
+                return True
+            case Literal(value=None):
+                return True
+            case Primitive(scalar=ScalarKind.ANY):
+                return True
+            case Ref(name=name) if name not in seen:
+                seen.add(name)
+                definition = next((d for d in api.types if d.name == name), None)
+                if isinstance(definition, Alias):
+                    pending.append(definition.target)
+                elif isinstance(definition, Union):
+                    pending.extend(v.type for v in definition.variants)
+    return False
 
 
 def rewrite(node: Any, fn: Callable[[Any], Any]) -> Any:

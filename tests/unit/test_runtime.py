@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import io
 import json
 
@@ -8,7 +9,7 @@ import pytest
 
 from codapact.core.errors import ConfigError, TransportError
 from codapact.core.net import HttpRequest, HttpResponse
-from codapact.model import AuthKind, AuthScheme, ParamLocation
+from codapact.model import AuthKind, AuthScheme, Literal, ParamLocation, Primitive, ScalarKind
 from codapact.runtime import (
     ApiError,
     AuthError,
@@ -318,6 +319,7 @@ def test_cli_render_formats() -> None:
 
 def test_cli_null_is_kept_apart_from_not_given() -> None:
     assert json_value("null") is NULL and json_value('"null"') == "null"
+    assert repr(NULL) == "NULL" and type(NULL)() is NULL
     assert compact({"a": None, "b": NULL, "c": "null"}) == {"b": None, "c": "null"}
 
 
@@ -329,6 +331,28 @@ def test_none_is_null_only_for_nullable_params() -> None:
     client, transport = petstore_client()
     client.call("list_pets", {"limit": None})  # not nullable: None leaves it out
     assert "limit" not in transport.requests[0].url
+
+
+@pytest.mark.parametrize("body", [Primitive(ScalarKind.ANY), Literal(None)])
+def test_a_body_that_admits_null_sends_null(body) -> None:
+    api = petstore_api()
+    api = dataclasses.replace(
+        api,
+        operations=tuple(
+            dataclasses.replace(
+                o, params=(dataclasses.replace(o.params[0], type=body, required=False),)
+            )
+            if o.name == "create_pet"
+            else o
+            for o in api.operations
+        ),
+    )
+    transport = FakeTransport(
+        lambda r: json_response(201, {"id": 1, "name": "x", "status": "available"})
+    )
+    client = RuntimeClient(api, transport=transport, auth=AUTH, middleware=())
+    client.call("create_pet", {"body": None})
+    assert transport.requests[0].body == b"null"
 
 
 def test_next_page_links_yield_their_cursor() -> None:

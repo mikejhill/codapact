@@ -8,7 +8,8 @@ from codapact.commands.derive import classify, derive_commands
 from codapact.commands.model import ArgKind
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
-from codapact.model import CursorPagination, HttpBinding, Record, Ref
+from codapact.model import CursorPagination, HttpBinding, Literal, Record, Ref
+from codapact.model.types import TypeExpr
 from codapact.shaping.engine import Shaper
 from codapact.surface.derive import SurfaceOptions, derive_surface
 from tests.support import library_api, petstore_api
@@ -211,39 +212,98 @@ def test_boolean_negation_does_not_collide() -> None:
     assert flags == ["verbose", "arg-no-verbose", "arg-arg-no-verbose"]
 
 
-def test_nullable_options_get_a_clear_flag_that_does_not_collide() -> None:
-    from codapact.model import Alias, Nullable, Primitive, ScalarKind
+def _clear_flags(
+    types: dict[str, TypeExpr],
+    location: str = "body",
+    media: str | None = "application/json",
+    *,
+    required: frozenset[str] = frozenset(),
+    path: str = "/pets",
+) -> dict[str, str | None]:
+    """Derive ``list_pets`` with ``limit`` renamed to ``note`` and ``cursor`` to ``clear_note``.
 
+    ``types`` replaces parameter types, ``location`` places every parameter.
+    """
+    from codapact.model import Alias, Nullable, ParamLocation, Primitive, ScalarKind, Variant
+    from codapact.model import Union as UnionDef
+
+    del Nullable, Primitive, ScalarKind
     api = shape(
         {"rename": {"params": {"list_pets.limit": "note", "list_pets.cursor": "clear_note"}}}
     ).api
     op = api.operation("list_pets")
-    note = Nullable(Primitive(ScalarKind.STRING))
     params = tuple(
-        dataclasses.replace(p, type=note)
-        if p.name == "note"
-        else dataclasses.replace(p, type=Ref("MaybeText"))
-        if p.name == "status"
-        else p
+        dataclasses.replace(
+            p, type=types.get(p.name, p.type), required=p.name in required or p.required
+        )
         for p in op.params
+    )
+    binding = op.binding(HttpBinding)
+    assert binding is not None
+    placed = dataclasses.replace(
+        binding,
+        path=path,
+        request_media_type=media,
+        params=tuple(
+            dataclasses.replace(h, location=ParamLocation(location)) for h in binding.params
+        )
+        if location != "mixed"
+        else tuple(
+            dataclasses.replace(
+                h, location=ParamLocation.PATH if h.param == "note" else ParamLocation.BODY
+            )
+            for h in binding.params
+        ),
     )
     api = dataclasses.replace(
         api,
-        types=(*api.types, Alias("MaybeText", note)),
+        types=(
+            *api.types,
+            Alias("MaybeText", types["note"]) if "note" in types else Alias("MaybeText", Ref("x")),
+            UnionDef("TextOrNothing", (Variant(Ref("MaybeText")), Variant(Ref("Pet")))),
+        ),
         operations=tuple(
-            dataclasses.replace(o, params=params) if o.name == "list_pets" else o
+            dataclasses.replace(o, params=params, bindings=(placed,))
+            if o.name == "list_pets"
+            else o
             for o in api.operations
         ),
     )
     tree = derive_commands(api, derive_surface(api), diagnostics=Diagnostics())
     command = next(c for _, c in tree.root.walk() if c.name.snake == "list_pets")
-    found = {a.flag.kebab: a.clear.kebab if a.clear else None for a in command.args}
+    return {a.flag.kebab: a.clear.kebab if a.clear else None for a in command.args}
+
+
+def test_nullable_body_options_get_a_clear_flag_that_does_not_collide() -> None:
+    from codapact.model import Nullable, Primitive, ScalarKind
+
+    note = Nullable(Primitive(ScalarKind.STRING))
+    found = _clear_flags({"note": note, "status": Ref("MaybeText")})
     # note comes first and takes --clear-note, so the cursor param becomes --arg-clear-note.
-    assert found == {
-        "note": "clear-note",
-        "arg-clear-note": None,
-        "status": "clear-status",  # nullable through an alias
-    }
+    assert found == {"note": "clear-note", "arg-clear-note": None, "status": "clear-status"}
+    # A null literal, and a union with a null-admitting variant, also admit null.
+    found = _clear_flags({"note": Literal(None), "status": Ref("TextOrNothing")})
+    assert found == {"note": "clear-note", "arg-clear-note": None, "status": "clear-status"}
+    # A body value whose type does not admit null gets no clear flag.
+    assert _clear_flags({"note": note})["status"] is None
+
+
+def test_clear_flags_only_where_the_request_can_carry_null() -> None:
+    from codapact.model import Nullable, Primitive, ScalarKind
+
+    note = Nullable(Primitive(ScalarKind.STRING))
+    unclearable = {"note": None, "clear-note": None, "status": None}
+    assert _clear_flags({"note": note}, "query") == unclearable
+    assert _clear_flags({"note": note}, "header") == unclearable
+    assert _clear_flags({"note": note}, media="application/x-www-form-urlencoded") == unclearable
+    assert _clear_flags({"note": note}, media="application/vnd.api+json")["note"] == "clear-note"
+    # The any scalar takes JSON null directly, so it gets no extra flag.
+    assert _clear_flags({"note": Primitive(ScalarKind.ANY)}) == unclearable
+    # A positional path parameter emits no clear flag, so it reserves no name either.
+    found = _clear_flags(
+        {"note": note}, "mixed", required=frozenset({"note"}), path="/pets/{limit}"
+    )
+    assert found == {"note": None, "clear-note": None, "status": None}
 
 
 def test_reserved_flags_are_prefixed() -> None:

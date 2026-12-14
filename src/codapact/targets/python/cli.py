@@ -711,9 +711,10 @@ def _usage(command: Command) -> str:
     for arg in command.args:
         if arg.required and arg.positional is None:
             if arg.kind is ArgKind.ENUM:
-                parts.append(f"--{arg.flag.kebab} {{{','.join(arg.choices)}}}")
+                option = f"--{arg.flag.kebab} {{{','.join(arg.choices)}}}"
             else:
-                parts.append(_required_option(arg))
+                option = _required_option(arg)
+            parts.append(f"({option} | --{arg.clear.kebab})" if arg.clear else option)
     return " ".join(["%(prog)s", *(p.replace("%", "%%") for p in parts), "[options]"])
 
 

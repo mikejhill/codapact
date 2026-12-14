@@ -22,7 +22,7 @@ from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
 from codapact.model.api import Api, HttpBinding, ParamLocation
-from codapact.model.rewrite import is_nullable
+from codapact.model.rewrite import admits_null, unwrap
 from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
 from codapact.surface.model import Method, Namespace, Surface
 
@@ -114,21 +114,6 @@ def _command(
         flag = param.name
         kind, scalar, choices = classify(api, param.type)
         negated = kind is ArgKind.FLAG  # --flag also brings --no-flag
-        nullable = is_nullable(api, param.type)  # --flag also brings --clear-flag
-        while (
-            flag.kebab in blocked
-            or flag.kebab in used
-            or (negated and f"no-{flag.kebab}" in used | blocked)
-            or (nullable and f"clear-{flag.kebab}" in used | blocked)
-        ):
-            flag = Name(("arg",) + flag.words)
-        used.add(flag.kebab)
-        if negated:
-            used.add(f"no-{flag.kebab}")
-        if nullable:
-            used.add(f"clear-{flag.kebab}")
-        if flag.kebab in GLOBAL_FLAGS:
-            shadows.append(flag.kebab)
         position = (
             positions.get(param.source.param)
             if param.required
@@ -137,6 +122,22 @@ def _command(
             and kind in (ArgKind.SCALAR, ArgKind.ENUM)
             else None
         )
+        # --flag also brings --clear-flag where the request can carry an explicit null
+        cleared = position is None and _clearable(api, method, param.source.param, param.type)
+        while (
+            flag.kebab in blocked
+            or flag.kebab in used
+            or (negated and f"no-{flag.kebab}" in used | blocked)
+            or (cleared and f"clear-{flag.kebab}" in used | blocked)
+        ):
+            flag = Name(("arg",) + flag.words)
+        used.add(flag.kebab)
+        if negated:
+            used.add(f"no-{flag.kebab}")
+        if cleared:
+            used.add(f"clear-{flag.kebab}")
+        if flag.kebab in GLOBAL_FLAGS:
+            shadows.append(flag.kebab)
         args.append(
             Arg(
                 flag,
@@ -155,7 +156,7 @@ def _command(
                     if part is not None
                 ),
                 positional=position,
-                clear=Name(("clear",) + flag.words) if nullable and position is None else None,
+                clear=Name(("clear",) + flag.words) if cleared else None,
             )
         )
     return Command(
@@ -172,6 +173,29 @@ def _command(
         requires_one_of=_one_of(api, method, args),
         shadows=tuple(sorted(shadows)),
     )
+
+
+def _clearable(api: Api, method: Method, param: str, expr: TypeExpr) -> bool:
+    """Whether ``--clear-NAME`` can send JSON null for this argument.
+
+    The type must admit null (other than the ``any`` scalar, whose JSON option already
+    takes ``null``), and the value must travel where null survives: a JSON request
+    body, or any non-HTTP binding (GraphQL variables). Query, header, cookie, and path
+    values and form bodies drop or cannot spell null.
+    """
+    resolved = unwrap(api, expr)
+    if isinstance(resolved, Primitive) and resolved.scalar is ScalarKind.ANY:
+        return False
+    if not admits_null(api, expr):
+        return False
+    binding = api.operation(method.operation).binding(HttpBinding)
+    if binding is None:
+        return True
+    placement = next((p for p in binding.params if p.param == param), None)
+    if placement is None or placement.location is not ParamLocation.BODY:
+        return False
+    media = (binding.request_media_type or "application/json").split(";")[0].strip().lower()
+    return media == "application/json" or media.endswith("+json")
 
 
 def _one_of(api: Api, method: Method, args: list[Arg]) -> tuple[tuple[str, ...], ...]:
