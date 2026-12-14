@@ -76,6 +76,7 @@ def test_github_coda_readme_has_badges_pinned_source_and_uvx_usage() -> None:
         "pinned copy of <https://pets.example.com/openapi.yaml> |"
     ) in text
     assert "| Version | `2.1.0` |" in text and f"| SHA-256 | `{'ab' * 32}` |" in text
+    assert "reads CRLF line endings as LF" in text  # how to reproduce the digest
     assert "uvx codapact-pets --help\n" in text
     assert "uvx --refresh-package codapact-pets codapact-pets --version" in text
     assert "uvx codapact-pets pets get 1 -o table\n" in text
@@ -137,6 +138,7 @@ def test_source_from_a_url_and_badge_choice() -> None:
     text = render_readme(Api("X", "", ()), Package("x", "x", "x"), settings, "1.0.0")
     assert "| Contract | GraphQL at <https://x.example.com/schema.graphql> |" in text
     assert "| Version" not in text and "| SHA-256" not in text
+    assert "reads CRLF line endings as LF" not in text
     assert "[![CI]" in text and "License" not in text and "shields.io/badge/X" not in text
     assert "PyPI" not in text  # pypi is off unless set or a repository is given
     local = ReadmeSettings(upstream="https://u.example.com/c.yaml", contract="c.yaml")

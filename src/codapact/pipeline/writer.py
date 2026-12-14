@@ -63,7 +63,7 @@ def input_digest(data: bytes) -> str:
     or UTF-32 (e.g. JSON) the bytes ``0D 0A`` need not be a line break. Those
     encodings put NUL bytes in ASCII text, which UTF-8 text never contains.
     """
-    if b"\x00" in data:
+    if b"\r\n" not in data or b"\x00" in data:
         return _digest(data)
     try:
         data.decode("utf-8")
