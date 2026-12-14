@@ -564,3 +564,22 @@ def test_clear_option_yields_to_an_extension_option() -> None:
     runtime.add_clear_option(parser, group, "--clear-note", "p_note", "--note")
     args = parser.parse_args(["--clear-cache", "--clear-note"])
     assert args.clear_cache is True and args.p_cache is None and args.p_note is NULL
+
+
+def test_a_required_option_whose_clear_flag_an_extension_took_stays_required() -> None:
+    from codapact.runtime.cli_tools import Leaf, describe_command
+
+    runtime = CliRuntime("p", "P", {})
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--clear-name", action="store_true")  # from cli.extensions
+    parser = argparse.ArgumentParser(
+        parents=[common], usage="%(prog)s (--name NAME | --clear-name) [options]"
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--name", dest="p_name")
+    runtime.add_clear_option(parser, group, "--clear-name", "p_name", "--name")
+    assert parser.usage == "%(prog)s --name NAME [options]"
+    entry = describe_command("p", Leaf(("cmd",), parser, ""))
+    assert entry["arguments"] == [
+        {"name": "name", "flag": "--name", "type": "string", "required": True, "repeated": False}
+    ]

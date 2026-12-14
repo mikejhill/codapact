@@ -322,9 +322,10 @@ def describe_command(
         ):
             continue
         argument = _argument(action, positionals.get(action.dest))
+        if "positional" not in argument and action.dest in required:
+            argument["required"] = True  # required through its group with --clear-NAME
         clear = clears.get(action.dest)
         if clear is not None and "positional" not in argument:
-            argument["required"] = argument["required"] or action.dest in required
             argument["nullable"] = True
             argument["clear_flag"] = clear.option_strings[0]
         elif getattr(action.type, "__name__", "") == "json_value":

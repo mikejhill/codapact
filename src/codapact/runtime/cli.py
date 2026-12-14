@@ -850,6 +850,8 @@ class CliRuntime:
         so an extension never stops the CLI from starting.
         """
         if flag in parser._option_string_actions:
+            if parser.usage:  # drop the alternative the usage line offers
+                parser.usage = re.sub(rf"\(([^()|]+) \| {re.escape(flag)}\)", r"\1", parser.usage)
             return
         group.add_argument(
             flag, dest=dest, action="store_const", const=NULL, help=f"send null for {target}"
