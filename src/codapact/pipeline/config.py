@@ -33,7 +33,6 @@ to merge several contracts into one API; see ``codapact.model.merge``.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import os
 import re
 from collections.abc import Mapping
@@ -44,6 +43,7 @@ from typing import Any
 from codapact.core.errors import ConfigError
 from codapact.core.naming import Name
 from codapact.pipeline import patch
+from codapact.pipeline.writer import input_digest
 from codapact.sources.loader import Fetcher, parse_structured
 from codapact.targets.python.readme import BADGES as README_BADGES
 
@@ -104,7 +104,7 @@ class ProjectConfig:
         """Read and validate a configuration file."""
         document = Fetcher().fetch(str(path))
         config = cls.from_data(parse_structured(document), base=path.parent)
-        return dataclasses.replace(config, digest=hashlib.sha256(document.content).hexdigest())
+        return dataclasses.replace(config, digest=input_digest(document.content))
 
     def __post_init__(self) -> None:
         """A one-contract configuration built in code lists its source in ``sources``."""

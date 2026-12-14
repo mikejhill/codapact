@@ -259,13 +259,13 @@ def _source_entry(source: SourceConfig, content: bytes, companions: list[bytes])
     metadata: dict[str, Any] = {
         "type": source.type,
         "location": source.location,
-        "sha256": hashlib.sha256(content).hexdigest(),
+        "sha256": writer.input_digest(content),
     }
     if source.upstream:
         metadata["upstream"] = source.upstream
     if source.documents:
         metadata["documents"] = {
-            name: hashlib.sha256(data).hexdigest()
+            name: writer.input_digest(data)
             for name, data in zip(source.documents, companions, strict=True)
         }
     return metadata

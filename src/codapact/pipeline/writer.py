@@ -54,6 +54,16 @@ def _lf(data: bytes) -> bytes:
     return data.replace(b"\r\n", b"\n")
 
 
+def input_digest(data: bytes) -> str:
+    """SHA-256 of an input file (project file, contract), ignoring CRLF line endings.
+
+    Git's ``core.autocrlf=true`` checks text files out with CRLF endings on Windows;
+    the same file must record the same digest on every platform, or a manifest
+    regenerated there looks like drift.
+    """
+    return _digest(_lf(data))
+
+
 def _pristine(current: bytes, digest: str | None) -> bool:
     """Whether ``current`` is the generated file, perhaps checked out with CRLF endings.
 

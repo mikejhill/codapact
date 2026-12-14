@@ -288,3 +288,14 @@ def test_check_reports_outputs_generated_from_an_older_contract(
     assert _cli(project, monkeypatch, V1, "--check")[0] == 0
     (out / writer.MANIFEST).write_text(json.dumps({"files": {}}))  # older manifest: unknown
     assert _cli(project, monkeypatch, V1, "--check")[0] == 0
+
+
+def test_check_ignores_a_crlf_checkout_of_the_contract(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = project / "out"
+    out.mkdir()
+    current = hashlib.sha256(V1).hexdigest()  # generated from the LF file
+    (out / writer.MANIFEST).write_text(json.dumps({"source": {"sha256": current}, "files": {}}))
+    (project / "openapi.yaml").write_bytes(V1.replace(b"\n", b"\r\n"))  # core.autocrlf
+    assert _cli(project, monkeypatch, V1, "--check")[0] == 0

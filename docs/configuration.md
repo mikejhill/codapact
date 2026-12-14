@@ -57,7 +57,9 @@ Targets that share an `output` directory share options. When `python-cli` shares
 `python` directory, the library's `pyproject.toml` gains the CLI script entry.
 
 A generated file whose only change is CRLF line endings (Git's `core.autocrlf=true`, the
-Windows default) counts as unmodified, so `codapact generate` still overwrites it.
+Windows default) counts as unmodified, so `codapact generate` still overwrites it. Input
+hashes ignore CRLF too: the contract, its documents and the project file record the same
+`sha256` and `config_sha256` on a Windows checkout as on Linux, so CI sees no drift.
 
 ### Fixing a contract (`patch:`)
 
