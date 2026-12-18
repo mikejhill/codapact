@@ -27,9 +27,6 @@ jobs:
     with:
       app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
       auto-merge: ${{ vars.RELEASE_AUTO_MERGE == 'true' }}
-      # Releases are published at once (no draft), so the draft/tag-run config
-      # checks do not apply yet.
-      tag-run: false
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
@@ -38,7 +35,9 @@ jobs:
     if: vars.RELEASES_ENABLED == 'true' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # A draft release is visible only with write access. This job checks
+      # out and runs nothing from the repository.
+      contents: write
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
@@ -126,3 +125,27 @@ jobs:
             fi
           done
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+
+  publish-release:
+    name: Publish the GitHub release
+    # Release Please creates the release as a draft; it goes public only after the
+    # files are attached and the registry has them.
+    needs: [publish]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          pre=false; [[ "$TAG" == *-* ]] && pre=true
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          case "$draft" in
+            true) gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease="$pre" --draft=false ;;
+            false) echo "$TAG is already published" ;;
+            *) echo "::error::Could not read the release state of $TAG"; exit 1 ;;
+          esac
