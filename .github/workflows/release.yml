@@ -27,9 +27,6 @@ jobs:
     with:
       app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
       auto-merge: ${{ vars.RELEASE_AUTO_MERGE == 'true' }}
-      # Releases are published at once (no draft), so the draft/tag-run config
-      # checks do not apply yet.
-      tag-run: false
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
@@ -38,7 +35,9 @@ jobs:
     if: vars.RELEASES_ENABLED == 'true' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # A draft release is visible only with write access. This job checks
+      # out and runs nothing from the repository.
+      contents: write
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
@@ -114,10 +113,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.target.outputs.tag }}
         run: |
-          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets')
+          # The tag endpoint hides drafts; `gh release view` finds them by id. Its asset
+          # list lacks ids and states, so read them from the release itself.
+          release_id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          [ -n "$release_id" ] || { echo "::error::No release for $TAG"; exit 1; }
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.assets')
           for f in dist/*; do
             name=$(basename "$f")
-            have=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // empty' <<< "$assets")
+            # Remove an empty placeholder left by a failed upload, then upload again.
+            for id in $(jq -r --arg n "$name" '.[] | select(.name == $n and .state != "uploaded") | .id' <<< "$assets"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            done
+            have=$(jq -r --arg n "$name" '.[] | select(.name == $n and .state == "uploaded") | .digest // empty' <<< "$assets")
             want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
             if [ -z "$have" ]; then
               gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
@@ -126,3 +133,58 @@ jobs:
             fi
           done
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          # A retry skips files PyPI already has; the next step checks they match this build.
+          skip-existing: true
+      - name: Check that PyPI has exactly these files
+        env:
+          PROJECT: codapact
+          TAG: ${{ needs.target.outputs.tag }}
+        run: |
+          version=${TAG#v}
+          for _ in 1 2 3 4 5 6 7 8 9; do
+            if curl -fsS "https://pypi.org/pypi/$PROJECT/$version/json" -o "$RUNNER_TEMP/pypi.json"; then
+              complete=true
+              for f in dist/*.whl dist/*.tar.gz; do
+                name=$(basename "$f")
+                want=$(sha256sum "$f" | cut -d' ' -f1)
+                have=$(jq -r --arg n "$name" '.urls[] | select(.filename == $n) | .digests.sha256' "$RUNNER_TEMP/pypi.json")
+                if [ -z "$have" ]; then
+                  complete=false
+                elif [ "$have" != "$want" ]; then
+                  echo "::error::PyPI's $name differs from this build; ship a new patch release"; exit 1
+                fi
+              done
+              if $complete; then exit 0; fi
+            fi
+            sleep 20
+          done
+          echo "::error::PyPI does not list every file of $version"; exit 1
+
+  publish-release:
+    name: Publish the GitHub release
+    # Release Please creates the release as a draft; it goes public only after the
+    # files are attached and the registry has them.
+    needs: [publish]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          pre=false; [[ "$TAG" == *-* ]] && pre=true
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          case "$draft" in
+            true)
+              # make_latest=legacy: a late recovery of an older tag does not become Latest.
+              id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+                -F draft=false -F prerelease="$pre" -f make_latest=legacy > /dev/null ;;
+            false) echo "$TAG is already published" ;;
+            *) echo "::error::Could not read the release state of $TAG"; exit 1 ;;
+          esac
