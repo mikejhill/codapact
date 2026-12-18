@@ -125,6 +125,33 @@ jobs:
             fi
           done
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          # A retry skips files PyPI already has; the next step checks they match this build.
+          skip-existing: true
+      - name: Check that PyPI has exactly these files
+        env:
+          PROJECT: codapact
+          TAG: ${{ needs.target.outputs.tag }}
+        run: |
+          version=${TAG#v}
+          for attempt in 1 2 3 4 5 6 7 8 9; do
+            if curl -fsS "https://pypi.org/pypi/$PROJECT/$version/json" -o "$RUNNER_TEMP/pypi.json"; then
+              complete=true
+              for f in dist/*.whl dist/*.tar.gz; do
+                name=$(basename "$f")
+                want=$(sha256sum "$f" | cut -d' ' -f1)
+                have=$(jq -r --arg n "$name" '.urls[] | select(.filename == $n) | .digests.sha256' "$RUNNER_TEMP/pypi.json")
+                if [ -z "$have" ]; then
+                  complete=false
+                elif [ "$have" != "$want" ]; then
+                  echo "::error::PyPI's $name differs from this build; ship a new patch release"; exit 1
+                fi
+              done
+              if $complete; then exit 0; fi
+            fi
+            sleep 20
+          done
+          echo "::error::PyPI does not list every file of $version"; exit 1
 
   publish-release:
     name: Publish the GitHub release
