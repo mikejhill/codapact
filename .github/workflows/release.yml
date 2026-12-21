@@ -81,6 +81,40 @@ jobs:
       - run: uv sync --locked
       - run: uv build
       - run: uv run twine check --strict dist/*
+      - name: Sdist is a POSIX pax archive
+        # PyPI is moving to reject GNU-format sdists; fail before publishing one.
+        shell: bash
+        run: |
+          uv run --no-project python - <<'PY'
+          import gzip, pathlib, sys
+          POSIX_KEYS = {"atime", "charset", "comment", "ctime", "gid", "gname", "hdrcharset",
+                        "linkpath", "mtime", "path", "size", "uid", "uname"}
+          sdists = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          failed = not sdists
+          for sdist in sdists:
+              data, offset = gzip.decompress(sdist.read_bytes()), 0
+              while data[offset:offset + 512].strip(b"\0"):
+                  header = data[offset:offset + 512]
+                  size = int(header[124:136].strip(b"\0 ") or b"0", 8)
+                  keys, payload, pos = set(), data[offset + 512:offset + 512 + size], 0
+                  while header[156:157] in (b"x", b"g") and pos < size:
+                      # Records are "<length> <key>=<value>\n"; values may hold newlines.
+                      length = int(payload[pos:payload.index(b" ", pos)])
+                      if length < 1:
+                          keys.add("malformed record")
+                          break
+                      keys.add(payload[pos:pos + length].split(b" ", 1)[1].split(b"=", 1)[0].decode())
+                      pos += length
+                  posix_type = header[156:157] in b"\x0001234567xg"
+                  if header[257:265] != b"ustar\x0000" or not posix_type or keys - POSIX_KEYS:
+                      print(f"{sdist}: not a POSIX pax archive, which PyPI requires")
+                      failed = True
+                      break
+                  offset += 512 + -(-size // 512) * 512
+          if not sdists:
+              print("no sdist found in dist/")
+          sys.exit(failed)
+          PY
       - name: Verify distribution and tag versions
         env:
           RELEASE_TAG: ${{ needs.target.outputs.tag }}
