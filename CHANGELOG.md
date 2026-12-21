@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.23.1](https://github.com/mikejhill/codapact/compare/v0.23.0...v0.23.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* build source archives in the pax format ([#130](https://github.com/mikejhill/codapact/issues/130)) ([c38ff0e](https://github.com/mikejhill/codapact/commit/c38ff0e122129253a86c6dfeddb2eb7aa6e363dd))
+
 ## [0.23.0](https://github.com/mikejhill/codapact/compare/v0.22.4...v0.23.0) (2026-12-14)
 
 
