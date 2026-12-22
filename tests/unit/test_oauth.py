@@ -402,6 +402,13 @@ def test_token_errors_mask_credentials_the_server_repeats() -> None:
     assert text == "token request failed: invalid_client (client_secret=*** refused)"
     data["error_description"] = "Rejected: client_secret=hunter2, Bearer hunter2x"
     assert "hunter2" not in oauth._oauth_error(data, 400)
+    for text in (
+        "Authorization: ApiKey hunter2",
+        '{"Authorization": ["Bearer hunter2"]}',
+        "{'client_secret': 'hunter2'}",
+        "Cookie: a=1; b=hunter2",
+    ):
+        assert "hunter2" not in oauth._oauth_error({"error": text}, 400)
 
 
 def test_a_refresh_does_not_bring_back_a_removed_or_replaced_login() -> None:

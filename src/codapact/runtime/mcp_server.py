@@ -224,8 +224,8 @@ class Session:
         options: list[str] = []
         for name in ("config", "profile", "base_url"):  # which login the server uses
             value = getattr(self.args, name, None)
-            if name == "base_url" and value and set(value) & set("?@"):
-                value = "URL"  # it may hold a key or password, which nobody else should see
+            if name == "base_url" and value:
+                value = "URL"  # it may hold a key anywhere: the person fills in their own
             if value:
                 value = os.path.abspath(value) if name == "config" else str(value)
                 options += ["--" + name.replace("_", "-"), value]

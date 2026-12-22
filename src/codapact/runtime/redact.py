@@ -171,15 +171,21 @@ _HIDDEN_KEYS = (
     r"id[_-]?token|client[_-]?secret|password|passwd|secret|session|token"
 )
 SECRET_NAMES = re.compile(rf"{_HIDDEN_KEYS}|cookie", re.IGNORECASE)
+_HEADERS = re.compile(
+    r"(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)(?=\S)[^\r\n]+"
+    r"|\b((?:proxy-)?authorization[ \t]*:[ \t]*)[^\s,;]+(?:[ \t]+[^\s,;]+)?"
+)
+"""Every cookie on the line; the scheme of an authorization, whatever it is, and its value."""
 _PAIRS = re.compile(
-    rf"(?<![\w.-])((?=[\w.-]*(?:{_HIDDEN_KEYS}|cookie))[\w.-]+)(\"?[ \t]*[:=][ \t]*)"
-    r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)[ \t]+)?[^\s,;&}]+)",
+    rf"(?<![\w.-])((?=[\w.-]*(?:{_HIDDEN_KEYS}|cookie))[\w.-]+)([\"']?[ \t]*[:=][ \t]*)"
+    r"(\"[^\"]*\"|'[^']*'|\[[^\]]*\]|(?:(?:bearer|basic|digest|token)[ \t]+)?[^\s,;&}]+)",
     re.IGNORECASE,
 )
 
 
 def mask_pairs(text: str) -> str:
     """Mask the values of credential-looking ``name=value`` and ``name: value`` pairs."""
+    text = _HEADERS.sub(r"\1\2***", text)
     return _PAIRS.sub(r"\1\2***", text)
 
 

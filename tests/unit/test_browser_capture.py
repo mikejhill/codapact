@@ -616,7 +616,8 @@ def test_a_rejected_request_never_continues_under_another_login(tmp_path: Path) 
     session.capture = capture
     session.directory.mkdir(parents=True)
 
-    def sent(login_id: str) -> None:
+    def sent(login_id: str, retry: bool = False) -> None:
+        session._sent = session._sent if retry else None
         session.save(jar(tenant_session_token="alice"), login_id=login_id)
         record = session.saved()
         session.authenticate(replace(request, url=record["origin"] + "/x"), SESSION)
@@ -633,6 +634,13 @@ def test_a_rejected_request_never_continues_under_another_login(tmp_path: Path) 
     sent("a")
     store.delete("session")
     assert not session.refresh(SESSION) and store.load("session") is None
+    session.save(jar(tenant_session_token="old"))  # saved before logins had an id
+    session.capture = lambda *_args: (store.delete("session"), jar(tenant_session_token="x"))[1]
+    assert session.renew().startswith("failed: the login was") and not session.saved()
+    sent("b")
+    with pytest.raises(AuthError, match="login changed during the request"):
+        sent("c", retry=True)
+    sent("c", retry=True)  # only the request that was under way fails
 
 
 def test_renewal_types_the_saved_password(tmp_path: Path) -> None:

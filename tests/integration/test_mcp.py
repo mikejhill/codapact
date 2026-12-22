@@ -236,12 +236,12 @@ def test_signing_in_again_needs_no_restart(
     monkeypatch.setenv("PETSTORE_TOKEN", "wrong")
     server = catalog(cli, "--base-url", api_url, "--allow-private")
     outcome = server.call("pets_get", {"pet_id": 1})
-    assert outcome.failed and f"--base-url {api_url} auth login" in outcome.text
+    assert outcome.failed and "--base-url URL auth login" in outcome.text
     monkeypatch.setenv("PETSTORE_TOKEN", "secret")
     assert not server.call("pets_get", {"pet_id": 1}).failed
     flags = ("--profile", "default", "--base-url", api_url, "--config", str(settings))
     command = catalog(cli, *flags).session.command("auth login")
-    wanted = f"--profile default --base-url {api_url} auth login"
+    wanted = "--profile default --base-url URL auth login"
     assert command.startswith("uvx petstore --config ") and command.endswith(wanted)
 
 
@@ -273,7 +273,7 @@ def test_failures_say_what_a_person_can_do(
 ) -> None:
     server = catalog(petstore[1], "--base-url", "http://127.0.0.1:9/v1", "--allow-private")
     outcome = server.call("pets_get", {"pet_id": 1})
-    assert outcome.failed and "/v1 doctor" in outcome.text
+    assert outcome.failed and "--base-url URL doctor" in outcome.text
 
     def untrusted(_client: Any, _args: Any) -> Any:
         raise UntrustedCertificateError("nas.lan:443", "ab" * 32)
@@ -282,7 +282,7 @@ def test_failures_say_what_a_person_can_do(
     monkeypatch.setitem(tool.leaf.parser._defaults, "handler", untrusted)
     monkeypatch.delenv("PETSTORE_CREDENTIAL_STORE")
     outcome = server.call("pets_get", {"pet_id": 1})
-    assert "/v1 trust add nas.lan:443 AB:AB" in outcome.text
+    assert "--base-url URL trust add nas.lan:443 AB:AB" in outcome.text
     monkeypatch.undo()
     monkeypatch.setenv("PETSTORE_CREDENTIAL_STORE", "memory")
     monkeypatch.delenv("PETSTORE_TOKEN", raising=False)
@@ -422,7 +422,7 @@ def test_settings_that_do_not_resolve_never_fall_back_to_the_old_ones(
 
 
 def test_a_key_in_the_base_url_is_not_repeated(petstore: tuple[Path, Any]) -> None:
-    server = catalog(petstore[1], "--base-url", "https://x.example/?api_key=hunter2")
+    server = catalog(petstore[1], "--base-url", "https://x.example/bot1:hunter2")
     assert server.session.command("doctor") == "uvx petstore --base-url URL doctor"
 
 

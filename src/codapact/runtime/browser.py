@@ -1137,6 +1137,9 @@ class BrowserSession:
                 f"run {self.login_hint}"
             )
         saved = [c for c in record["cookies"] if isinstance(c, dict)]  # the record checked above
+        if self._sent is not None and record.get(LOGIN) != self._sent.get(LOGIN):
+            self._sent = None  # a retry must not go out as someone else; a new call may
+            raise AuthError(f"the {scheme.name} login changed during the request; run it again")
         self._sent = record
         jar = cookie_header(saved, request.url)
         existing = request.headers.get("Cookie") or request.headers.get("cookie") or ""
@@ -1179,7 +1182,7 @@ class BrowserSession:
         password = self.password()
         if self.ephemeral or not (self.directory.exists() or password):
             return "unavailable"
-        login_id = self.saved().get(LOGIN)
+        before = self.saved()
         seen: list[str] = []
         outer = self.login.trace
 
@@ -1205,9 +1208,10 @@ class BrowserSession:
             return f"failed: {reason}"
         if cookies == self.cookies():
             return "unchanged"
-        if self.saved().get(LOGIN) != login_id:
+        now = self.saved()
+        if bool(now) != bool(before) or now.get(LOGIN) != before.get(LOGIN):
             return "failed: the login was replaced or removed meanwhile"
-        self.save(cookies, login_id=login_id)
+        self.save(cookies, login_id=before.get(LOGIN))
         return "renewed"
 
     def _pause_password(self, reason: str) -> None:

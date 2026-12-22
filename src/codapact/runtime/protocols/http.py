@@ -249,13 +249,11 @@ def _quoted(text: str) -> str:
 ERROR_TEXT_LIMIT = 2000
 """Characters of an error body outside the contract kept for the error message."""
 
-_SECRET_COOKIES = re.compile(r"(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)(?=\S)[^\r\n]+")
 _SECRET_SCHEMES = re.compile(r"(?i)\b(bearer|basic|digest|token)\s+[A-Za-z0-9._~+/=-]{6,}")
 
 
 def _redact_text(text: str) -> str:
     """Mask credentials in text with the same key test as JSON objects (``session_id``)."""
-    text = _SECRET_COOKIES.sub(r"\1***", text)  # every cookie in the header, not the first
     return _SECRET_SCHEMES.sub(r"\1 ***", mask_pairs(text))
 
 

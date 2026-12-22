@@ -498,11 +498,9 @@ def client_config(
         return f"{adds} {program} -- {line}\n"
     if client == "codex":
         # The first start may download packages, which Codex's 10 seconds do not cover.
-        # Unescaped, because JSON's escapes for characters such as emoji are not valid TOML.
-        found = json.dumps(rest, ensure_ascii=False)
         return (
-            f"# ~/.codex/config.toml\n[mcp_servers.{program}]\ncommand = {json.dumps(command)}\n"
-            f"args = {found}\nstartup_timeout_sec = 60\n"
+            f"# ~/.codex/config.toml\n[mcp_servers.{program}]\ncommand = {_toml(command)}\n"
+            f"args = {_toml(rest)}\nstartup_timeout_sec = 60\n"
         )
     server: dict[str, Any] = {"command": command, "args": rest}
     if client == "vscode":
@@ -510,6 +508,12 @@ def client_config(
     else:
         body = {"mcpServers": {program: server}}
     return json.dumps(body, indent=2) + "\n"
+
+
+def _toml(value: Any) -> str:
+    """Write text or a list of texts as TOML: JSON, but for how it escapes characters."""
+    text = json.dumps(value, ensure_ascii=False)
+    return re.sub(r"[^ -~]", lambda found: f"\\U{ord(found.group()):08X}", text)
 
 
 _PLAIN = re.compile(r"[A-Za-z0-9_.:/=@,+-]+")
