@@ -882,12 +882,16 @@ class CliRuntime:
         parser.add_argument("--yes", "-y", action="store_true", help="do not ask for confirmation")
 
     def confirm(self, args: argparse.Namespace, label: str) -> None:
-        """Ask before a destructive command; refuse without a terminal unless ``--yes``."""
+        """Ask before a destructive command; refuse without an answer unless ``--yes``."""
         if getattr(args, "yes", False) or getattr(args, "dry_run", False):
             return
+        refusal = f"{label} is destructive; pass --yes to run it"
         if not sys.stdin.isatty():
-            raise CodapactError(f"{label} is destructive; pass --yes to run it")
-        answer = input(f"Run {label}? [y/N] ")
+            raise CodapactError(refusal)
+        try:
+            answer = input(f"Run {label}? [y/N] ")
+        except EOFError:  # nobody to answer: the Windows null device claims to be a terminal
+            raise CodapactError(refusal) from None
         if answer.strip().lower() not in {"y", "yes"}:
             raise CodapactError("cancelled")
 
