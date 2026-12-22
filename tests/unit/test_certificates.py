@@ -40,8 +40,9 @@ class Site:
 
     def __init__(self) -> None:
         self.requests: list[HttpRequest] = []
-        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.context = context
         self.renew()
         self.url = ""
 
