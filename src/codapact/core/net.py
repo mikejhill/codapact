@@ -140,6 +140,8 @@ class SafeHttpClient:
             raise ConfigError("timeout must be in (0, 600] seconds")
         if self.max_bytes <= 0:
             raise ConfigError("max_bytes must be positive")
+        if not isinstance(self.insecure, bool):  # "false" from the environment is truthy
+            raise ConfigError("insecure must be True or False")
         if self.proxy is not None:
             _validate_proxy(self.proxy)
 

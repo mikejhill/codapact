@@ -217,6 +217,12 @@ def test_insecure_checks_and_stores_nothing(site: Site) -> None:
     assert known.all() == before
 
 
+@pytest.mark.parametrize("value", ["false", "0", "", None])
+def test_insecure_takes_only_a_boolean(value: Any) -> None:
+    with pytest.raises(ConfigError, match="insecure must be True or False"):
+        SafeHttpClient(insecure=value)
+
+
 def test_a_damaged_list_stops_the_request(site: Site, tmp_path: Path) -> None:
     path = tmp_path / "known_servers.json"
     path.write_text("[]")
@@ -692,9 +698,30 @@ def test_the_insecure_warning_precedes_an_auth_plugin(
         raise ConfigError("the plugin failed")
 
     monkeypatch.setattr("codapact.runtime.cli.build_cli_auth", fail)
+    monkeypatch.setattr(sys, "stderr", seen)
     runtime = CliRuntime("acme", "ACME", {**cli.env, "ACME_INSECURE": "1"}, model=lambda: cli.api)
     with pytest.raises(ConfigError, match="the plugin failed"):
-        runtime.resolve(argparse.Namespace(), seen)
+        runtime.settings(argparse.Namespace())
+
+
+def test_doctor_reports_a_certificate_an_auth_plugin_met(
+    cli: Cli, site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def factory(*_: object, http: SafeHttpClient, **__: object) -> None:
+        http.send(get(site.url))
+
+    monkeypatch.setattr("codapact.runtime.cli.build_cli_auth", factory)
+    code, out, _ = cli("doctor")
+    row = json.loads(out)[-1]
+    assert (code, row["check"]) == (4, "settings") and "acme trust add" in row["fix"]
+
+
+def test_an_abbreviation_never_picks_the_neighbour_of_a_guarded_switch() -> None:
+    parser = CliRuntime("acme", "ACME", {}).parser()
+    parser.add_argument("--allow-overwrite", action="store_true")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--all"])
+    assert parser.parse_args(["--allow-o"]).allow_overwrite
 
 
 def test_doctor_reports_certificates(cli: Cli, site: Site) -> None:

@@ -953,7 +953,10 @@ class Doctor:
         try:
             options, sources = self.settings()
         except CodapactError as error:
-            checks.append(Check("settings", "fail", str(error)))
+            # An auth plugin may already have met an untrusted certificate.
+            code = 4 if isinstance(error, UntrustedCertificateError) else None
+            fix = self._trust_fix(error)
+            checks.append(Check("settings", "fail", str(error), code=code, fix=fix))
             return checks
         base_url = options.get("base_url") or (api.servers[0].url if api.servers else "")
         base_ok = self._base_url(checks, base_url, sources.get("base_url", "contract"), options)

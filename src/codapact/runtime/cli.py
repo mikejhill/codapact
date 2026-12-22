@@ -320,14 +320,16 @@ class CliParser(argparse.ArgumentParser):
         """Match abbreviated options, but never a ``--clear-NAME`` flag or guarded switch.
 
         A prefix could clear a field, or give up a protection, the user did not name. These
-        only match when written in full (an exact match never comes here).
+        only match when written in full (an exact match never comes here). A prefix that also
+        fits another option stays ambiguous, so ``--all`` never means ``--allow-overwrite``.
         """
-        return [
+        matches = [
             found
             for found in super()._get_option_tuples(option_string)
             if not (isinstance(found[0], argparse._StoreConstAction) and found[0].const is NULL)
-            and not set(GUARDED_SWITCHES) & set(found[0].option_strings)
         ]
+        guarded = [m for m in matches if set(GUARDED_SWITCHES) & set(m[0].option_strings)]
+        return [] if guarded == matches else matches
 
     @override
     def error(self, message: str) -> NoReturn:
@@ -1063,8 +1065,8 @@ class CliRuntime:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Resolve client options and where each came from: flag, env, file, default.
 
-        With ``err``, skipped certificate validation is announced there, before an auth
-        plugin can send anything.
+        Skipped certificate validation is announced on ``err`` (default: stderr), before an
+        auth plugin can send anything.
         """
         file_settings = self._file_settings(getattr(args, "config", None))
         options: dict[str, Any] = {}
@@ -1094,8 +1096,7 @@ class CliRuntime:
         insecure, sources["insecure"] = self._setting(args, file_settings, "insecure")
         if insecure is not None and _on_off(insecure, "insecure", sources["insecure"]):
             options["insecure"] = True
-            if err is not None:
-                self._warn_insecure(args, err)
+            self._warn_insecure(args, err or sys.stderr)
         options["trust"] = self.known_servers(
             # Accepting saves the certificate, which read-only mode rules out.
             ask=None if self._switch(args, "read_only") else self._certificate_prompt()
