@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.23.3](https://github.com/mikejhill/codapact/compare/v0.23.2...v0.23.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* ask for --yes when the confirm prompt gets no answer ([#135](https://github.com/mikejhill/codapact/issues/135)) ([f8888c5](https://github.com/mikejhill/codapact/commit/f8888c5337e674661a9b537e9123ae427225a8ba))
+
 ## [0.23.2](https://github.com/mikejhill/codapact/compare/v0.23.1...v0.23.2) (2026-12-22)
 
 
