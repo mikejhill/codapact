@@ -120,7 +120,7 @@ def test_file_store_cleans_up_after_a_failed_write(
     monkeypatch.setattr(oauth.json, "dump", explode)
     with pytest.raises(OSError, match="disk full"):
         store.save("k", {"a": 1})
-    assert list(tmp_path.iterdir()) == []
+    assert [p.name for p in tmp_path.iterdir()] == ["credentials.json.lock"]  # no temporary file
 
 
 class FakeKeyring:
@@ -394,6 +394,38 @@ def test_device_code_failures() -> None:
         AuthError, match="device authorization failed: token request failed: invalid_client"
     ):
         device(refused, messages).fetch(TokenEndpoint(refused))
+
+
+def test_token_errors_mask_credentials_the_server_repeats() -> None:
+    data = {"error": "invalid_client", "error_description": "client_secret=hunter2 refused"}
+    text = oauth._oauth_error(data, 400)
+    assert text == "token request failed: invalid_client (client_secret=*** refused)"
+    data["error_description"] = "Rejected: client_secret=hunter2, Bearer hunter2x"
+    assert "hunter2" not in oauth._oauth_error(data, 400)
+    for text in (
+        "Authorization: ApiKey hunter2",
+        '{"Authorization": ["Bearer hunter2"]}',
+        "{'client_secret': 'hunter2'}",
+        "Cookie: a=1; b=hunter2",
+    ):
+        assert "hunter2" not in oauth._oauth_error({"error": text}, 400)
+
+
+def test_a_refresh_does_not_bring_back_a_removed_or_replaced_login() -> None:
+    fresh = {"access_token": "new", "token_type": "Bearer", "expires_in": 60}
+    server = FakeTransport(lambda r: json_response(200, fresh))
+    saved = {"type": "oauth2", "access_token": "old", "refresh_token": "r1"}
+    for later in (None, {**saved, "access_token": "other", "refresh_token": "r2"}):
+        store = MemoryTokenStore()
+        store.save("k", saved)
+        session = OAuth2(ClientCredentials("https://a/t", "id", "s"), store=store, key="k")
+        session._endpoint = TokenEndpoint(server)
+        assert session.token().access_token == "old"
+        store.delete("k")
+        if later is not None:
+            store.save("k", later)
+        assert session.refresh(AuthScheme("o", AuthKind.OAUTH2))
+        assert session.token().access_token == "new" and store.load("k") == later
 
 
 def browser_that_approves(code: str = "c", *, state: str | None = None, error: str | None = None):

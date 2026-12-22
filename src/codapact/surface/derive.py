@@ -63,6 +63,16 @@ def derive_surface(
     for path in list(tree):
         for depth in range(len(path)):
             tree.setdefault(path[:depth], [])
+    classes: dict[str, tuple[str, ...]] = {}
+    for path in tree:  # targets name a namespace's class after its whole path
+        name = "".join(Name.parse(part).pascal for part in path)
+        if other := classes.get(name):
+            diagnostics.error(
+                "surface.clash",
+                f"namespaces {'.'.join(other)} and {'.'.join(path)} need the same class name; "
+                "rename one with a group step",
+            )
+        classes[name] = path
     display = _display_names(api)
     return Surface(
         Name.parse(api.name or "api"), _namespace(api, (), tree, options, diagnostics, display)
@@ -93,6 +103,15 @@ def _namespace(
     child_names = {Name.parse(c[-1]) for c in children}
     for clash in child_names & seen:
         diagnostics.error("surface.clash", f"namespace and method both named {clash}")
+    names = {name.snake for name in child_names | seen}
+    for method in methods:
+        if method.paging is not None and f"{method.name.snake}_iter" in names:
+            diagnostics.error(
+                "surface.clash",
+                f"paginated method {method.name} also makes {method.name.snake}_iter, which "
+                "another method or namespace is called; rename one",
+                ".".join(path),
+            )
     return Namespace(
         Name.parse(path[-1]) if path else None,
         tuple(methods),

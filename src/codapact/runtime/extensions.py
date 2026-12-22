@@ -23,6 +23,8 @@ object with any of:
 * ``hooks(args) -> Sequence[CallHook]``: call hooks for this invocation.
 * ``notes() -> Sequence[str]``: lines added to ``describe`` notes, so agents learn about
   the extension from the CLI itself.
+
+Print to stderr only: stdout carries results, or the protocol when serving MCP.
 """
 
 from __future__ import annotations

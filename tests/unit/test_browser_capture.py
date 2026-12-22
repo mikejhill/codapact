@@ -13,6 +13,7 @@ from typing import Any, override
 import pytest
 
 from codapact.core.errors import ConfigError, PluginError
+from codapact.core.net import HttpRequest
 from codapact.model.api import AuthKind, AuthScheme
 from codapact.runtime.browser import (
     OUTCOMES,
@@ -597,6 +598,49 @@ def test_sign_in_attempts_setting() -> None:
             _browser_settings("session", browser)
     browser["sign_in_attempts"] = 4
     _browser_settings("session", browser)
+
+
+def test_a_rejected_request_never_continues_under_another_login(tmp_path: Path) -> None:
+    store = DiskLikeStore()
+    request = HttpRequest("GET", "https://acme.atlassian.net/x", {}, None)
+    auth = _browser_auth(store, tmp_path, FakeBrowser())
+    session = auth.session(SESSION)
+    assert session is not None
+    swap: list[Any] = []
+
+    def capture(*_args: Any) -> list[dict[str, Any]]:
+        if swap:
+            session.save(jar(tenant_session_token="bob"), login_id=swap.pop())
+        return jar(tenant_session_token="renewed")
+
+    session.capture = capture
+    session.directory.mkdir(parents=True)
+
+    def sent(login_id: str, retry: bool = False) -> None:
+        session._sent = session._sent if retry else None
+        session.save(jar(tenant_session_token="alice"), login_id=login_id)
+        record = session.saved()
+        session.authenticate(replace(request, url=record["origin"] + "/x"), SESSION)
+
+    sent("a")
+    assert session.refresh(SESSION) and session.saved()["login"] == "a"
+    assert session.refresh(SESSION)  # another call renewed this login already
+    sent("a")
+    session.save(jar(tenant_session_token="bob"), login_id="b")
+    assert not session.refresh(SESSION) and session.saved()["login"] == "b"
+    sent("a")
+    swap.append("b")  # replaced while the renewal ran
+    assert not session.refresh(SESSION) and session.saved()["login"] == "b"
+    sent("a")
+    store.delete("session")
+    assert not session.refresh(SESSION) and store.load("session") is None
+    session.save(jar(tenant_session_token="old"))  # saved before logins had an id
+    session.capture = lambda *_args: (store.delete("session"), jar(tenant_session_token="x"))[1]
+    assert session.renew().startswith("failed: the login was") and not session.saved()
+    sent("b")
+    with pytest.raises(AuthError, match="login changed during the request"):
+        sent("c", retry=True)
+    sent("c", retry=True)  # only the request that was under way fails
 
 
 def test_renewal_types_the_saved_password(tmp_path: Path) -> None:

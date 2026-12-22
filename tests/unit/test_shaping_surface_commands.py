@@ -144,6 +144,19 @@ def test_trim_keeps_names_that_would_collide() -> None:
 # ---------------------------------------------------------------- commands
 
 
+def test_names_generated_code_would_mix_up_are_refused() -> None:
+    def problems(*steps) -> list[str]:
+        diagnostics = Diagnostics()
+        derive_surface(shape(*steps).api, SurfaceOptions(trim_namespace=False), diagnostics)
+        return [d.message for d in diagnostics]
+
+    groups = {"list_pets": "reports.daily", "delete_pet": "reports_daily"}
+    assert "need the same class name" in problems({"group": {"operations": groups}})[0]
+    helper = {"rename": {"operations": {"delete_pet": "list_pets_iter"}}}
+    assert problems(helper) == []
+    assert "also makes list_pets_iter" in problems(PAGINATE, helper)[0]
+
+
 def test_commands_mirror_the_library_surface() -> None:
     api = shape({"group": {"by": "tag"}}, PAGINATE).api
     surface = derive_surface(api)

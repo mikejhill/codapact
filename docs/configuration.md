@@ -32,6 +32,7 @@ cli:
   auth: {sso: {client_id: petstore-cli, scopes: [read]}}
   skill: {description: "Manage pets ..."}   # optional; ship an agent skill (see Agent skill)
   slim: [self, links]         # optional; boilerplate keys --slim drops from results
+  mcp: true                   # optional; run the CLI as a local MCP server (see MCP server)
 readme:                      # optional; README of the Python package (see README)
   name: Petstore API
   docs: https://petstore.example.com/docs
@@ -407,9 +408,10 @@ exists. Set `cli.env_prefix` too if the environment variables should keep their 
 
 | Credentials | `<program> auth login\|logout\|status\|token\|profiles\|use`; see [Authentication](#authentication) |
 | Agent skill | `<program> skill show\|install --dir DIR` when `cli.skill` is set; see [Agent skill](#agent-skill) |
+| MCP server | `<program> mcp serve\|config --client NAME` when `cli.mcp` is set; see [MCP server](#mcp-server) |
 | Certificates | `<program> trust list\|add\|remove`; see [Servers with a self-signed certificate](#servers-with-a-self-signed-certificate) |
 
-`describe`, `doctor`, `completion`, `skill`, `trust`, and `auth` are skipped when the API has a top-level command
+`describe`, `doctor`, `completion`, `skill`, `mcp`, `trust`, and `auth` are skipped when the API has a top-level command
 of the same name.
 
 API parameters keep their own names even when a global option has the same name. On a
@@ -543,6 +545,62 @@ replaces an unmodified copy (`status: updated`, or `unchanged`), while a copy wi
 edits, a file at one of its paths that it did not write, or a folder another program
 created, is left alone unless `--force` is given. `--dry-run`
 reports the status without writing. The generated README gains an "Agent skill" section.
+
+### MCP server
+
+`cli.mcp` lets MCP clients use the CLI: `mcp serve` runs a local server on stdin and stdout
+that offers each command as a tool, signed in with the login `auth login` saved. A tool call
+runs the same generated handler as the command, so both send the same request, and
+`cli.extensions` hooks, settings-file `defaults`, personas and accepted certificates apply.
+Each call makes its own hooks, with `hooks(args)` seeing that call's arguments.
+
+```console
+$ uvx codapact-acme auth login
+$ uvx codapact-acme mcp config --client claude-code     # prints the setup, changes nothing
+claude mcp add --scope user --transport stdio codapact-acme -- uvx --from "codapact-acme[mcp]" codapact-acme mcp serve --tools all
+```
+
+| `cli.mcp` | Meaning |
+| --- | --- |
+| `true` | The defaults below |
+| `access: read\|write\|all` | What the server may do unless `--access` says otherwise. `read` (default) offers commands with the `read_only` trait, `write` also those that create and change, `all` also destructive ones. Tools above the level are neither listed nor callable. Read-only mode caps it at `read` |
+| `tools: auto\|all\|search` | How tools are offered unless `--tools` says otherwise: `all` lists one tool per command; `search` lists `find_tools`, `call_read_tool` and (above `read`) `call_write_tool`; `auto` (default) is `all` up to 50 tools and `search` beyond |
+| `instructions: TEXT` | What a model should know about the API, e.g. "Amounts are in milliunits" |
+
+**Many tools.** Claude Code, Codex and Copilot CLI load tool definitions on demand, so
+`mcp config` gives them `--tools all`: each tool keeps its own description and permission.
+Claude Desktop, Cursor and VS Code may put every listed tool in front of the model, so they
+get `auto`, where a large coda is searched on the server instead. `--persona` narrows either.
+
+**Arguments.** Those of the command, named without dashes (`--pet-id` is `pet_id`), plus
+`pick` (keys to keep) and, on paginated commands, `max_items` (follow pages up to that many
+items). Binary arguments take text; `@FILE` is not read, unlike on the command line. An
+extension that opens files named in an argument does so here too, on a model's say: have it
+refuse when `args.builtin == "mcp"`.
+
+**Results** are compact JSON. One longer than `--max-result-chars` (60,000) is cut, with a
+note that says so, and paging stops there. Failures come back as tool errors that name the tool's arguments; a
+missing login says which command a person runs. Responses that break the contract are logged
+on stderr. What a failing credential command printed goes to stderr only, and
+credential-looking values in an API's error body are masked.
+
+`mcp config` repeats the global options it is given (`--read-only`, `--profile`, ...) in the
+setup. For a copy installed from a folder or a Git repository, the setup runs that source
+rather than the package index.
+
+The server needs the `mcp` extra, `codapact[mcp]`. The `python` target adds it to the
+package it generates; a hand-written `pyproject.toml` declares it:
+
+```toml
+[project.optional-dependencies]
+mcp = ["codapact[mcp]"]
+```
+
+Logins and settings are read again when they change, so `auth login`, `auth logout` and
+`read_only` take effect without a restart.
+
+Names are at most 64 characters; a longer one is cut and ends in a hash, the same on every
+run. A server serves one client on this machine. There is no remote (HTTP) server.
 
 ### Personas
 

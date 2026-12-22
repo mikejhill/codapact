@@ -128,6 +128,9 @@ that reject unknown fields keep working.
   over a grant (client credentials, password, device code, authorization code + PKCE) and a
   `TokenStore` (memory, file, keyring). Authenticators run after middleware; a 401 (or a
   response an authenticator's `expired()` flags) triggers one `refresh()` and resend. `Credential.__repr__` never renders secrets.
+- `runtime.mcp_tools` and `runtime.mcp_server`: `mcp serve`. Tools come from the argparse tree,
+  like `describe`, and run the generated command handlers, so there is no MCP target and no
+  second mapping to keep in step. Only `mcp_server` imports the MCP SDK (the `mcp` extra).
 - `runtime.selftest`: the suite generated bundles ship (offline dry runs, live scenarios).
 - Errors: `ValidationError`, `AuthError`, `ApiError` (status, named error case, decoded
   payload), `GraphQLResponseError`, `TransportError` (`UntrustedCertificateError` for a refused

@@ -17,6 +17,8 @@ dependencies = [
 keyring = ["keyring>=25,<26"]
 # Browser sign-in sessions (cli.auth.<scheme>.browser) drive a browser with Playwright.
 browser = ["playwright>=1.50"]
+# `mcp serve` (cli.mcp) speaks the Model Context Protocol through the official SDK.
+mcp = ["mcp>=2.4,<3"]
 
 [project.scripts]
 codapact = "codapact.pipeline.cli:main"
@@ -48,6 +50,7 @@ dev = [
     "hypothesis-jsonschema>=0.23.2",
     "diff-cover>=11.0.1",
     "trustme>=1.2.1",
+    "mcp>=2.4,<3",
 ]
 
 [tool.ruff]

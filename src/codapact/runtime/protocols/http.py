@@ -18,7 +18,14 @@ from codapact.runtime.abstractions import HttpRequest, HttpResponse
 from codapact.runtime.auth import AppliedAuth, resolve_auth
 from codapact.runtime.errors import ApiError, ValidationError
 from codapact.runtime.protocols.base import Exchange, parse_json
-from codapact.runtime.redact import MASK, PLACEHOLDER, has_secret, redact_arguments
+from codapact.runtime.redact import (
+    MASK,
+    PLACEHOLDER,
+    SECRET_NAMES,
+    has_secret,
+    mask_pairs,
+    redact_arguments,
+)
 
 
 class HttpAdapter:
@@ -242,40 +249,23 @@ def _quoted(text: str) -> str:
 ERROR_TEXT_LIMIT = 2000
 """Characters of an error body outside the contract kept for the error message."""
 
-_HIDDEN_KEYS = (
-    r"(?:proxy-)?authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|"
-    r"id[_-]?token|client[_-]?secret|password|passwd|secret|session|token"
-)
-_SECRET_NAMES = re.compile(rf"{_HIDDEN_KEYS}|cookie", re.IGNORECASE)
-_SECRET_COOKIES = re.compile(r"(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)(?=\S)[^\r\n]+")
-_PAIRS = re.compile(
-    r"([A-Za-z][\w.-]*)(\"?[ \t]*[:=][ \t]*)"
-    r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)[ \t]+)?[^\s,;&}]+)",
-    re.IGNORECASE,
-)
 _SECRET_SCHEMES = re.compile(r"(?i)\b(bearer|basic|digest|token)\s+[A-Za-z0-9._~+/=-]{6,}")
-
-
-def _hide_pair(match: re.Match[str]) -> str:
-    key, separator, _ = match.groups()
-    return f"{key}{separator}***" if _SECRET_NAMES.search(key) else match.group(0)
 
 
 def _redact_text(text: str) -> str:
     """Mask credentials in text with the same key test as JSON objects (``session_id``)."""
-    text = _SECRET_COOKIES.sub(r"\1***", text)  # every cookie in the header, not the first
-    text = _PAIRS.sub(_hide_pair, text)
-    return _SECRET_SCHEMES.sub(r"\1 ***", text)
+    return _SECRET_SCHEMES.sub(r"\1 ***", mask_pairs(text))
 
 
-def _redact(value: Any) -> Any:
+def redact_secrets(value: Any) -> Any:
+    """Mask credential-looking keys, pairs and ``Bearer ...`` values in decoded JSON."""
     if isinstance(value, dict):
         return {
-            k: "***" if isinstance(k, str) and _SECRET_NAMES.search(k) else _redact(v)
+            k: "***" if isinstance(k, str) and SECRET_NAMES.search(k) else redact_secrets(v)
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_redact(v) for v in value]
+        return [redact_secrets(v) for v in value]
     return _redact_text(value) if isinstance(value, str) else value
 
 
@@ -287,7 +277,7 @@ def _raw_error(response: HttpResponse, operation: str) -> Any:
     masked. JSON stays JSON when it fits the limit; anything else is shortened text.
     """
     try:
-        value = _redact(parse_json(response, operation))
+        value = redact_secrets(parse_json(response, operation))
         text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
         if len(text) <= ERROR_TEXT_LIMIT and _printed_size(value) <= ERROR_TEXT_LIMIT:
             return value

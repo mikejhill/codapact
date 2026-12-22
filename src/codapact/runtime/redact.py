@@ -7,6 +7,7 @@ from a copy whose secret strings are replaced with ``***``, so no encoding of a 
 
 from __future__ import annotations
 
+import re
 import secrets
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any
@@ -165,10 +166,35 @@ def redact_arguments(
     }
 
 
+_HIDDEN_KEYS = (
+    r"(?:proxy-)?authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|client[_-]?secret|password|passwd|secret|session|token"
+)
+SECRET_NAMES = re.compile(rf"{_HIDDEN_KEYS}|cookie", re.IGNORECASE)
+_HEADERS = re.compile(
+    r"(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)(?=\S)[^\r\n]+"
+    r"|\b((?:proxy-)?authorization[ \t]*:[ \t]*)[^\s,;]+(?:[ \t]+[^\s,;]+)?"
+)
+"""Every cookie on the line; the scheme of an authorization, whatever it is, and its value."""
+_PAIRS = re.compile(
+    rf"(?<![\w.-])((?=[\w.-]*(?:{_HIDDEN_KEYS}|cookie))[\w.-]+)([\"']?[ \t]*[:=][ \t]*)"
+    r"(\"[^\"]*\"|'[^']*'|\[[^\]]*\]|(?:(?:bearer|basic|digest|token)[ \t]+)?[^\s,;&}]+)",
+    re.IGNORECASE,
+)
+
+
+def mask_pairs(text: str) -> str:
+    """Mask the values of credential-looking ``name=value`` and ``name: value`` pairs."""
+    text = _HEADERS.sub(r"\1\2***", text)
+    return _PAIRS.sub(r"\1\2***", text)
+
+
 __all__ = [
     "MASK",
     "PLACEHOLDER",
+    "SECRET_NAMES",
     "has_secret",
+    "mask_pairs",
     "operation_has_secret",
     "redact",
     "redact_arguments",

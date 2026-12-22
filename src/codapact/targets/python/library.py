@@ -61,6 +61,8 @@ class PythonOptions:
     """Custom protocol name -> ``module:attribute`` handler factory, baked into the client."""
     include: tuple[tuple[str, str], ...] = ()
     """Hand-written package files: path relative to the package -> file content."""
+    mcp: bool = False
+    """The CLI has ``mcp serve``, which needs Codapact's ``mcp`` extra."""
 
     @classmethod
     def from_request(cls, request: GenerationRequest) -> PythonOptions:
@@ -76,6 +78,7 @@ class PythonOptions:
             env_prefix=str(options["env_prefix"]) if options.get("env_prefix") else None,
             protocols=_string_map(options.get("protocols"), "protocols"),
             include=_string_map(options.get("include_files"), "include"),
+            mcp=options.get("mcp") is not None,
         )
 
 
@@ -382,6 +385,7 @@ def _pyproject(options: PythonOptions, generator_version: str) -> str:
         if major != "0"
         else f"{package}>={floor},<0.{int(minor) + 1}"
     )
+    extras = '\n[project.optional-dependencies]\nmcp = ["codapact[mcp]"]\n' if options.mcp else ""
     scripts = (
         f'\n[project.scripts]\n{options.command} = "{options.package}.cli:main"\n'
         '\n[dependency-groups]\ndev = ["pytest>=8"]\n'
@@ -395,7 +399,7 @@ def _pyproject(options: PythonOptions, generator_version: str) -> str:
         f'version = "{options.version}"\n'
         'requires-python = ">=3.13"\n'
         f'dependencies = ["{runtime}"]\n'
-        f"{scripts}\n"
+        f"{extras}{scripts}\n"
         "[build-system]\n"
         'requires = ["uv_build>=0.11.1,<0.14"]\n'
         'build-backend = "uv_build"\n'

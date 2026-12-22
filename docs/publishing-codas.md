@@ -69,6 +69,9 @@ Follow [codapact-ynab](https://github.com/mikejhill/codapact-ynab):
   with `codapact-<api> skill install --dir DIR` (see
   [Agent skill](configuration.md#agent-skill) and
   [create-coda-skill](../extras/agent-plugin/skills/create-coda-skill/SKILL.md)).
+- `cli.mcp: true` in `codapact.yaml` and `mcp = ["codapact[mcp]"]` under
+  `[project.optional-dependencies]` in the root `pyproject.toml`: the local
+  [MCP server](configuration.md#mcp-server).
 
 Run a coda through `uvx`; do not document `uv tool install` as the way to run it.
 
@@ -100,3 +103,4 @@ readme:
 - **Not on PyPI yet.** Without `repository` (or with `pypi: false`), the README runs the coda
   with `uvx --from ./gen/python codapact-<api>`.
 - **Agent skill.** With `cli.skill` set, the README gets an "Agent skill" section on its own.
+- **MCP server.** With `cli.mcp` set, the README gets an "MCP server" section on its own.

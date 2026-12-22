@@ -494,6 +494,20 @@ def test_expired_session_renews_headlessly(tmp_path: Path) -> None:
     assert not session.refresh(SESSION)  # the browser has nothing newer: give up
 
 
+def test_a_session_that_ended_for_two_calls_renews_once(tmp_path: Path) -> None:
+    store = DiskLikeStore()
+    fake = FakeBrowser(jar(tenant_session_token="old"), jar(tenant_session_token="new"))
+    auth = _browser_auth(store, tmp_path, fake)
+    first, second = auth.session(SESSION), auth.session(SESSION)
+    assert first is not None and second is not None
+    first.sign_in()
+    request = HttpRequest("GET", SITE + "/x", {}, None)
+    for session in (first, second):
+        session.authenticate(request, SESSION)
+    assert first.refresh(SESSION) and second.refresh(SESSION)
+    assert len(fake.calls) == 2  # the sign-in and one renewal
+
+
 def test_sign_in_hosts_can_be_listed() -> None:
     login = BrowserLogin(SITE + "/", ("t",), domain=HOST, signin_hosts=("id.*.com",))
     assert login.sign_in_redirect("https://id.atlassian.com/x")

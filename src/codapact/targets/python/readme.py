@@ -70,6 +70,7 @@ class ReadmeSettings:
     """Whether ``cli.auth_plugin`` bakes in code that signs in to custom schemes."""
     package_dir: str = "."
     skill: bool = False
+    mcp: bool = False
     contracts: tuple[Mapping[str, Any], ...] = ()
     """Every contract of an API merged from several (name, type, location, contract,
     contract_path, upstream, sha256); empty for one contract."""
@@ -105,6 +106,7 @@ class ReadmeSettings:
             auth_plugin=bool(data.get("auth_plugin")),
             package_dir=str(data.get("package_dir", ".")),
             skill=bool(data.get("skill")),
+            mcp=bool(data.get("mcp")),
             contracts=tuple(dict(c) for c in data.get("sources") or ()),
         )
 
@@ -158,6 +160,8 @@ def render_readme(api: Api, info: Package, settings: ReadmeSettings, version: st
     parts.append(_use(info, settings))
     if info.command and settings.skill:
         parts.append(_skill(info, settings))
+    if info.command and settings.mcp:
+        parts.append(_mcp(info, settings))
     parts.extend(f"## {title}\n\n{body.strip()}\n" for title, body in settings.sections)
     parts.append(_development(info, settings, version))
     return "\n".join(p for p in parts if p)
@@ -356,6 +360,24 @@ def _skill(info: Package, settings: ReadmeSettings) -> str:
         "The package ships an agent skill that points agents at the CLI. Install it into "
         f"a skills folder:\n\n```console\n{commands}\n```\n\n"
         "Rerun after an update to refresh it; a copy with local edits needs `--force`.\n"
+    )
+
+
+def _mcp(info: Package, settings: ReadmeSettings) -> str:
+    run = tool(info, settings)
+    commands = _aligned(
+        [
+            f"uvx {run} mcp config --client claude-code",
+            f"uvx {run} mcp config --client codex --access write   # also create and change",
+        ]
+    )
+    return (
+        "## MCP server\n\n"
+        "The CLI is also a local MCP server: each command is a tool, and the server uses the "
+        "login saved by `auth login`. Print the setup for a client (`claude-code`, `codex`, "
+        f"`copilot`, `claude-desktop`, `cursor`, `vscode`):\n\n```console\n{commands}\n```\n\n"
+        "Without `--access`, the setup leaves the server's default, which `mcp serve --help` "
+        "shows. `write` adds the tools that create and change data, `all` those that delete.\n"
     )
 
 
