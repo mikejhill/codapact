@@ -159,6 +159,17 @@ GLOBALS = {
         None,
         "_StoreTrueAction",
     ),
+    ("--insecure",): (
+        "insecure",
+        "skip certificate validation, so anyone on the network path can pose as the server "
+        "(env ACME_INSECURE)",
+        None,
+        None,
+        SUPPRESS,
+        0,
+        None,
+        "_StoreTrueAction",
+    ),
     ("--response-validation",): (
         "response_validation",
         "on a response that breaks the contract: fail, warn (default), or ignore",
@@ -261,6 +272,7 @@ def test_builtin_commands_shape() -> None:
         "doctor": "check settings, credentials, connectivity, and that the login works",
         "completion": "print a shell completion script",
         "auth": "sign in, sign out, and inspect credentials",
+        "trust": "list, add or remove servers whose certificate you accepted",
     }
     describe = commands.choices["describe"]
     assert describe.description == (
@@ -340,14 +352,14 @@ def test_builtin_commands_shape() -> None:
         assert commands.choices[name].get_default("builtin") == name
 
 
-@pytest.mark.parametrize("taken", ["describe", "doctor", "completion", "auth"])
+@pytest.mark.parametrize("taken", ["describe", "doctor", "completion", "auth", "trust"])
 def test_builtins_yield_to_api_commands(taken: str) -> None:
     parser = argparse.ArgumentParser(prog="acme")
     commands = parser.add_subparsers(dest="command")
     mine = commands.add_parser(taken)
     runtime().add_builtins(commands)
     assert commands.choices[taken] is mine
-    assert set(commands.choices) == {"describe", "doctor", "completion", "auth"}
+    assert set(commands.choices) == {"describe", "doctor", "completion", "auth", "trust"}
     assert mine.get_default("builtin") is None
 
 
@@ -386,7 +398,7 @@ GLOBAL_HELP = (
     "  -o/--output {json,jsonl,yaml,table,raw}, --query PATH, --pick KEYS,\n"
     "  --dry-run, -v/--verbose, --error-format {text,json}, --base-url URL,\n"
     "  --timeout SECONDS, --profile NAME, --config FILE, --allow-private,\n"
-    "  --response-validation {strict,warn,off}"
+    "  --insecure, --response-validation {strict,warn,off}"
 )
 
 

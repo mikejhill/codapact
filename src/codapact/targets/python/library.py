@@ -271,6 +271,8 @@ def _client_class(api: Api, root: Namespace) -> str:
         "        proxy: str | None = None,",
         "        protocols: Mapping[str, Any] | None = None,",
         "        hooks: Sequence[Any] = (),",
+        "        insecure: bool = False,",
+        "        server_fingerprints: Mapping[str, str] | None = None,",
         "    ) -> None:",
         "        self._runtime = RuntimeClient(",
         "            _model(),",
@@ -285,6 +287,8 @@ def _client_class(api: Api, root: Namespace) -> str:
         "            proxy=proxy,",
         "            protocols={**PROTOCOLS, **(protocols or {})},",
         "            hooks=hooks,",
+        "            insecure=insecure,",
+        "            server_fingerprints=server_fingerprints,",
         "        )",
     ]
     lines.extend(_children(root, (), "        "))

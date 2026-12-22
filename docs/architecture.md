@@ -118,7 +118,8 @@ that reject unknown fields keep working.
   `call(operation, args)` encodes and validates arguments, picks the adapter for the
   operation's binding, and decodes the result. `paginate()` follows cursors or offsets.
 - `SafeHttpClient` (default transport): redirects returned, never followed; OS trust store
-  (`truststore`); bounded bodies; DNS pinned against rebinding (every
+  (`truststore`), else a certificate accepted by fingerprint (`ServerTrust`: `KnownServers` in
+  the CLI, `PinnedServers` in libraries); bounded bodies; DNS pinned against rebinding (every
   checked address is tried in turn); private and plaintext addresses only with explicit opt-in.
 - `Retry` middleware: idempotent operations only, exponential backoff, honors
   `Retry-After`.
@@ -129,7 +130,8 @@ that reject unknown fields keep working.
   response an authenticator's `expired()` flags) triggers one `refresh()` and resend. `Credential.__repr__` never renders secrets.
 - `runtime.selftest`: the suite generated bundles ship (offline dry runs, live scenarios).
 - Errors: `ValidationError`, `AuthError`, `ApiError` (status, named error case, decoded
-  payload), `GraphQLResponseError`, `TransportError`.
+  payload), `GraphQLResponseError`, `TransportError` (`UntrustedCertificateError` for a refused
+  certificate, which is never retried).
 
 ## Lessons from existing tools
 

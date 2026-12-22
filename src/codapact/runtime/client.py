@@ -30,6 +30,7 @@ from codapact.runtime.protocols.base import RESPONSE_VALIDATION_MODES, Exchange
 from codapact.runtime.protocols.custom import CustomAdapter, ProtocolSpec
 from codapact.runtime.protocols.graphql import GraphQLAdapter
 from codapact.runtime.protocols.http import HttpAdapter
+from codapact.runtime.trust import PinnedServers
 
 AdapterFactory = Callable[[Exchange], ProtocolAdapter]
 DEFAULT_ADAPTERS: tuple[AdapterFactory, ...] = (HttpAdapter, GraphQLAdapter)
@@ -64,6 +65,8 @@ class RuntimeClient:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         protocols: Mapping[str, ProtocolSpec] | None = None,
         hooks: Sequence[Any] = (),
+        insecure: bool = False,
+        server_fingerprints: Mapping[str, str] | None = None,
     ) -> None:
         """Configure the client; ``base_url`` defaults to the model's first server.
 
@@ -75,6 +78,11 @@ class RuntimeClient:
         factories or ``"module:attribute"`` import strings; see ``runtime.protocols.custom``.
         ``hooks`` are call hooks (``before``/``after``) or import strings naming them; see
         ``runtime.extensions``.
+        ``server_fingerprints`` maps a server (``"nas.lan:8443"``; the port defaults to 443)
+        to the SHA-256 fingerprint of the certificate to trust when normal validation fails,
+        e.g. a self-signed one. ``insecure`` skips certificate validation, so anyone on the
+        network path can pose as the server. Like ``allow_private`` and ``proxy``, both
+        configure the default transport and have no effect on a ``transport`` you pass.
         """
         if response_validation not in RESPONSE_VALIDATION_MODES:
             raise ConfigError(
@@ -100,6 +108,8 @@ class RuntimeClient:
                 timeout=timeout,
                 proxy=proxy,
                 max_bytes=max_response_bytes,
+                insecure=insecure,
+                trust=PinnedServers(server_fingerprints) if server_fingerprints else None,
             ),
             auth=auth,
             middleware=tuple(middleware) if middleware is not None else (Retry(),),

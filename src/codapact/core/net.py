@@ -9,7 +9,10 @@ verifies the original hostname.
 Trust: certificates are verified against the operating system's trust store
 (Windows certificate store, macOS keychain, the system bundle elsewhere) through
 ``truststore``, so TLS-inspecting corporate proxies whose root is installed there
-work. ``SSL_CERT_FILE`` names a PEM bundle to use instead.
+work. ``SSL_CERT_FILE`` names a PEM bundle to use instead. When that fails, a
+``ServerTrust`` may vouch for one exact certificate of one server by its fingerprint.
+The certificate is then read on a connection without validation, and nothing is sent on
+it unless the fingerprint matches. ``insecure`` turns validation off altogether.
 
 Proxies: ``HTTPS_PROXY``/``HTTP_PROXY``/``NO_PROXY`` (any case) are honoured
 unless ``trust_env`` is false or ``proxy`` is set explicitly. HTTPS goes through
@@ -28,10 +31,12 @@ import socket
 import ssl
 import time
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Protocol
 from urllib.parse import SplitResult, urlsplit
 
+from codapact.core.certificates import UntrustedCertificateError, fingerprint, origin
 from codapact.core.errors import ConfigError, ResponseTooLargeError, TransportError
 
 DEFAULT_MAX_BYTES = 10_000_000
@@ -101,6 +106,20 @@ def validate_url(url: str) -> SplitResult:
     return parts
 
 
+class ServerTrust(Protocol):
+    """Which certificates to trust although normal validation rejects them."""
+
+    def accepted(self, origin: str) -> str | None:
+        """Return the fingerprint accepted for ``origin`` (``host:port``), if any."""
+
+    def offer(self, problem: UntrustedCertificateError) -> bool:
+        """Ask whether to accept an unknown certificate, and record it if so.
+
+        Called while no connection is open, and never for a certificate that differs from
+        the accepted one.
+        """
+
+
 @dataclass(frozen=True, slots=True)
 class SafeHttpClient:
     """Single-request HTTP client enforcing the module guarantees."""
@@ -110,6 +129,10 @@ class SafeHttpClient:
     max_bytes: int = DEFAULT_MAX_BYTES
     proxy: str | None = None
     trust_env: bool = True
+    insecure: bool = False
+    """Skip certificate validation: anyone on the network path can pose as the server."""
+    trust: ServerTrust | None = None
+    """Certificates to accept when normal validation fails."""
 
     def __post_init__(self) -> None:
         """Validate limits."""
@@ -117,6 +140,8 @@ class SafeHttpClient:
             raise ConfigError("timeout must be in (0, 600] seconds")
         if self.max_bytes <= 0:
             raise ConfigError("max_bytes must be positive")
+        if not isinstance(self.insecure, bool):  # "false" from the environment is truthy
+            raise ConfigError("insecure must be True or False")
         if self.proxy is not None:
             _validate_proxy(self.proxy)
 
@@ -159,19 +184,27 @@ class SafeHttpClient:
         else:
             connect_host, connect_port = host, port
             addresses = self._resolve(host, port, check=True)
-        connection = http.client.HTTPConnection(host, port, timeout=self.timeout)
-        try:
+        if proxy is not None and parts.scheme == "http":
+            # Plain HTTP through a proxy uses the absolute URI as the request target.
+            target = request.url
+
+        def dial() -> socket.socket:
             sock = _connect(addresses, connect_port, self.timeout)
             if proxy is not None and parts.scheme == "https":
-                _tunnel(sock, host, port, self.timeout)
-            elif proxy is not None:
-                # Plain HTTP through a proxy uses the absolute URI as the request target.
-                target = request.url
+                try:
+                    _tunnel(sock, host, port, self.timeout)
+                except BaseException:
+                    sock.close()
+                    raise
+            return sock
+
+        connection = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        try:
             if parts.scheme == "https":
-                sock = tls_context(os.environ.get("SSL_CERT_FILE") or None).wrap_socket(
-                    sock, server_hostname=host
-                )
-            connection.sock = sock
+                public = proxy is None and all(_is_global(a) for a in addresses)
+                connection.sock = self._secure(dial, host, port, public=public)
+            else:
+                connection.sock = dial()
             connection.request(request.method, target, request.body, request.headers)
             response = connection.getresponse()
             body = response.read(self.max_bytes + 1)
@@ -184,6 +217,44 @@ class SafeHttpClient:
         if len(body) > self.max_bytes:
             raise ResponseTooLargeError(self.max_bytes)
         return HttpResponse(response.status, merge_headers(response.getheaders()), body)
+
+    def _secure(
+        self, dial: Callable[[], socket.socket], host: str, port: int, *, public: bool
+    ) -> ssl.SSLSocket:
+        """Return a TLS connection to a server that is validated, accepted, or unchecked.
+
+        ``dial`` opens a new connection to the server. The returned connection is always
+        the one whose certificate was checked, so no other can take its place.
+        """
+        if self.insecure:
+            return _handshake(dial(), _unverified_context(), host)
+        try:
+            context = tls_context(os.environ.get("SSL_CERT_FILE") or None)
+            return _handshake(dial(), context, host)
+        except ssl.SSLCertVerificationError as error:
+            # Set by OpenSSL and by truststore, whose codes and texts differ.
+            reason = str(getattr(error, "verify_message", "") or "")
+        name = origin(host, port)
+        offered = False
+        while True:
+            sock = _handshake(dial(), _unverified_context(), host)
+            try:
+                presented = fingerprint(sock.getpeercert(binary_form=True) or b"")
+                accepted = self.trust.accepted(name) if self.trust is not None else None
+            except BaseException:
+                sock.close()
+                raise
+            if presented == accepted:
+                return sock
+            sock.close()
+            problem = UntrustedCertificateError(
+                name, presented, reason=reason, accepted=accepted, public=public
+            )
+            if accepted is not None or offered or self.trust is None:
+                raise problem
+            if not self.trust.offer(problem):
+                raise problem
+            offered = True  # an answer can take minutes: dial and check again
 
     def _resolve(self, host: str, port: int, *, check: bool) -> list[str]:
         try:
@@ -228,6 +299,24 @@ def tls_context(cafile: str | None = None) -> ssl.SSLContext:
             context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     return context
+
+
+def _unverified_context() -> ssl.SSLContext:
+    """Return a TLS context that accepts any certificate; the caller decides on trust."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+def _handshake(sock: socket.socket, context: ssl.SSLContext, host: str) -> ssl.SSLSocket:
+    """Start TLS on ``sock``, which is closed when that fails."""
+    try:
+        return context.wrap_socket(sock, server_hostname=host)
+    except BaseException:
+        sock.close()
+        raise
 
 
 _PRIVATE_MESSAGE = (

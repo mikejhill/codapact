@@ -31,6 +31,7 @@ from codapact.runtime.errors import (
     GraphQLResponseError,
     ResponseTooLargeError,
     TransportError,
+    UntrustedCertificateError,
     ValidationError,
 )
 from codapact.runtime.middleware import Retry
@@ -76,6 +77,7 @@ __all__ = [
     "StaticAuth",
     "Transport",
     "TransportError",
+    "UntrustedCertificateError",
     "ValidationError",
     "load_model",
     "response_cookies",
