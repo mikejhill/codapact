@@ -27,10 +27,12 @@ from codapact.model.api import (
     HttpBinding,
     Operation,
     OperationKind,
+    Param,
     login_check_problem,
 )
 from codapact.model.types import (
     Enum,
+    Field,
     ListOf,
     MapOf,
     Nullable,
@@ -204,7 +206,7 @@ def resolve_option(
     found = {
         actions[o]
         for o in actions
-        if o.startswith(word) and o[1] == "-" and not _is_clear(actions[o])  # as CliParser
+        if o.startswith(word) and o[1] == "-" and not is_clear(actions[o])  # as CliParser
     }
     return (found.pop() if len(found) == 1 else None), None
 
@@ -261,7 +263,7 @@ def _type_name(action: argparse.Action) -> str:
     return TYPE_NAMES.get(name, "string")
 
 
-def _is_clear(action: argparse.Action) -> bool:
+def is_clear(action: argparse.Action) -> bool:
     """Whether ``action`` is a ``--clear-NAME`` option, which sends JSON null."""
     return isinstance(action, argparse._StoreConstAction) and action.const is NULL
 
@@ -295,6 +297,38 @@ def plain_usage(parser: argparse.ArgumentParser) -> str:
         setattr(parser, "color", color)  # noqa: B010
 
 
+def command_arguments(leaf: Leaf) -> list[dict[str, Any]]:
+    """Describe the API arguments of one command: name, flag, type, required, nullable."""
+    positionals = {a.dest: a for a in leaf.parser._actions if not a.option_strings}
+    clears = {a.dest: a for a in leaf.parser._actions if is_clear(a)}
+    required = {
+        a.dest
+        for group in leaf.parser._mutually_exclusive_groups
+        if group.required
+        for a in group._group_actions
+    }
+    arguments = []
+    for action in leaf.parser._actions:
+        if (
+            not action.option_strings
+            or not action.dest.startswith("p_")
+            or action.help == argparse.SUPPRESS
+            or is_clear(action)
+        ):
+            continue
+        argument = _argument(action, positionals.get(action.dest))
+        if "positional" not in argument and action.dest in required:
+            argument["required"] = True  # required through its group with --clear-NAME
+        clear = clears.get(action.dest)
+        if clear is not None and "positional" not in argument:
+            argument["nullable"] = True
+            argument["clear_flag"] = clear.option_strings[0]
+        elif getattr(action.type, "__name__", "") == "json_value":
+            argument["nullable"] = True  # takes JSON null as its value
+        arguments.append(argument)
+    return arguments
+
+
 def describe_command(
     program: str,
     leaf: Leaf,
@@ -309,33 +343,7 @@ def describe_command(
     so does the command's output unless ``output`` is false (it defaults to ``schema``).
     """
     meta: Mapping[str, Any] = leaf.parser.get_default("meta") or {}
-    positionals = {a.dest: a for a in leaf.parser._actions if not a.option_strings}
-    clears = {a.dest: a for a in leaf.parser._actions if _is_clear(a)}
-    required = {
-        a.dest
-        for group in leaf.parser._mutually_exclusive_groups
-        if group.required
-        for a in group._group_actions
-    }
-    arguments = []
-    for action in leaf.parser._actions:
-        if (
-            not action.option_strings
-            or not action.dest.startswith("p_")
-            or action.help == argparse.SUPPRESS
-            or _is_clear(action)
-        ):
-            continue
-        argument = _argument(action, positionals.get(action.dest))
-        if "positional" not in argument and action.dest in required:
-            argument["required"] = True  # required through its group with --clear-NAME
-        clear = clears.get(action.dest)
-        if clear is not None and "positional" not in argument:
-            argument["nullable"] = True
-            argument["clear_flag"] = clear.option_strings[0]
-        elif getattr(action.type, "__name__", "") == "json_value":
-            argument["nullable"] = True  # takes JSON null as its value
-        arguments.append(argument)
+    arguments = command_arguments(leaf)
     extras = [
         action.option_strings[0]
         for action in leaf.parser._actions
@@ -468,26 +476,30 @@ def describe(
 # ---------------------------------------------------------------- output schema
 
 
-def _source_type(api: Api, operation: str, source: str) -> TypeExpr | None:
-    """Return the model type behind an argument source path (``body.items``)."""
+def source_member(api: Api, operation: str, source: str) -> Param | Field | None:
+    """Return the param, or the record field, behind an argument source (``body.items``)."""
     head, *rest = source.split(".")
-    found: TypeExpr | None = next(
-        (p.type for p in api.operation(operation).params if p.name == head), None
+    found: Param | Field | None = next(
+        (p for p in api.operation(operation).params if p.name == head), None
     )
     types = {definition.name: definition for definition in api.types}
     for part in rest:
-        while isinstance(found, Nullable):
-            found = found.inner
-        record = types.get(found.name) if isinstance(found, Ref) else None
-        member = (
+        node = found.type if found is not None else None
+        while isinstance(node, Nullable):
+            node = node.inner
+        record = types.get(node.name) if isinstance(node, Ref) else None
+        found = (
             next((f for f in record.fields if f.name == part), None)
             if isinstance(record, Record)
             else None
         )
-        if member is None:
-            return None
-        found = member.type
     return found
+
+
+def _source_type(api: Api, operation: str, source: str) -> TypeExpr | None:
+    """Return the model type behind an argument source path."""
+    member = source_member(api, operation, source)
+    return member.type if member is not None else None
 
 
 _SCALARS: dict[ScalarKind, dict[str, Any]] = {

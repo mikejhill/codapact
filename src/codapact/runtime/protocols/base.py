@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import warnings
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -31,6 +32,9 @@ from codapact.runtime.middleware import chain
 from codapact.runtime.redact import MASK, operation_has_secret
 
 RESPONSE_VALIDATION_MODES = ("strict", "warn", "off")
+MISMATCHES: ContextVar[list[str] | None] = ContextVar("codapact_mismatches", default=None)
+"""Collects a call's contract mismatches instead of ``warnings``, whose recording is not
+safe across threads: set it to a list around a call that runs beside others."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,8 +90,8 @@ class Exchange:
         """Decode a response value according to ``response_validation``.
 
         ``strict`` raises ``ResponseValidationError`` (carrying the leniently decoded
-        data); ``warn`` emits one ``ResponseValidationWarning`` per mismatch and returns
-        the data; ``off`` returns the wire value untouched.
+        data); ``warn`` emits one ``ResponseValidationWarning`` per mismatch (or adds it
+        to ``MISMATCHES``) and returns the data; ``off`` returns the wire value untouched.
         """
         if expr is None or not self.validate or self.response_validation == "off":
             return value
@@ -95,6 +99,10 @@ class Exchange:
         if not issues:
             return decoded
         if self.response_validation == "warn":
+            collected = MISMATCHES.get()
+            if collected is not None:
+                collected.extend(str(issue) for issue in issues)
+                return decoded
             for issue in issues:
                 warnings.warn(str(issue), ResponseValidationWarning, stacklevel=2)
             return decoded

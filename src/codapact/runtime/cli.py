@@ -51,7 +51,7 @@ from codapact.model.api import (
     AuthRequirement,
     AuthScheme,
 )
-from codapact.runtime import cli_auth, cli_tools
+from codapact.runtime import cli_auth, cli_tools, mcp_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
 from codapact.runtime.arguments import NULL
@@ -451,6 +451,11 @@ class CliRuntime:
     slim: tuple[str, ...] = ()
     """Boilerplate keys ``--slim`` drops from results at any depth (``cli.slim``): links,
     avatars, icons. Empty leaves ``--slim`` without effect."""
+    mcp: Mapping[str, Any] | None = None
+    """``cli.mcp`` settings (``access``, ``tools``, ``instructions``); enables the ``mcp``
+    command. ``None`` when the CLI ships no MCP server."""
+    unattended: bool = False
+    """Never ask on the terminal: a server's input and output belong to its client."""
 
     @staticmethod
     def secret_prompt(label: str) -> str:
@@ -794,6 +799,10 @@ class CliRuntime:
             self._add_trust_commands(commands)
         if self.skill and "skill" not in taken:
             self._add_skill_commands(commands)
+        if self.mcp is not None and "mcp" not in taken:
+            mcp_tools.add_mcp_commands(
+                commands, self.program, self.mcp, lambda p: self.add_global_options(p, hidden=True)
+            )
         if self.personas and "personas" not in taken:
             sub = commands.add_parser(
                 "personas",
@@ -1145,7 +1154,9 @@ class CliRuntime:
 
     def _certificate_prompt(self) -> Callable[[UntrustedCertificateError], bool] | None:
         """Return the question that accepts a certificate, or ``None`` if nobody can answer."""
-        if not _console() or _error_format.get() == "json":  # a JSON error stays parseable
+        if (
+            self.unattended or not _console() or _error_format.get() == "json"
+        ):  # a JSON error stays parseable
             return None
         return self._ask_certificate
 
@@ -1293,7 +1304,7 @@ class CliRuntime:
             configured=configured,
             base_url=transport,
             usernames=usernames,
-            ask=self.secret_prompt if _interactive() else None,
+            ask=self.secret_prompt if _interactive() and not self.unattended else None,
         )
 
     def settings(self, args: argparse.Namespace) -> dict[str, Any]:
@@ -1621,6 +1632,8 @@ class CliRuntime:
             args.argv_words = tuple(words)
             args.trust_commands = _has_trust_commands(parser)
             builtin = getattr(args, "builtin", None)
+            if builtin == "mcp":
+                return self._mcp(args, parser, make_client, load_model, out, err)
             if builtin is not None:
                 return self._builtin(builtin, args, parser, load_model, out, err)
             return self.run(args, make_client, args.handler, stdout=out, stderr=err)
@@ -1790,6 +1803,45 @@ class CliRuntime:
             return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
         finally:
             _error_format.reset(token)
+
+    def _mcp(
+        self,
+        args: argparse.Namespace,
+        parser: argparse.ArgumentParser,
+        make_client: Callable[[dict[str, Any]], Any],
+        load_model: Callable[[], Api],
+        out: TextIO,
+        err: TextIO,
+    ) -> int:
+        """Print client setup, or serve this CLI's commands as MCP tools until stdin closes."""
+        try:
+            if args.mcp_action == "config":
+                out.write(mcp_tools.client_config(self.program, self.distribution, args))
+                return EXIT_OK
+            try:
+                from codapact.runtime import mcp_server  # noqa: PLC0415 - needs the mcp extra
+            except ImportError as error:
+                raise CodapactError(
+                    f"mcp serve needs the mcp extra ({error.name} is missing): "
+                    f"{mcp_tools.launch_line(self.program, self.distribution)} mcp serve"
+                ) from None
+            access = mcp_tools.allowed_access(
+                args.access,
+                str((self.mcp or {}).get("access") or "read"),
+                self._switch(args, "read_only"),
+            )
+            mcp_server.serve(
+                dataclasses.replace(self, unattended=True),
+                args,
+                parser,
+                make_client,
+                load_model(),
+                access,
+                err,
+            )
+        except CodapactError as error:
+            return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
+        return EXIT_OK
 
     def _auth(self, args: argparse.Namespace, api: Api, fmt: str, out: TextIO, err: TextIO) -> int:
         options, sources = self.resolve(args, err)
@@ -2146,51 +2198,87 @@ class CliRuntime:
                 compact=self.compact_json(args, out),
             )
             return EXIT_OK
-        except ResponseValidationError as error:
-            hint = "--response-validation warn prints the data anyway"
-            message = f"response does not match the contract: {error}"
-            return emit_error(p, "contract", message, EXIT_API, err, hint=hint)
-        except ValidationError as error:
-            if error.path.startswith("$result"):
-                message = f"response does not match the contract: {error}"
-                return emit_error(p, "contract", message, EXIT_API, err)
-            message = describe_invalid(error, getattr(args, "flags", None) or {})
-            return emit_error(p, "usage", f"invalid input: {message}", EXIT_USAGE, err)
-        except AuthError as error:
-            if getattr(args, "dry_run", False) and not getattr(args, "placeholders", False):
+        except CodapactError as error:
+            dry_run = getattr(args, "dry_run", False)
+            if (
+                isinstance(error, AuthError)
+                and dry_run
+                and not getattr(args, "placeholders", False)
+            ):
                 args.placeholders = True  # show where the missing credential would go
                 return self._run(args, make_client, handler, stdout, stderr)
-            return emit_error(p, "auth", str(error), EXIT_AUTH, err, hint=f"run {p} doctor")
-        except ResponseTooLargeError as error:
+            if isinstance(error, UntrustedCertificateError):
+                return self._certificate_error(args, error, err)
+            return self.failure(error, args).emit(p, err)
+        render(result, fmt, out, compact=self.compact_json(args, out))
+        return EXIT_OK
+
+    def failure(self, error: CodapactError, args: argparse.Namespace) -> Failure:
+        """Say what went wrong with a command, in terms of what the caller typed."""
+        p = self.program
+        if isinstance(error, ResponseValidationError):
+            hint = "--response-validation warn prints the data anyway"
+            message = f"response does not match the contract: {error}"
+            return Failure("contract", message, EXIT_API, hint=hint)
+        if isinstance(error, ValidationError):
+            if error.path.startswith("$result"):
+                message = f"response does not match the contract: {error}"
+                return Failure("contract", message, EXIT_API)
+            message = describe_invalid(error, getattr(args, "flags", None) or {})
+            return Failure("usage", f"invalid input: {message}", EXIT_USAGE)
+        if isinstance(error, AuthError):
+            return Failure("auth", str(error), EXIT_AUTH, hint=f"run {p} doctor")
+        if isinstance(error, ResponseTooLargeError):
             hint = (
                 f"raise the limit with {self.env_prefix}_MAX_RESPONSE_BYTES or "
                 "max_response_bytes in the settings file"
             )
-            return emit_error(p, "transport", str(error), EXIT_TRANSPORT, err, hint=hint)
-        except UntrustedCertificateError as error:
-            return self._certificate_error(args, error, err)
-        except TransportError as error:
+            return Failure("transport", str(error), EXIT_TRANSPORT, hint=hint)
+        if isinstance(error, UntrustedCertificateError):
+            hint = self._certificate_hint(args, error)
+            return Failure("certificate", str(error), EXIT_TRANSPORT, hint=hint)
+        if isinstance(error, TransportError):
             hint = f"run {p} doctor to check the base URL, proxy, and connectivity"
-            return emit_error(p, "transport", str(error), EXIT_TRANSPORT, err, hint=hint)
-        except ApiError as error:
+            return Failure("transport", str(error), EXIT_TRANSPORT, hint=hint)
+        if isinstance(error, ApiError):
             auth = error.status in (401, 403)
-            return emit_error(
-                p,
+            return Failure(
                 "auth" if auth else "api",
                 _named(error, error.operation, args),
                 EXIT_AUTH if auth else EXIT_API,
-                err,
                 status=error.status,
                 details=error.payload,
                 hint=f"run {p} doctor to check credentials" if auth else None,
             )
-        except GraphQLResponseError as error:
+        if isinstance(error, GraphQLResponseError):
             message = _named(error, error.operation, args)
-            return emit_error(p, "api", message, EXIT_API, err, details=error.errors)
-        except CodapactError as error:
-            return emit_error(p, "usage", str(error), EXIT_USAGE, err)
-        render(result, fmt, out, compact=self.compact_json(args, out))
-        return EXIT_OK
+            return Failure("api", message, EXIT_API, details=error.errors)
+        return Failure("usage", str(error), EXIT_USAGE)
+
+
+@dataclass(frozen=True, slots=True)
+class Failure:
+    """Why a command failed: what an error message, or an MCP tool result, reports."""
+
+    kind: str
+    message: str
+    code: int
+    hint: str | None = None
+    status: int | None = None
+    details: Any = None
+
+    def emit(self, program: str, err: TextIO) -> int:
+        """Report the failure on ``err`` and return the exit code."""
+        return emit_error(
+            program,
+            self.kind,
+            self.message,
+            self.code,
+            err,
+            hint=self.hint,
+            details=self.details,
+            status=self.status,
+        )
 
 
 def _named(error: Exception, operation: str, args: argparse.Namespace) -> str:

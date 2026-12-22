@@ -189,6 +189,7 @@ class Pipeline:
                 if any(
                     t.name == "python-cli" and t.output == package_output for t in config.targets
                 ):
+                    options.setdefault("mcp", _mcp_option(config))
                     options.setdefault(
                         "command", result.commands.program.kebab if result.commands else None
                     )
@@ -204,6 +205,7 @@ class Pipeline:
                         options.setdefault(key, config.cli[key])
                 if _skill_enabled(config):
                     options.setdefault("skill", _skill_option(config))
+                options.setdefault("mcp", _mcp_option(config))
                 personas, default = resolve_personas(config.cli, api)
                 if personas:
                     options.setdefault("personas", personas)
@@ -329,6 +331,7 @@ def _readme_context(
         "auth_plugin": bool(cli.get("auth_plugin")),
         "package_dir": _relative(package, output),
         "skill": _skill_enabled(config),
+        "mcp": config.cli.get("mcp") not in (None, False),
     }
 
 
@@ -485,6 +488,27 @@ def _skill_option(config: ProjectConfig) -> dict[str, Any]:
                 f"cli.skill.path: cannot read {rel} (skills can only ship UTF-8 text files): {exc}"
             ) from None
     return {"files": files}
+
+
+MCP_CHOICES = {"access": ("read", "write", "all"), "tools": ("auto", "all", "search")}
+
+
+def _mcp_option(config: ProjectConfig) -> dict[str, str] | None:
+    """Resolve ``cli.mcp``: ``true`` or ``{access, tools, instructions}``; ``None`` when off."""
+    raw = config.cli.get("mcp")
+    if raw in (None, False):
+        return None
+    if raw is True:
+        return {}
+    if not isinstance(raw, dict) or set(raw) - {*MCP_CHOICES, "instructions"}:
+        raise ConfigError("cli.mcp must be true or a mapping (access, tools, instructions)")
+    for key, choices in MCP_CHOICES.items():
+        if key in raw and raw[key] not in choices:
+            raise ConfigError(f"cli.mcp.{key} must be one of {', '.join(choices)}")
+    text = raw.get("instructions", "")
+    if not isinstance(text, str):
+        raise ConfigError("cli.mcp.instructions must be a string")
+    return {key: str(value).strip() for key, value in raw.items()}
 
 
 def _read_includes(include: Any, base: Path) -> dict[str, str]:

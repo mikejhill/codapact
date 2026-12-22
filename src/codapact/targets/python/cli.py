@@ -67,6 +67,7 @@ class PythonCliTarget:
                     personas=_personas(request),
                     default_persona=str(request.options.get("default_persona") or ""),
                     slim=_slim(request),
+                    mcp=request.options.get("mcp"),
                 ),
             ),
             *_skill_files(request, root, tree.program.kebab, options.distribution),
@@ -408,6 +409,7 @@ def render_cli(
     personas: dict[str, dict[str, object]] | None = None,
     default_persona: str = "",
     slim: tuple[str, ...] = (),
+    mcp: dict[str, str] | None = None,
 ) -> str:
     """Render the argparse module.
 
@@ -432,6 +434,7 @@ def render_cli(
         + (f", personas={personas!r}" if personas else "")
         + (f", default_persona={default_persona!r}" if default_persona else "")
         + (f", slim={slim!r}" if slim else "")
+        + (f", mcp={mcp!r}" if mcp is not None else "")
         + ")"
     )
     head = [

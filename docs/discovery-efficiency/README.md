@@ -37,8 +37,11 @@ the runtime and generator now, so every coda gets them when it is regenerated.
 | Command output was indented JSON everywhere | Every JSON result prints compact when stdout is not a terminal (see [Responses](#responses)); `<PREFIX>_JSON_STYLE=pretty\|compact` overrides | 7% to 15% fewer tokens per response | [#62](https://github.com/mikejhill/codapact/pull/62) |
 | `--help` gave JSON arguments no hint; the `transactions create` example omitted the required `--transaction`, so copying it failed | `--help` names each JSON argument's fields (required ones marked) and points at `describe`; examples include one option of each `requires_one_of` group | the cheapest flow says enough for most JSON bodies; examples run | [#61](https://github.com/mikejhill/codapact/pull/61) |
 
-Not changed: there is still no MCP target. MCP only wins with client-side tool search,
-which not every client has, and loses badly without it (see [Pros and cons](#pros-and-cons)).
+Since then, `cli.mcp` adds a [local MCP server](../configuration.md#mcp-server) for clients
+that cannot run commands. It follows these numbers: tools are listed one by one only for
+clients with their own tool search, or up to 50 of them; otherwise the server searches them
+itself (see [Pros and cons](#pros-and-cons)). An agent with a shell still does best with the
+CLI.
 
 ## Results
 

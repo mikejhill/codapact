@@ -40,6 +40,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -1091,6 +1092,10 @@ def _ephemeral(store: Any) -> bool:
     return type(store) is MemoryTokenStore
 
 
+_RENEWING = threading.Lock()
+"""One renewal at a time: a browser profile cannot be open twice."""
+
+
 @dataclass(slots=True)
 class BrowserSession:
     """Authenticator that sends saved browser cookies and renews them headlessly."""
@@ -1104,6 +1109,8 @@ class BrowserSession:
     browser: str | None = None
     ephemeral: bool = False
     """Use a throwaway browser profile (the credential store keeps nothing either)."""
+    _sent: list[Any] | None = field(default=None, repr=False)
+    """The saved cookies the last request was sent with."""
 
     def saved(self) -> dict[str, Any]:
         """Return the saved session record (empty when there is none)."""
@@ -1128,6 +1135,7 @@ class BrowserSession:
                 f"run {self.login_hint}"
             )
         saved = [c for c in record["cookies"] if isinstance(c, dict)]  # the record checked above
+        self._sent = saved
         jar = cookie_header(saved, request.url)
         existing = request.headers.get("Cookie") or request.headers.get("cookie") or ""
         headers = dict(self.login.headers)
@@ -1146,9 +1154,13 @@ class BrowserSession:
         """Sign in again without a window; return whether a new session was saved.
 
         With a saved password, the renewal also types it into trusted sign-in pages.
+        Calls whose session ended together renew it once: the others find new cookies.
         """
         del scheme
-        return self.renew() == "renewed"
+        with _RENEWING:
+            if self._sent is not None and self.cookies() not in ([], self._sent):
+                return True
+            return self.renew() == "renewed"
 
     def renew(self) -> str:
         """Sign in again without a window and say how it went.
