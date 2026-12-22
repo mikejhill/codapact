@@ -594,6 +594,11 @@ def test_memory_store_keeps_nothing(cli: Cli, site: Site) -> None:
     assert not cli.known.exists()
     code, _, err = cli("me", env=memory)
     assert code == 4 and "run the command on a terminal" in err
+    for extra in ([], ["--dry-run"]):
+        code, out, err = cli("trust", "add", site.origin, site.shown, *extra, env=memory)
+        assert code == 2 and out == ""
+        assert "not saved with ACME_CREDENTIAL_STORE=memory" in err
+    assert not cli.known.exists()
 
 
 def test_the_public_address_warning() -> None:
