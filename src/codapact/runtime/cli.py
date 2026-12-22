@@ -896,7 +896,8 @@ class CliRuntime:
             if self.output_format(args, "table" if out.isatty() else "json") == "table":
                 # A fingerprint is compared in full, and table cells are cut short.
                 for row in result:
-                    out.write(f"{row['server']}  (accepted {row['accepted'] or 'on an unknown date'})\n")
+                    when = row["accepted"] or "on an unknown date"
+                    out.write(f"{row['server']}  (accepted {when})\n")
                     out.write(f"  {row['fingerprint']}\n")
                 return EXIT_OK
         else:
