@@ -496,7 +496,7 @@ openssl x509 -in cert.pem -noout -fingerprint -sha256
 
 Accepted certificates are in `$XDG_CONFIG_HOME/<program>/known_servers.json`, never in the
 operating system's store, and no other program uses them. With
-`<PREFIX>_CREDENTIAL_STORE=memory` they last for one run.
+`<PREFIX>_CREDENTIAL_STORE=memory` they last for one run, so `trust add` fails.
 
 `--insecure` skips validation altogether, for local and high-trust networks: anyone on the
 network path can then pose as the server and read the credentials sent to it. Every run

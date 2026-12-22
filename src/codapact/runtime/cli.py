@@ -908,14 +908,19 @@ class CliRuntime:
         render(result, fmt if fmt != "table" else "json", out, compact=self.compact_json(args, out))
         return EXIT_OK
 
-    @staticmethod
-    def _change_trust(args: argparse.Namespace, known: KnownServers) -> dict[str, Any]:
+    def _change_trust(self, args: argparse.Namespace, known: KnownServers) -> dict[str, Any]:
         """Run ``trust add`` or ``trust remove`` and say what changed."""
         server = parse_origin(args.server)
         result: dict[str, Any] = {"server": server}
         dry_run = bool(getattr(args, "dry_run", False))
         if args.trust_action == "add":
             sha256 = parse_fingerprint(args.fingerprint)
+            if known.path is None:  # it would be forgotten when this command ends
+                raise ConfigError(
+                    "accepted certificates are not saved with "
+                    f"{self.env_prefix}_CREDENTIAL_STORE=memory; use another store, or run the "
+                    "command that needs the server on a terminal and accept its certificate there"
+                )
             before = known.accepted(server) if dry_run else known.add(server, sha256)
             result["fingerprint"] = show_fingerprint(sha256)
             if before is not None and before != sha256:
