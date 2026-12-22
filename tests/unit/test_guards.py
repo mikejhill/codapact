@@ -10,12 +10,13 @@ from __future__ import annotations
 import dataclasses
 import json
 import socket
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from codapact.core import structured
+from codapact.core import net, structured
 from codapact.core.errors import ConfigError, ContractError, TransportError
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient
 from codapact.model.api import (
@@ -214,6 +215,88 @@ def test_safe_http_client_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: [(0, 0, 0, "", ("10.0.0.1", 443))])
     with pytest.raises(TransportError, match="private or reserved"):
         SafeHttpClient().send(HttpRequest("GET", "https://intranet.example/", {}))
+
+
+def _resolve_to(monkeypatch: pytest.MonkeyPatch, *addresses: str) -> None:
+    infos = [(0, 0, 0, "", (address, 0)) for address in addresses]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: infos)
+
+
+def _fake_connect(
+    monkeypatch: pytest.MonkeyPatch, connect: Callable[[str, float], socket.socket]
+) -> list[str]:
+    """Replace connecting with ``connect(address, timeout)``; return the addresses tried."""
+    tried: list[str] = []
+
+    def create_connection(address: tuple[str, int], timeout: float) -> socket.socket:
+        tried.append(address[0])
+        return connect(address[0], timeout)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    return tried
+
+
+def test_safe_http_client_tries_the_next_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A server on 127.0.0.1 only, behind a name that resolves to ::1 first.
+    client = SafeHttpClient(allow_private=True, trust_env=False, timeout=20)
+    with serve(lambda _: HttpResponse(200, {}, b"ok")) as url:
+        port = int(url.rsplit(":", 1)[1])
+
+        def connect(address: str, timeout: float) -> socket.socket:
+            if address == "::1":
+                raise ConnectionRefusedError
+            sock = socket.socket()
+            sock.settimeout(timeout / 2)
+            sock.connect((address, port))
+            return sock
+
+        _resolve_to(monkeypatch, "::1", "127.0.0.1")
+        tried = _fake_connect(monkeypatch, connect)
+        timeouts: list[float | None] = []
+        settimeout = socket.socket.settimeout
+
+        def record(sock: socket.socket, value: float | None) -> None:
+            timeouts.append(value)
+            settimeout(sock, value)
+
+        monkeypatch.setattr(socket.socket, "settimeout", record)
+        response = client.send(HttpRequest("GET", f"http://localhost:{port}/", {}))
+    assert response.body == b"ok"
+    assert tried == ["::1", "127.0.0.1"]
+    assert 20 in timeouts  # reading gets the full timeout, not what connecting left over
+
+
+def test_safe_http_client_reports_when_every_address_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(address: str, timeout: float) -> socket.socket:
+        raise ConnectionRefusedError
+
+    _resolve_to(monkeypatch, "::1", "127.0.0.1")
+    tried = _fake_connect(monkeypatch, refuse)
+    client = SafeHttpClient(allow_private=True, trust_env=False)
+    with pytest.raises(TransportError, match="ConnectionRefusedError"):
+        client.send(HttpRequest("GET", "http://localhost:9/", {}))
+    assert tried == ["::1", "127.0.0.1"]
+
+
+def test_safe_http_client_connects_within_one_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(net.time, "monotonic", lambda: now[0])
+    given: list[float] = []
+
+    def slow(address: str, timeout: float) -> socket.socket:
+        given.append(timeout)
+        now[0] += 6
+        raise TimeoutError
+
+    _resolve_to(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    tried = _fake_connect(monkeypatch, slow)
+    client = SafeHttpClient(allow_private=True, trust_env=False, timeout=10)
+    with pytest.raises(TransportError, match="TimeoutError"):
+        client.send(HttpRequest("GET", "http://intranet.example/", {}))
+    assert tried == ["10.0.0.1", "10.0.0.2"]
+    assert given == [10, 4]
 
 
 def test_safe_http_client_limits_and_redirects() -> None:

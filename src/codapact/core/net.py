@@ -1,9 +1,10 @@
 """Bounded HTTP primitives shared by contract acquisition and the runtime.
 
-Guarantees: DNS is resolved once and the checked address is the one connected
-to; private and reserved destinations and plaintext HTTP require explicit
-opt-in; redirects are never followed (3xx responses are returned as they are);
-response bodies are size-bounded; TLS verifies the original hostname.
+Guarantees: DNS is resolved once and only the checked addresses are connected
+to, in resolver order until one accepts; private and reserved destinations and
+plaintext HTTP require explicit opt-in; redirects are never followed (3xx
+responses are returned as they are); response bodies are size-bounded; TLS
+verifies the original hostname.
 
 Trust: certificates are verified against the operating system's trust store
 (Windows certificate store, macOS keychain, the system bundle elsewhere) through
@@ -28,6 +29,7 @@ import ipaddress
 import os
 import socket
 import ssl
+import time
 import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -185,7 +187,7 @@ class SafeHttpClient:
             target = request.url
 
         def dial() -> socket.socket:
-            sock = socket.create_connection((addresses[0], connect_port), timeout=self.timeout)
+            sock = _connect(addresses, connect_port, self.timeout)
             if proxy is not None and parts.scheme == "https":
                 try:
                     _tunnel(sock, host, port, self.timeout)
@@ -364,6 +366,29 @@ def _validate_proxy(url: str) -> None:
 
 def _is_global(address: str) -> bool:
     return ipaddress.ip_address(address.split("%")[0]).is_global
+
+
+def _connect(addresses: list[str], port: int, timeout: float) -> socket.socket:
+    """Connect to the first address that accepts; all attempts share one ``timeout``.
+
+    ``localhost`` can resolve to ``::1`` before ``127.0.0.1`` while the server listens on
+    only one of them. Nothing has been sent yet, so trying the next address is always safe.
+    """
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    failure: OSError | None = None
+    for address in addresses:
+        if remaining <= 0:
+            break
+        try:
+            sock = socket.create_connection((address, port), timeout=remaining)
+        except OSError as error:
+            failure = error
+            remaining = deadline - time.monotonic()
+        else:
+            sock.settimeout(timeout)  # the shared budget is for connecting only
+            return sock
+    raise failure or OSError("no address to connect to")
 
 
 def _tunnel(sock: socket.socket, host: str, port: int, timeout: float) -> None:
