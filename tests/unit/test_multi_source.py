@@ -12,6 +12,7 @@ from typing import Any, cast, override
 import pytest
 
 import codapact.pipeline.cli as pipeline_cli
+from codapact.commands.derive import derive_commands
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.errors import ConfigError
 from codapact.model.api import Api, AuthKind, AuthScheme, Server
@@ -22,6 +23,7 @@ from codapact.pipeline.pipeline import Pipeline, resolve_personas
 from codapact.pipeline.sync import sync
 from codapact.pipeline.writer import read_manifest
 from codapact.sources.loader import Fetcher, SourceDocument
+from codapact.surface.derive import derive_surface
 from tests.support import import_generated, openapi
 
 pytestmark = pytest.mark.unit
@@ -1057,3 +1059,20 @@ def test_option_value_reads_short_options_and_config(
     settings.write_text(json.dumps({"persona": "wiki"}), encoding="utf-8")
     _, out, _ = _run(cli, "--conf", str(settings), "personas")
     assert json.loads(out)["active"] == ["wiki"]
+
+
+def test_a_merged_delete_verb_stays_destructive() -> None:
+    def part(name: str) -> Part:
+        done = {"204": {"description": "ok"}}
+        document = {
+            "openapi": "3.1.0",
+            "info": {"title": name, "version": "1"},
+            "paths": {"/x": {"post": {"operationId": "delete_session", "responses": done}}},
+        }
+        api = openapi(document).api
+        assert api is not None
+        return Part(name, api)
+
+    api = merge([part("alpha"), part("beta")], Diagnostics())
+    commands = [c for _, c in derive_commands(api, derive_surface(api)).root.walk()]
+    assert len(commands) == 2 and all(c.destructive for c in commands)

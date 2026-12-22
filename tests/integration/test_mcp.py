@@ -30,7 +30,7 @@ from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.defaults import default_registry
 from codapact.pipeline.pipeline import Pipeline
 from codapact.runtime import mcp_server, mcp_tools
-from codapact.runtime.errors import UntrustedCertificateError
+from codapact.runtime.errors import ApiError, GraphQLResponseError, UntrustedCertificateError
 from codapact.runtime.mcp_server import Catalog
 from tests.integration.test_cli_conformance import EXAMPLES, Example, sample
 from tests.support import Petstore, generate_contract, import_generated, json_response, serve
@@ -228,15 +228,21 @@ def test_a_long_result_is_cut_and_says_so(petstore: tuple[Path, Any], api_url: s
 
 
 def test_signing_in_again_needs_no_restart(
-    petstore: tuple[Path, Any], api_url: str, monkeypatch: pytest.MonkeyPatch
+    petstore: tuple[Path, Any], api_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cli = petstore[1]
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("PETSTORE_TOKEN", "wrong")
     server = catalog(cli, "--base-url", api_url, "--allow-private")
     outcome = server.call("pets_get", {"pet_id": 1})
-    assert outcome.failed and "uvx petstore auth login" in outcome.text
+    assert outcome.failed and f"--base-url {api_url} auth login" in outcome.text
     monkeypatch.setenv("PETSTORE_TOKEN", "secret")
     assert not server.call("pets_get", {"pet_id": 1}).failed
+    flags = ("--profile", "default", "--base-url", api_url, "--config", str(settings))
+    command = catalog(cli, *flags).session.command("auth login")
+    wanted = f"--profile default --base-url {api_url} auth login"
+    assert command.startswith("uvx petstore --config ") and command.endswith(wanted)
 
 
 def test_a_bug_or_a_file_result_does_not_end_the_server(
@@ -267,7 +273,7 @@ def test_failures_say_what_a_person_can_do(
 ) -> None:
     server = catalog(petstore[1], "--base-url", "http://127.0.0.1:9/v1", "--allow-private")
     outcome = server.call("pets_get", {"pet_id": 1})
-    assert outcome.failed and "Hint: run uvx petstore doctor" in outcome.text
+    assert outcome.failed and "/v1 doctor" in outcome.text
 
     def untrusted(_client: Any, _args: Any) -> Any:
         raise UntrustedCertificateError("nas.lan:443", "ab" * 32)
@@ -276,7 +282,7 @@ def test_failures_say_what_a_person_can_do(
     monkeypatch.setitem(tool.leaf.parser._defaults, "handler", untrusted)
     monkeypatch.delenv("PETSTORE_CREDENTIAL_STORE")
     outcome = server.call("pets_get", {"pet_id": 1})
-    assert "run uvx petstore trust add nas.lan:443 AB:AB" in outcome.text
+    assert "/v1 trust add nas.lan:443 AB:AB" in outcome.text
     monkeypatch.undo()
     monkeypatch.setenv("PETSTORE_CREDENTIAL_STORE", "memory")
     monkeypatch.delenv("PETSTORE_TOKEN", raising=False)
@@ -335,6 +341,13 @@ def test_a_schema_allows_null_only_where_it_is_sent(tmp_path: Path) -> None:
     assert named.is_valid("x") and not named.is_valid(None)
     outcome = server.call("save", {})
     assert outcome.failed and outcome.text == "missing required arguments: named"
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"defaults": {"named": "me"}}', encoding="utf-8")
+    server = catalog(cli, "--dry-run", "--config", str(settings))
+    assert "required" not in server.tools["save"].schema()
+    assert not server.call("save", {}).failed
+    settings.write_text("{}", encoding="utf-8")
+    assert server.call("save", {}).text == "missing required arguments: named"
 
 
 def test_commands_with_similar_names_keep_their_own_handler(tmp_path: Path) -> None:
@@ -352,6 +365,73 @@ def test_commands_with_similar_names_keep_their_own_handler(tmp_path: Path) -> N
     for tool in server.tools.values():
         request = json.loads(server.call(tool.name, {}).text)
         assert request["method"] == ("GET" if tool.effect == "read" else "DELETE"), tool.name
+
+
+def test_a_tool_never_runs_another_operation(
+    petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch, api_url: str
+) -> None:
+    server = catalog(petstore[1], "--base-url", api_url, "--allow-private", access="read")
+
+    def mixed_up(client: Any, args: Any) -> Any:
+        return client.pets.delete(pet_id=args.p_pet_id)
+
+    monkeypatch.setitem(server.tools["pets_get"].leaf.parser._defaults, "handler", mixed_up)
+    outcome = server.call("pets_get", {"pet_id": 1})
+    assert outcome.failed and "refused" in outcome.text
+
+
+def test_logging_out_or_in_again_reaches_a_running_server(
+    petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cli, sent = petstore[1], []
+
+    def answer(request: HttpRequest) -> HttpResponse:
+        sent.append({k.lower(): v for k, v in request.headers.items()}["authorization"])
+        return json_response(200, {"id": 1, "name": "Miso"})
+
+    monkeypatch.delenv("PETSTORE_TOKEN")
+    monkeypatch.setenv("PETSTORE_CREDENTIAL_STORE", "file")
+    scheme = cli._api_model().auth_schemes[0].name
+    store = cli.RUNTIME.credential_store()
+    store.save(scheme, {"type": "token", "secret": "one"})
+    with serve(answer) as url:
+        server = catalog(cli, "--base-url", url, "--allow-private")
+        assert not server.call("pets_get", {"pet_id": 1}).failed
+        shared = server.session._shared
+        assert not server.call("pets_get", {"pet_id": 1}).failed
+        assert server.session._shared is shared
+        store.save(scheme, {"type": "token", "secret": "two"})
+        assert not server.call("pets_get", {"pet_id": 1}).failed
+        store.delete(scheme)
+        assert "To sign in" in server.call("pets_get", {"pet_id": 1}).text
+        (store.inner.path).write_text("not json", encoding="utf-8")
+        assert "cannot read credential store" in server.call("pets_get", {"pet_id": 1}).text
+    assert sent == ["Bearer one", "Bearer one", "Bearer two"]
+
+
+def test_error_bodies_and_graphql_messages_are_masked(
+    petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = catalog(petstore[1])
+    handlers = server.tools["pets_get"].leaf.parser._defaults
+    for error, shown in (
+        (ApiError("get", 400, None, b'{"access_token":"hunter2"}'), "***"),
+        (ApiError("get", 400, None, b"\xff\x00"), "2 bytes of binary data"),
+        (GraphQLResponseError("get", [{"message": "Authorization: Bearer hunter2"}], None), "***"),
+    ):
+
+        def fail(_client: Any, _args: Any, error: Exception = error) -> Any:
+            raise error
+
+        monkeypatch.setitem(handlers, "handler", fail)
+        text = server.call("pets_get", {"pet_id": 1}).text
+        assert shown in text and "hunter2" not in text
+
+
+def test_a_bad_pick_fails_before_the_request(petstore: tuple[Path, Any]) -> None:
+    server = catalog(petstore[1], "--base-url", "http://127.0.0.1:9/v1", "--allow-private")
+    text = server.call("pets_get", {"pet_id": 1, "pick": ["a[*].id"]}).text
+    assert text.startswith("pick cannot read 'a[*].id'")
 
 
 def test_each_call_gets_its_own_hooks_and_arguments(
@@ -389,7 +469,8 @@ def test_extensions_neither_break_the_protocol_nor_the_options(
     setup = ("mcp", "config", "--client", "cursor", "--tools", "search")
     code, out, err = run_cli(petstore[1], "--tools", "hammer", *setup)
     assert code == 0 and "loading" in err
-    assert json.loads(out)["mcpServers"]["petstore"]["args"][-1] == "search"
+    words = json.loads(out)["mcpServers"]["petstore"]["args"]
+    assert words[-6:] == ["--tools", "hammer", "mcp", "serve", "--tools", "search"]
 
 
 def test_read_only_mode_turned_on_later_stops_writing(
@@ -439,6 +520,8 @@ def test_settings_file_defaults_fill_arguments(petstore: tuple[Path, Any], tmp_p
     server = catalog(petstore[1], "--dry-run", "--config", str(settings))
     assert "required" not in server.tools["pets_get"].schema()
     assert json.loads(server.call("pets_get", {}).text)["url"].endswith("/pets/7")
+    settings.write_text("{}", encoding="utf-8")
+    assert server.call("pets_get", {}).text == "missing required arguments: pet_id"
 
 
 def test_parallel_calls_keep_results_and_warnings_apart(petstore: tuple[Path, Any]) -> None:
@@ -637,7 +720,8 @@ def test_config_keeps_the_safety_options(petstore: tuple[Path, Any]) -> None:
     assert code == 2 and "contradicts read-only mode" in err
     out = run_cli(cli, *setup, "--read-only", "--dry-run", "--timeout", "5")[1]
     words = json.loads(out)["mcpServers"]["petstore"]["args"]
-    assert words[-4:] == ["--dry-run", "--timeout", "5.0", "--read-only"]
+    given = ["--dry-run", "--timeout", "5.0", "--read-only"]
+    assert words[-8:] == [*given, "mcp", "serve", "--tools", "auto"]
     for flags in (("--pick", "id"), ("--query", "items"), ("-o", "table")):
         assert "does not apply to mcp" in run_cli(cli, "mcp", "serve", *flags)[2]
 

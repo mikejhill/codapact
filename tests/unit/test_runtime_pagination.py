@@ -94,6 +94,9 @@ def test_offset_pagination_advances_by_page_size() -> None:
     offsets = [parse_qs(urlsplit(r.url).query).get("offset", ["-"])[0] for r in transport.requests]
     assert offsets == ["-", "2", "4", "5"]
     assert list(c.paginate("list_things", {"limit": 2}, max_items=3)) == [0, 1, 2]
+    transport.requests.clear()
+    assert list(c.paginate("list_things", {"limit": 2}, max_items=2)) == [0, 1]
+    assert len(transport.requests) == 1
 
 
 def test_pagination_stops_when_items_are_missing() -> None:

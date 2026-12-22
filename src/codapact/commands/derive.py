@@ -24,6 +24,7 @@ from codapact.core.naming import Name
 from codapact.model.api import Api, HttpBinding, Operation, ParamLocation
 from codapact.model.rewrite import sends_null, unwrap
 from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
+from codapact.surface.derive import merged_names
 from codapact.surface.model import Method, Namespace, Surface
 
 GLOBAL_FLAGS = frozenset(
@@ -239,7 +240,9 @@ def _destructive(api: Api, method: Method) -> bool:
     binding = operation.binding(HttpBinding) if operation is not None else None
     if binding is not None and binding.method.upper() == "DELETE":
         return True
-    return method.operation.split("_", 1)[0] in DESTRUCTIVE_VERBS
+    # A merge puts the source's name first (``jira_delete_user``): judge the original.
+    name = merged_names(api).get(method.operation, method.operation)
+    return name.split("_", 1)[0] in DESTRUCTIVE_VERBS
 
 
 def _format(api: Api, expr: TypeExpr) -> str | None:

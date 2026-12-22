@@ -106,10 +106,9 @@ def test_global_options_are_passed_on_as_typed() -> None:
     parser.add_argument("--offset", default=keep)
     parser.add_argument("--unused", default=3)
     parser.add_argument("--error-format", default=keep)
-    parser.add_argument("--tools", dest="mcp_tools")
     typed = ["--read-only", "--config", os.path.abspath("a.json"), "--no-color"]
     typed += ["--tag", "x", "--tag", "y", "--size", "1", "2", "--offset=-3"]
-    args = parser.parse_args([*typed, "--error-format", "json", "--tools", "all"])
+    args = parser.parse_args([*typed, "--error-format", "json"])
     assert passed_on(parser, args) == typed
     args = parser.parse_args(["-c", "a.json", "--color"])
     assert passed_on(parser, args) == ["--config", os.path.abspath("a.json"), "--color"]

@@ -164,6 +164,8 @@ class RuntimeClient:
                     return
                 produced += 1
                 yield run_after(self._hooks, operation, item) if self._hooks else item
+            if max_items is not None and produced >= max_items:
+                return  # the next page is not needed
             if isinstance(strategy, CursorPagination):
                 cursor = _cursor(
                     self.api, _dig(page, strategy.next_cursor), operation, strategy.cursor_param

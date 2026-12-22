@@ -403,13 +403,15 @@ def refuse_output_options(args: argparse.Namespace) -> None:
 
 
 def passed_on(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[str]:
-    """Return the global options given to ``mcp config``, for ``mcp serve`` to repeat."""
+    """Return the global options given to ``mcp config``, for ``mcp serve`` to repeat.
+
+    ``parser`` is the program's own: it has the options an ``mcp`` option hides later on.
+    """
     words: list[str] = []
     for action in parser._actions:
         value = getattr(args, action.dest, None)
         if (
             not action.option_strings
-            or action.dest.startswith("mcp_")
             or action.dest in ("help", "error_format")
             or value is None
             or value == action.default
@@ -464,19 +466,26 @@ def launch(program: str, distribution: str, extra: str = "[mcp]") -> list[str]:
     return ["uvx", "--from", requirement, program]
 
 
-def launch_line(program: str, distribution: str, extra: str = "[mcp]") -> str:
+def launch_line(
+    program: str, distribution: str, extra: str = "[mcp]", options: Sequence[str] = ()
+) -> str:
     """Return ``launch`` as one line to type."""
     return " ".join(
         word if _PLAIN.fullmatch(word) else f'"{word}"'
-        for word in launch(program, distribution, extra)
+        for word in (*launch(program, distribution, extra), *options)
     )
 
 
 def client_config(
-    program: str, distribution: str, client: str, tools: str | None, options: Sequence[str]
+    program: str,
+    distribution: str,
+    client: str,
+    tools: str | None,
+    options: Sequence[str] = (),
+    global_options: Sequence[str] = (),
 ) -> str:
     """Return the setup of one MCP client: a command to run, or settings to paste."""
-    words = [*launch(program, distribution), "mcp", "serve"]
+    words = [*launch(program, distribution), *global_options, "mcp", "serve"]
     words += ["--tools", tools or CLIENTS[client], *options]
     command, *rest = words
     if client in ("claude-code", "copilot"):

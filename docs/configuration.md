@@ -596,6 +596,9 @@ package it generates; a hand-written `pyproject.toml` declares it:
 mcp = ["codapact[mcp]"]
 ```
 
+Logins and settings are read again when they change, so `auth login`, `auth logout` and
+`read_only` take effect without a restart.
+
 Names are at most 64 characters; a longer one is cut and ends in a hash, the same on every
 run. A server serves one client on this machine. There is no remote (HTTP) server.
 

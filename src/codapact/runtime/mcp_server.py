@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import sys
 import threading
 import traceback
@@ -27,7 +28,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
 
 from codapact.core.errors import CodapactError
-from codapact.model.api import Api, AuthScheme
+from codapact.model.api import Api, AuthScheme, Operation
 from codapact.runtime.abstractions import AuthProvider, Secret
 from codapact.runtime.cli import (
     EXIT_AUTH,
@@ -37,8 +38,9 @@ from codapact.runtime.cli import (
     _pick_target,
     drop_keys,
     pick,
+    select,
 )
-from codapact.runtime.errors import AuthError, CredentialCommandError
+from codapact.runtime.errors import AuthError, CredentialCommandError, GraphQLResponseError
 from codapact.runtime.mcp_tools import (
     DIRECT_TOOLS,
     Tool,
@@ -78,6 +80,23 @@ class OneAtATime:
             return self.inner.credential(scheme)
 
 
+@dataclass(frozen=True, slots=True)
+class OnlyOperation:
+    """A call hook that stops a tool from running any operation but its own.
+
+    Access rules rest on what the tool's metadata says about that operation, so a mix-up
+    in generated code must fail here instead of reaching the API.
+    """
+
+    name: str
+
+    def before(self, operation: Operation, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Refuse another operation."""
+        if operation.name != self.name:
+            raise CodapactError(f"refused: the tool for {self.name} would run {operation.name}")
+        return arguments
+
+
 class Session:
     """Runs tools through the generated handlers with shared settings and credentials."""
 
@@ -97,14 +116,21 @@ class Session:
         self.max_chars = max_chars
         self.slim = runtime.slim if runtime.slim and runtime._switch(args, "slim") else ()
         self._shared: dict[str, Any] | None = None
+        self._state: Any = None
         self._lock = threading.Lock()
 
-    def options(self, args: argparse.Namespace) -> dict[str, Any]:
-        """Return the client options calls share, resolving them when there are none."""
+    def options(self, args: argparse.Namespace, api: Api) -> dict[str, Any]:
+        """Return the client options calls share, resolved again when a login changes.
+
+        Without that, a login removed or replaced by ``auth`` would stay in use, and a
+        refresh would save the removed one again.
+        """
         if getattr(args, "dry_run", False):
             return self.runtime._shared_options(args, self.err)  # differs by call, costs little
         with self._lock:
-            if self._shared is None:
+            state = self.runtime._login_state(self.args, api)
+            if self._shared is None or state != self._state:
+                self._state = state
                 options = self.runtime._shared_options(self.args, self.err)
                 options["auth"] = OneAtATime(options["auth"])
                 self._shared = options
@@ -128,19 +154,22 @@ class Session:
             missing = tool.missing(args)
             if missing:
                 raise CodapactError(f"missing required arguments: {', '.join(missing)}")
+            _check_paths(args.pick)
             self.runtime._guard_read_only(args)  # may have been turned on since the start
-            options = self.options(args)
+            options = self.options(args, tool.api)
             try:
                 return self._call(tool, args, options)
             except AuthError:
                 if not getattr(args, "dry_run", False):
                     raise
                 args.placeholders = True  # show where the missing credential would go
-                return self._call(tool, args, self.options(args))
+                return self._call(tool, args, self.options(args, tool.api))
         except DryRun as dry:
             return Outcome(_json(dry.describe()))
         except CodapactError as error:
             failure = self.runtime.failure(error, args)
+            if isinstance(error, GraphQLResponseError):  # its message is the API's text
+                failure = replace(failure, message=redact_secrets(failure.message))
             if isinstance(error, CredentialCommandError):
                 print(f"{self.runtime.program}: {error}", file=self.err)
                 failure = replace(failure, message=error.public)
@@ -155,8 +184,8 @@ class Session:
             self._report(tool, mismatches)
 
     def _call(self, tool: Tool, args: argparse.Namespace, options: dict[str, Any]) -> Outcome:
-        hooks = self.runtime._call_hooks(args)
-        client = self.make_client({**options, "hooks": hooks} if hooks else options)
+        hooks = (*self.runtime._call_hooks(args), OnlyOperation(str(tool.meta.get("operation"))))
+        client = self.make_client({**options, "hooks": hooks})
         result = tool.leaf.parser.get_default("handler")(client, args)
         if isinstance(result, Iterable) and not isinstance(result, dict | list | str | bytes):
             return self._first_items(result, args.pick)
@@ -191,7 +220,14 @@ class Session:
 
     def command(self, words: str) -> str:
         """Return the command line a person runs in a terminal."""
-        return f"{launch_line(self.runtime.program, self.runtime.distribution, '')} {words}"
+        options: list[str] = []
+        for name in ("config", "profile", "base_url"):  # which login the server uses
+            value = getattr(self.args, name, None)
+            if value:
+                value = os.path.abspath(value) if name == "config" else str(value)
+                options += ["--" + name.replace("_", "-"), value]
+        run = launch_line(self.runtime.program, self.runtime.distribution, "", options)
+        return f"{run} {words}"
 
     def _explain(self, failure: Failure) -> str:
         lines = [failure.message]
@@ -204,7 +240,7 @@ class Session:
             typed = f"run {self.runtime.program} "
             lines.append("Hint: " + failure.hint.replace(typed, f"run {self.command('')}"))
         if failure.details is not None:
-            lines.append(_json(redact_secrets(failure.details)))
+            lines.append(_error_body(failure.details))
         return "\n".join(lines)
 
     def _report(self, tool: Tool, mismatches: Sequence[str]) -> None:
@@ -214,6 +250,28 @@ class Session:
             lines.append(f"{len(mismatches) - MAX_REPORTED} more mismatches")
         for line in lines:
             print(f"{self.runtime.program}: warning: {tool.name}: {line}", file=self.err)
+
+
+def _check_paths(keys: str | None) -> None:
+    """Refuse a bad ``pick`` before the request: after it, a write would look failed."""
+    for key in (keys or "").split(","):
+        try:
+            select({}, key.strip())
+        except CodapactError:
+            raise CodapactError(
+                f"pick cannot read {key!r}; it takes keys such as name, a.b, a[0] or a[].b"
+            ) from None
+
+
+def _error_body(details: Any) -> str:
+    if isinstance(details, bytes):
+        try:
+            details = details.decode("utf-8")
+        except UnicodeDecodeError:
+            return f"(the error body is {len(details)} bytes of binary data)"
+    if isinstance(details, str):
+        return str(redact_secrets(details))
+    return _json(redact_secrets(details))
 
 
 def _json(value: Any) -> str:
@@ -420,6 +478,8 @@ def build_catalog(
     """Build the tools and the session for one server."""
     if args.mcp_max_chars < 1:
         raise CodapactError("--max-result-chars must be at least 1")
+    for item in args.supplied:  # defaults may be edited later, so judge them per call
+        item.required = True
     settings = runtime._file_settings(getattr(args, "config", None))
     defaults = frozenset(str(name).replace("-", "_") for name in settings.get("defaults", {}))
     tools = offered(build_tools(parser, api, defaults), access)

@@ -46,6 +46,7 @@ from codapact.runtime.abstractions import Transport
 from codapact.runtime.auth import with_headers
 from codapact.runtime.errors import AuthError
 from codapact.runtime.locking import locked
+from codapact.runtime.redact import mask_pairs
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 Notify = Callable[[str], None]
@@ -708,7 +709,7 @@ def _json_object(response: HttpResponse, url: str) -> dict[str, Any]:
 def _oauth_error(data: Mapping[str, Any], status: int) -> str:
     code = data.get("error") or f"HTTP {status}"
     detail = data.get("error_description")
-    return f"token request failed: {code}" + (f" ({detail})" if detail else "")
+    return mask_pairs(f"token request failed: {code}" + (f" ({detail})" if detail else ""))
 
 
 # ---------------------------------------------------------------- grants

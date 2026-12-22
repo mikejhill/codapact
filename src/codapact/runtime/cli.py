@@ -1438,13 +1438,18 @@ class CliRuntime:
         try:
             defaults = file_settings.get("defaults", {})
             dests = {"p_" + str(key).replace("-", "_") for key in defaults}
-            for action in _actions(parser):
-                if action.required and action.dest in dests:
-                    action.required = False
-            for group in _exclusive_groups(parser):
-                if group.required and any(a.dest in dests for a in group._group_actions):
-                    group.required = False  # a nullable option and its --clear-NAME
+            supplied: list[argparse.Action | argparse._MutuallyExclusiveGroup] = [
+                action for action in _actions(parser) if action.required and action.dest in dests
+            ]
+            supplied += [  # a nullable option and its --clear-NAME
+                group
+                for group in _exclusive_groups(parser)
+                if group.required and any(a.dest in dests for a in group._group_actions)
+            ]
+            for item in supplied:
+                item.required = False
             args, extras = parser.parse_known_args(words)
+            args.supplied = supplied
             command = selected(parser, args)
             if extras:
                 _name_guarded_switches(parser, words)
@@ -1826,10 +1831,14 @@ class CliRuntime:
                 words = (
                     [] if args.mcp_access is None and access == default else ["--access", access]
                 )
-                words += mcp_tools.passed_on(selected(parser, args), args)
                 out.write(
                     mcp_tools.client_config(
-                        self.program, self.distribution, args.mcp_client, args.mcp_tools, words
+                        self.program,
+                        self.distribution,
+                        args.mcp_client,
+                        args.mcp_tools,
+                        words,
+                        mcp_tools.passed_on(parser, args),
                     )
                 )
                 return EXIT_OK
@@ -2080,6 +2089,18 @@ class CliRuntime:
         if hooks:
             options["hooks"] = hooks
         return options
+
+    def _login_state(self, args: argparse.Namespace, api: Api) -> Any:
+        """Return what decides how calls connect and sign in, to notice when it changes."""
+        settings = self._file_settings(getattr(args, "config", None))
+        profile, _ = self.profile(args, settings)
+        saved = self.profiles().settings(profile)
+        try:
+            store = self.credential_store(profile)
+            logins = {scheme.name: store.load(scheme.name) for scheme in api.auth_schemes}
+        except AuthError:
+            logins = {}  # reported by the call that needs a saved login
+        return settings, profile, saved, logins
 
     def _call_hooks(self, args: argparse.Namespace) -> tuple[Any, ...]:
         """Return the call hooks the extensions make for one command."""

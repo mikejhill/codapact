@@ -396,6 +396,12 @@ def test_device_code_failures() -> None:
         device(refused, messages).fetch(TokenEndpoint(refused))
 
 
+def test_token_errors_mask_credentials_the_server_repeats() -> None:
+    data = {"error": "invalid_client", "error_description": "client_secret=hunter2 refused"}
+    text = oauth._oauth_error(data, 400)
+    assert text == "token request failed: invalid_client (client_secret=*** refused)"
+
+
 def browser_that_approves(code: str = "c", *, state: str | None = None, error: str | None = None):
     def open_browser(url: str) -> None:
         query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
