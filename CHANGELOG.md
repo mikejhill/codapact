@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.25.0](https://github.com/mikejhill/codapact/compare/v0.24.1...v0.25.0) (2026-12-22)
+
+
+### Features
+
+* run a generated CLI as a local MCP server ([#142](https://github.com/mikejhill/codapact/issues/142)) ([94ba957](https://github.com/mikejhill/codapact/commit/94ba9572085fd76ce64971d1b057564d4bdc495e))
+
 ## [0.24.1](https://github.com/mikejhill/codapact/compare/v0.24.0...v0.24.1) (2026-12-22)
 
 
