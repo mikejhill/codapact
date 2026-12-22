@@ -896,7 +896,7 @@ class CliRuntime:
             if self.output_format(args, "table" if out.isatty() else "json") == "table":
                 # A fingerprint is compared in full, and table cells are cut short.
                 for row in result:
-                    out.write(f"{row['server']}  (accepted {row['accepted']})\n")
+                    out.write(f"{row['server']}  (accepted {row['accepted'] or 'on an unknown date'})\n")
                     out.write(f"  {row['fingerprint']}\n")
                 return EXIT_OK
         else:
@@ -1083,9 +1083,8 @@ class CliRuntime:
         if allow_private in (True, "1", "true", "yes"):
             options["allow_private"] = True
         insecure, sources["insecure"] = self._setting(args, file_settings, "insecure")
-        options["insecure"] = insecure is not None and _on_off(
-            insecure, "insecure", sources["insecure"]
-        )
+        if insecure is not None and _on_off(insecure, "insecure", sources["insecure"]):
+            options["insecure"] = True
         options["trust"] = self.known_servers(
             # Accepting saves the certificate, which read-only mode rules out.
             ask=None if self._switch(args, "read_only") else self._certificate_prompt()
@@ -1171,7 +1170,8 @@ class CliRuntime:
                 f"{show_fingerprint(error.fingerprint)}"
             )
         elif path is not None:
-            how = f'set "sha256" for "{error.origin}" under "servers" in {path}'
+            entry = json.dumps({"servers": {error.origin: {"sha256": error.fingerprint}}})
+            how = f"put {entry} in {path}, next to any servers already there"
         else:
             how = "run the command on a terminal (accepted certificates are not saved)"
         return f"only if a person confirms that the server itself shows this fingerprint: {how}"
@@ -1280,7 +1280,9 @@ class CliRuntime:
 
     def settings(self, args: argparse.Namespace) -> dict[str, Any]:
         """Resolve client options: flags, then environment, then the settings file."""
-        return self.resolve(args)[0]
+        options = self.resolve(args)[0]
+        del options["trust"]  # for the CLI's own transports: no client takes it
+        return options
 
     def output_format(self, args: argparse.Namespace, default: str = "json") -> str:
         """Return the output format: flag, environment, settings file, then ``default``."""
@@ -1995,7 +1997,7 @@ class CliRuntime:
     def _client_options(
         self, args: argparse.Namespace, err: TextIO, resolved: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        options = dict(resolved) if resolved is not None else self.settings(args)
+        options = dict(resolved) if resolved is not None else self.resolve(args)[0]
         # The CLI builds the transport so the response cap also applies to clients
         # generated before ``max_response_bytes`` existed.
         options["transport"] = SafeHttpClient(

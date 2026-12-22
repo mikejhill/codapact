@@ -68,7 +68,11 @@ class KnownServer:
 
     sha256: str
     accepted: str
-    """The date it was accepted."""
+    """The date it was accepted; empty for an entry written by hand without one."""
+
+
+def _accepted_today(sha256: str) -> KnownServer:
+    return KnownServer(sha256, datetime.now(UTC).date().isoformat())
 
 
 @dataclass(slots=True)
@@ -93,7 +97,9 @@ class KnownServers:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             return {
-                str(name): KnownServer(parse_fingerprint(entry["sha256"]), str(entry["accepted"]))
+                str(name): KnownServer(
+                    parse_fingerprint(entry["sha256"]), str(entry.get("accepted", ""))
+                )
                 for name, entry in data["servers"].items()
             }
         except FileNotFoundError:
@@ -111,20 +117,25 @@ class KnownServers:
         return known.sha256 if known else None
 
     def offer(self, problem: UntrustedCertificateError) -> bool:
-        """Ask once per run about an unknown certificate, and save it when accepted."""
+        """Ask once per run about an unknown certificate, and save it when accepted.
+
+        Another command may have accepted a certificate for this server during the question.
+        That one stays: the caller checks again and finds that the two differ.
+        """
         key = (problem.origin, problem.fingerprint)
         if self.ask is None or key in self._declined:
             return False
         if not self.ask(problem):
             self._declined.add(key)
             return False
-        self.add(*key)
+        with self._changing() as servers:
+            servers.setdefault(problem.origin, _accepted_today(problem.fingerprint))
         return True
 
     def add(self, origin: str, sha256: str) -> None:
         """Trust ``sha256`` for ``origin``, replacing the certificate accepted before."""
         with self._changing() as servers:
-            servers[origin] = KnownServer(sha256, datetime.now(UTC).date().isoformat())
+            servers[origin] = _accepted_today(sha256)
 
     def remove(self, origin: str) -> bool:
         """Forget ``origin``; return whether it was known."""

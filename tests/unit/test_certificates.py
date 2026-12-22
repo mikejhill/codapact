@@ -165,6 +165,21 @@ def test_a_certificate_swapped_during_the_question_is_refused(site: Site) -> Non
     assert site.requests == []
 
 
+def test_a_certificate_accepted_elsewhere_during_the_question_stays(
+    site: Site, tmp_path: Path
+) -> None:
+    path = tmp_path / "known_servers.json"
+
+    def ask(problem: UntrustedCertificateError) -> bool:
+        KnownServers(path).add(problem.origin, "a" * 64)
+        return True
+
+    known = KnownServers(path, ask=ask)
+    with pytest.raises(UntrustedCertificateError, match="has changed"):
+        client(trust=known).send(get(site.url))
+    assert known.accepted(site.origin) == "a" * 64 and site.requests == []
+
+
 def test_an_offer_that_records_nothing_is_asked_once(site: Site) -> None:
     asked: list[str] = []
 
@@ -369,7 +384,10 @@ def test_accepted_servers_survive_and_can_be_replaced(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "text",
     ["{", "[]", "{}", '{"servers": []}', '{"servers": {"a:443": {}}}']
-    + ['{"servers": {"a:443": {"sha256": "aa", "accepted": "2026-01-01"}}}'],
+    + [
+        '{"servers": {"a:443": {"sha256": "aa", "accepted": "2026-01-01"}}}',
+        '{"servers": {"a": 1}}',
+    ],
 )
 def test_a_damaged_list_is_an_error_and_stays_as_it_is(tmp_path: Path, text: str) -> None:
     path = tmp_path / "known_servers.json"
@@ -567,7 +585,9 @@ def test_signing_in_reports_an_untrusted_token_server(
     assert cli(*login, answers="y\n", env=secrets)[0] == 0
 
 
-def test_a_refresh_reports_the_certificate_not_the_login(site: Site, other: Site) -> None:
+def test_a_refresh_reports_the_certificate_not_the_login(
+    site: Site, other: Site, tmp_path: Path
+) -> None:
     from codapact.runtime.oauth import ClientCredentials, MemoryTokenStore, OAuth2
 
     store = MemoryTokenStore()
@@ -576,6 +596,11 @@ def test_a_refresh_reports_the_certificate_not_the_login(site: Site, other: Site
     auth = OAuth2(grant, store=store, http=client(), key="sso")
     scheme = me_api(site.url, other.url + "/token").auth_schemes[0]
     with pytest.raises(UntrustedCertificateError):
+        auth.authenticate(get(site.url), scheme)
+    (tmp_path / "known_servers.json").write_text("{")
+    damaged = client(trust=KnownServers(tmp_path / "known_servers.json"))
+    auth = OAuth2(grant, store=store, http=damaged, key="sso")
+    with pytest.raises(ConfigError, match="is damaged"):
         auth.authenticate(get(site.url), scheme)
 
 
@@ -644,3 +669,14 @@ def test_trust_commands(cli: Cli, site: Site) -> None:
 def test_an_api_with_its_own_trust_command_names_the_file(cli: Cli, site: Site) -> None:
     code, _, err = cli("trust", taken=True)
     assert code == 4 and str(cli.known) in err and "trust add" not in err
+    entry = err[err.index("put {") + 4 : err.index(" in " + str(cli.known))]
+    cli.known.parent.mkdir()
+    cli.known.write_text(entry)  # following the hint works
+    assert cli("trust", taken=True)[0] == 0
+
+
+def test_resolved_settings_still_configure_a_client(cli: Cli) -> None:
+    runtime = CliRuntime("acme", "ACME", {**cli.env, "ACME_INSECURE": "1"}, model=lambda: cli.api)
+    options = runtime.settings(argparse.Namespace())
+    options["max_response_bytes"] = 1000
+    assert RuntimeClient(cli.api, **options).call("get_me", {}) == {"name": "me"}
