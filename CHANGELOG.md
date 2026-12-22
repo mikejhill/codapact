@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.24.1](https://github.com/mikejhill/codapact/compare/v0.24.0...v0.24.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* make `trust add` fail when the certificate would not be saved ([#140](https://github.com/mikejhill/codapact/issues/140)) ([127f0b8](https://github.com/mikejhill/codapact/commit/127f0b8e596f53f92a63d267cd3702a593efcfe0))
+
 ## [0.24.0](https://github.com/mikejhill/codapact/compare/v0.23.3...v0.24.0) (2026-12-22)
 
 
