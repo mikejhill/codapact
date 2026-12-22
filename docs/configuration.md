@@ -552,6 +552,7 @@ reports the status without writing. The generated README gains an "Agent skill" 
 that offers each command as a tool, signed in with the login `auth login` saved. A tool call
 runs the same generated handler as the command, so both send the same request, and
 `cli.extensions` hooks, settings-file `defaults`, personas and accepted certificates apply.
+Each call makes its own hooks, with `hooks(args)` seeing that call's arguments.
 
 ```console
 $ uvx codapact-acme auth login
@@ -573,12 +574,19 @@ get `auto`, where a large coda is searched on the server instead. `--persona` na
 
 **Arguments.** Those of the command, named without dashes (`--pet-id` is `pet_id`), plus
 `pick` (keys to keep) and, on paginated commands, `max_items` (follow pages up to that many
-items). Binary arguments take text; a server never reads files named in a call.
+items). Binary arguments take text; `@FILE` is not read, unlike on the command line. An
+extension that opens files named in an argument does so here too, on a model's say: have it
+refuse when `args.builtin == "mcp"`.
 
 **Results** are compact JSON. One longer than `--max-result-chars` (60,000) is cut, with a
-note that says so. Failures come back as tool errors that name the tool's arguments; a
+note that says so, and paging stops there. Failures come back as tool errors that name the tool's arguments; a
 missing login says which command a person runs. Responses that break the contract are logged
-on stderr.
+on stderr. What a failing credential command printed goes to stderr only, and
+credential-looking values in an API's error body are masked.
+
+`mcp config` repeats the global options it is given (`--read-only`, `--profile`, ...) in the
+setup. For a copy installed from a folder or a Git repository, the setup runs that source
+rather than the package index.
 
 The server needs the `mcp` extra, `codapact[mcp]`. The `python` target adds it to the
 package it generates; a hand-written `pyproject.toml` declares it:

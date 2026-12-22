@@ -173,6 +173,10 @@ class FileTokenStore:
         """Describe where ``key`` lives."""
         return f"{self.path} [{key}]"
 
+    def _guard(self) -> contextlib.AbstractContextManager[Any]:
+        """Hold the file while it is changed: every login is in it, so none gets lost."""
+        return locked(self.path.with_name(self.path.name + ".lock"))
+
     def _read(self) -> dict[str, Any]:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -201,17 +205,19 @@ class FileTokenStore:
 
     def save(self, key: str, data: dict[str, Any]) -> None:
         """Store ``data`` under ``key``."""
-        current = self._read()
-        current[key] = data
-        self._write(current)
+        with self._guard():
+            current = self._read()
+            current[key] = data
+            self._write(current)
 
     def delete(self, key: str) -> bool:
         """Remove ``key``."""
-        current = self._read()
-        if current.pop(key, None) is None:
-            return False
-        self._write(current)
-        return True
+        with self._guard():
+            current = self._read()
+            if current.pop(key, None) is None:
+                return False
+            self._write(current)
+            return True
 
 
 KEYRING_NAMESPACE = "codapact"

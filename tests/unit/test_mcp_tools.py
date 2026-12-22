@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +17,15 @@ from codapact.core.errors import CodapactError, ConfigError
 from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.pipeline import _mcp_option
 from codapact.runtime import mcp_tools
-from codapact.runtime.mcp_tools import ToolIndex, allowed_access, client_config, tool_names
+from codapact.runtime.mcp_tools import (
+    ToolIndex,
+    allowed_access,
+    client_config,
+    launch,
+    launch_line,
+    passed_on,
+    tool_names,
+)
 from tests.support import EXAMPLES
 
 pytestmark = pytest.mark.unit
@@ -68,19 +79,73 @@ def test_search_ranks_what_the_words_name() -> None:
     assert index.find("the", 5) == []
 
 
-def test_config_repeats_the_chosen_options() -> None:
-    args = argparse.Namespace(
-        client="claude-code", access=None, tools=None, persona="agile", base_url=None
-    )
-    line = client_config("acme", "codapact-acme", args)
-    assert line.endswith(
+def test_shell_setups_quote_for_every_shell() -> None:
+    def config(client: str, *words: str) -> str:
+        return client_config("acme", "codapact-acme", client, None, words)
+
+    assert config("claude-code", "--persona", "agile").endswith(
         'uvx --from "codapact-acme[mcp]" acme mcp serve --tools all --persona agile\n'
     )
-    args.config = "C:\\My Files\\acme.json"
-    assert '--config "C:\\My Files\\acme.json"' in client_config("acme", "", args)
-    args.config = 'a"b'
-    with pytest.raises(CodapactError, match="by hand"):
-        client_config("acme", "", args)
+    path = "C:\\work\\a (1)\\Zoë.json"
+    assert f'--config "{path}"' in config("copilot", "--config", path)
+    for word in ('a"b', "50%", "\\\\server\\share", "C:\\dir name\\"):
+        with pytest.raises(CodapactError, match="by hand"):
+            config("claude-code", "--config", word)
+        assert tomllib.loads(config("codex", word))["mcp_servers"]["acme"]["args"][-1] == word
+        assert json.loads(config("cursor", word))["mcpServers"]["acme"]["args"][-1] == word
+
+
+def test_global_options_are_passed_on_as_typed() -> None:
+    parser = argparse.ArgumentParser()
+    keep = argparse.SUPPRESS
+    parser.add_argument("--read-only", action="store_true", default=keep)
+    parser.add_argument("-c", "--config", default=keep)
+    parser.add_argument("--color", action=argparse.BooleanOptionalAction, default=keep)
+    parser.add_argument("--tag", action="append", default=keep)
+    parser.add_argument("--size", nargs=2, default=keep)
+    parser.add_argument("--offset", default=keep)
+    parser.add_argument("--unused", default=3)
+    parser.add_argument("--error-format", default=keep)
+    parser.add_argument("--tools", dest="mcp_tools")
+    typed = ["--read-only", "--config", os.path.abspath("a.json"), "--no-color"]
+    typed += ["--tag", "x", "--tag", "y", "--size", "1", "2", "--offset=-3"]
+    args = parser.parse_args([*typed, "--error-format", "json", "--tools", "all"])
+    assert passed_on(parser, args) == typed
+    args = parser.parse_args(["-c", "a.json", "--color"])
+    assert passed_on(parser, args) == ["--config", os.path.abspath("a.json"), "--color"]
+
+
+@pytest.mark.parametrize(
+    ("record", "source"),
+    [
+        (None, None),
+        ({"url": "file:///src/acme", "dir_info": {}}, "file:///src/acme"),
+        (
+            {
+                "url": "https://example.com/acme",
+                "vcs_info": {"vcs": "git", "requested_revision": "main", "commit_id": "ab"},
+                "subdirectory": "gen/python",
+            },
+            "git+https://example.com/acme@main#subdirectory=gen/python",
+        ),
+        (
+            {"url": "https://example.com/acme", "vcs_info": {"vcs": "git", "commit_id": "ab"}},
+            "git+https://example.com/acme",
+        ),
+    ],
+)
+def test_setup_runs_the_copy_that_printed_it(
+    monkeypatch: pytest.MonkeyPatch, record: Any, source: str | None
+) -> None:
+    def distribution(_name: str) -> Any:
+        return SimpleNamespace(read_text=lambda _file: json.dumps(record) if record else None)
+
+    monkeypatch.setattr(mcp_tools.importlib.metadata, "distribution", distribution)
+    wanted = "acme[mcp]" + (f" @ {source}" if source else "")
+    assert launch("acme", "acme") == ["uvx", "--from", wanted, "acme"]
+    plain = f'uvx --from "acme @ {source}" acme' if source else "uvx acme"
+    assert launch_line("acme", "", "") == plain
+    assert launch("acme", "codapact-acme", "")[2].startswith("codapact-acme")
 
 
 @pytest.mark.parametrize(

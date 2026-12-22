@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from collections.abc import Generator
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, override
 
 import anyio
@@ -216,6 +218,11 @@ def test_a_long_result_is_cut_and_says_so(petstore: tuple[Path, Any], api_url: s
     first, note = server.content(server.call("pets_list", {}))
     assert isinstance(first, types.TextContent) and len(first.text) == 20
     assert isinstance(note, types.TextContent) and "first 20 of" in note.text
+    server.session.max_chars = 60
+    result = server.call("pets_list", {"max_items": 4, "pick": ["name"]})
+    assert result.partial and len(json.loads(result.text)) == 4
+    note = server.content(result)[1]
+    assert isinstance(note, types.TextContent) and "of more characters" in note.text
     with pytest.raises(CodapactError, match="at least 1"):
         catalog(petstore[1], "--max-result-chars", "0")
 
@@ -286,29 +293,135 @@ def test_many_mismatches_are_summed_up(petstore: tuple[Path, Any]) -> None:
     assert "more mismatches" in err.getvalue()
 
 
-def test_a_schema_allows_null_only_where_it_is_sent(tmp_path: Path) -> None:
+def notes_cli(tmp_path: Path, paths: dict[str, Any], shape: Any = None, **document: Any) -> Any:
     contract = tmp_path / "c.json"
-    text = {"type": ["string", "null"]}
-    body = {"type": "object", "properties": {"note": text}}
-    operation = {
-        "operationId": "save",
-        "parameters": [{"name": "q", "in": "query", "schema": text}],
-        "requestBody": {"content": {"application/json": {"schema": body}}},
-        "responses": {"204": {"description": "ok"}},
-    }
-    document = {
+    body = {
         "openapi": "3.1.0",
         "info": {"title": "Notes", "version": "1"},
         "servers": [{"url": "https://notes.example.com"}],
-        "paths": {"/notes": {"post": operation}},
+        "paths": paths,
+        **document,
     }
-    contract.write_text(json.dumps(document), encoding="utf-8")
-    generate_contract(contract, tmp_path, package="notes", targets=("python", "python-cli"))
+    contract.write_text(json.dumps(body), encoding="utf-8")
+    targets = ("python", "python-cli")
+    generate_contract(contract, tmp_path, package="notes", targets=targets, shape=shape)
     cli = import_generated(tmp_path / "python" / "src", "notes")[1]
     cli.RUNTIME = replace(cli.RUNTIME, mcp={})
-    properties = catalog(cli).tools["save"].schema()["properties"]
-    assert properties["q"] == {"type": "string"}
-    assert {"type": "null"} in properties["note"]["anyOf"]
+    return cli
+
+
+def test_a_schema_allows_null_only_where_it_is_sent(tmp_path: Path) -> None:
+    text = {"type": ["string", "null"]}
+    alias = {"$ref": "#/components/schemas/Text"}
+    body = {"type": "object", "properties": {"note": text}}
+    operation = {
+        "operationId": "save",
+        "parameters": [
+            {"name": "q", "in": "query", "schema": text},
+            {"name": "named", "in": "query", "required": True, "schema": alias},
+        ],
+        "requestBody": {"content": {"application/json": {"schema": body}}},
+        "responses": {"204": {"description": "ok"}},
+    }
+    schemas = {"schemas": {"Text": text}}
+    cli = notes_cli(tmp_path, {"/notes": {"post": operation}}, components=schemas)
+    server = catalog(cli, "--dry-run")
+    schema = server.tools["save"].schema()
+    assert schema["properties"]["q"] == {"type": "string"}
+    assert {"type": "null"} in schema["properties"]["note"]["anyOf"]
+    named = jsonschema.Draft202012Validator(
+        {**schema["properties"]["named"], "$defs": schema.get("$defs", {})}
+    )
+    assert named.is_valid("x") and not named.is_valid(None)
+    outcome = server.call("save", {})
+    assert outcome.failed and outcome.text == "missing required arguments: named"
+
+
+def test_commands_with_similar_names_keep_their_own_handler(tmp_path: Path) -> None:
+    def operation(name: str) -> dict[str, Any]:
+        return {"operationId": name, "responses": {"204": {"description": "ok"}}}
+
+    contract = {
+        "/daily": {"get": operation("daily_summary")},
+        "/all": {"delete": operation("summary")},
+    }
+    groups = {"daily_summary": "reports", "summary": "reports_daily"}
+    cli = notes_cli(tmp_path, contract, shape=[{"group": {"operations": groups}}])
+    server = catalog(cli, "--dry-run")
+    assert len(server.tools) == 2
+    for tool in server.tools.values():
+        request = json.loads(server.call(tool.name, {}).text)
+        assert request["method"] == ("GET" if tool.effect == "read" else "DELETE"), tool.name
+
+
+def test_each_call_gets_its_own_hooks_and_arguments(
+    petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch, api_url: str
+) -> None:
+    seen = []
+
+    class Remembers:
+        def __init__(self, args: Any) -> None:
+            seen.append((args.command_words, args.p_pet_id))
+            self.sent: Any = None
+
+        def before(self, _operation: Any, arguments: dict[str, Any]) -> dict[str, Any]:
+            assert self.sent is None  # state of another call
+            self.sent = arguments["pet_id"]
+            return arguments
+
+    extension = SimpleNamespace(hooks=lambda args: [Remembers(args)])
+    monkeypatch.setattr(type(petstore[1].RUNTIME), "loaded_extensions", lambda _self: [extension])
+    server = catalog(petstore[1], "--base-url", api_url, "--allow-private")
+    for number in (1, 2):
+        assert json.loads(server.call("pets_get", {"pet_id": number}).text)["id"] == number
+    assert seen == [("pets_get", 1), ("pets_get", 2)]
+
+
+def test_extensions_neither_break_the_protocol_nor_the_options(
+    petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def add_options(group: Any, _hidden: bool) -> None:
+        print("loading")
+        group.add_argument("--tools", default=argparse.SUPPRESS)
+
+    extension = SimpleNamespace(add_options=add_options)
+    monkeypatch.setattr(type(petstore[1].RUNTIME), "loaded_extensions", lambda _self: [extension])
+    setup = ("mcp", "config", "--client", "cursor", "--tools", "search")
+    code, out, err = run_cli(petstore[1], "--tools", "hammer", *setup)
+    assert code == 0 and "loading" in err
+    assert json.loads(out)["mcpServers"]["petstore"]["args"][-1] == "search"
+
+
+def test_read_only_mode_turned_on_later_stops_writing(
+    petstore: tuple[Path, Any], tmp_path: Path, api_url: str
+) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+    flags = ("--config", str(settings), "--base-url", api_url, "--allow-private")
+    server = catalog(petstore[1], *flags)
+    settings.write_text('{"read_only": true}', encoding="utf-8")
+    outcome = server.call("pets_delete", {"pet_id": 1})
+    assert outcome.failed and "read-only mode is on" in outcome.text
+    assert not server.call("pets_get", {"pet_id": 1}).failed
+
+
+def test_secrets_in_failures_stay_out_of_the_answer(
+    petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PETSTORE_TOKEN")
+    script = "import sys; sys.exit('hunter2')"
+    monkeypatch.setenv("PETSTORE_TOKEN_COMMAND", f'"{sys.executable}" -c "{script}"')
+    err = io.StringIO()
+    outcome = catalog(petstore[1], err=err).call("pets_get", {"pet_id": 1})
+    assert outcome.failed and "exited 1" in outcome.text and "hunter2" not in outcome.text
+    assert "hunter2" in err.getvalue()
+
+    monkeypatch.setenv("PETSTORE_TOKEN", "secret")
+    body = {"code": 9, "message": "no", "token": "hunter2"}
+    with serve(lambda _request: json_response(404, body)) as url:
+        server = catalog(petstore[1], "--base-url", url, "--allow-private")
+        outcome = server.call("pets_get", {"pet_id": 1})
+    assert outcome.failed and '"no"' in outcome.text and "hunter2" not in outcome.text
 
 
 def test_a_dry_run_shows_where_missing_credentials_go(
@@ -390,7 +503,9 @@ def test_search_mode_finds_and_calls_tools(petstore: tuple[Path, Any]) -> None:
     assert "needs call_write_tool" in server.call("call_read_tool", delete).text
     assert json.loads(server.call("call_write_tool", delete).text)["method"] == "DELETE"
     assert "no tool named" in server.call("call_read_tool", {"name": "nope"}).text
-    assert "must be an object" in server.call("call_read_tool", {**call, "arguments": [1]}).text
+    for bad in ([1], [], False, 0, "", None):
+        text = server.call("call_read_tool", {**call, "arguments": bad}).text
+        assert "must be an object" in text
     with pytest.raises(MCPError, match="unknown tool"):
         server.call("pets_get", {"pet_id": 3})
 
@@ -408,6 +523,9 @@ def test_search_leaves_out_schemas_that_do_not_fit(petstore: tuple[Path, Any]) -
     server = catalog(petstore[1], "--tools", "search", "--max-result-chars", "300")
     found = json.loads(server.call("find_tools", {"query": "pets"}).text)
     assert any("schema left out" in tool.get("note", "") for tool in found)
+    one = {"query": "pets_get", "limit": 1}
+    found = json.loads(server.call("find_tools", one).text)
+    assert "higher --max-result-chars" in found[0]["note"]
 
 
 def test_auto_searches_only_a_large_catalog(
@@ -510,6 +628,18 @@ def test_config_prints_each_client_setup(petstore: tuple[Path, Any]) -> None:
     assert desktop["mcpServers"]["petstore"]["args"][-1] == "auto"
     vscode = json.loads(run_cli(cli, "mcp", "config", "--client", "vscode")[1])
     assert vscode["servers"]["petstore"]["type"] == "stdio"
+
+
+def test_config_keeps_the_safety_options(petstore: tuple[Path, Any]) -> None:
+    cli = petstore[1]
+    setup = ("mcp", "config", "--client", "cursor")
+    code, _, err = run_cli(cli, *setup, "--access", "all", "--read-only")
+    assert code == 2 and "contradicts read-only mode" in err
+    out = run_cli(cli, *setup, "--read-only", "--dry-run", "--timeout", "5")[1]
+    words = json.loads(out)["mcpServers"]["petstore"]["args"]
+    assert words[-4:] == ["--dry-run", "--timeout", "5.0", "--read-only"]
+    for flags in (("--pick", "id"), ("--query", "items"), ("-o", "table")):
+        assert "does not apply to mcp" in run_cli(cli, "mcp", "serve", *flags)[2]
 
 
 def test_package_and_readme_offer_the_server(petstore: tuple[Path, Any]) -> None:

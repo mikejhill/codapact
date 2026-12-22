@@ -61,6 +61,19 @@ class AuthError(ClientError):
     """True when a token service failed (HTTP 5xx or 429), not the credential itself."""
 
 
+class CredentialCommandError(AuthError):
+    """A configured credential command failed.
+
+    The message may quote what the command printed; ``public`` leaves that out, for
+    readers who must not see a secret the command let slip.
+    """
+
+    def __init__(self, public: str, detail: str) -> None:
+        """Keep the part that is safe to pass on apart from the command's own words."""
+        self.public = public
+        super().__init__(f"{public}: {detail}")
+
+
 class ApiError(ClientError):
     """The server answered with a declared or undeclared failure status."""
 

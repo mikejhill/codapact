@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
 import dataclasses
 import difflib
 import getpass
@@ -1614,7 +1615,8 @@ class CliRuntime:
         token = _error_format.set(self._error_mode(self._pre_scan(words).error_format))
         try:
             try:
-                parser = build_parser()
+                with contextlib.redirect_stdout(err):  # output is data; an extension may print
+                    parser = build_parser()
             except ConfigError as error:  # a cli.extensions module that will not load
                 return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
             # Now --error-format can be told apart from an API parameter of that name.
@@ -1815,8 +1817,21 @@ class CliRuntime:
     ) -> int:
         """Print client setup, or serve this CLI's commands as MCP tools until stdin closes."""
         try:
+            mcp_tools.refuse_output_options(args)
+            default = str((self.mcp or {}).get("access") or "read")
+            access = mcp_tools.allowed_access(
+                args.mcp_access, default, self._switch(args, "read_only")
+            )
             if args.mcp_action == "config":
-                out.write(mcp_tools.client_config(self.program, self.distribution, args))
+                words = (
+                    [] if args.mcp_access is None and access == default else ["--access", access]
+                )
+                words += mcp_tools.passed_on(selected(parser, args), args)
+                out.write(
+                    mcp_tools.client_config(
+                        self.program, self.distribution, args.mcp_client, args.mcp_tools, words
+                    )
+                )
                 return EXIT_OK
             try:
                 from codapact.runtime import mcp_server  # noqa: PLC0415 - needs the mcp extra
@@ -1825,11 +1840,6 @@ class CliRuntime:
                     f"mcp serve needs the mcp extra ({error.name} is missing): "
                     f"{mcp_tools.launch_line(self.program, self.distribution)} mcp serve"
                 ) from None
-            access = mcp_tools.allowed_access(
-                args.access,
-                str((self.mcp or {}).get("access") or "read"),
-                self._switch(args, "read_only"),
-            )
             mcp_server.serve(
                 dataclasses.replace(self, unattended=True),
                 args,
@@ -2065,6 +2075,25 @@ class CliRuntime:
     def _client_options(
         self, args: argparse.Namespace, err: TextIO, resolved: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
+        options = self._shared_options(args, err, resolved)
+        hooks = self._call_hooks(args)
+        if hooks:
+            options["hooks"] = hooks
+        return options
+
+    def _call_hooks(self, args: argparse.Namespace) -> tuple[Any, ...]:
+        """Return the call hooks the extensions make for one command."""
+        return tuple(
+            hook
+            for extension in self.loaded_extensions()
+            if extension_method(extension, "hooks") is not None
+            for hook in extension.hooks(args) or ()
+        )
+
+    def _shared_options(
+        self, args: argparse.Namespace, err: TextIO, resolved: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Return the client options that do not depend on the command being run."""
         options = dict(resolved) if resolved is not None else self.resolve(args, err)[0]
         # The CLI builds the transport so the response cap also applies to clients
         # generated before ``max_response_bytes`` existed.
@@ -2087,14 +2116,6 @@ class CliRuntime:
         elif getattr(args, "verbose", False):
             secrets = self._secrets() + self._resolved_secrets(options.get("auth"))
             options["middleware"] = (Retry(), Trace(err, secrets))
-        hooks = [
-            hook
-            for extension in self.loaded_extensions()
-            if extension_method(extension, "hooks") is not None
-            for hook in extension.hooks(args) or ()
-        ]
-        if hooks:
-            options["hooks"] = tuple(hooks)
         return options
 
     def _resolved_secrets(self, chain: Any) -> tuple[str, ...]:

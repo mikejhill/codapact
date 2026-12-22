@@ -1,12 +1,14 @@
 """``<program> mcp serve``: a generated CLI's commands as a local MCP server.
 
 One process serves one client over stdin and stdout, signed in as the person who starts it.
-Calls run side by side in threads and share one API client. Needs the ``mcp`` extra.
+Calls run side by side in threads and share the connection settings and credentials; each
+gets its own client and hooks, as each command does. Needs the ``mcp`` extra.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import threading
@@ -36,15 +38,17 @@ from codapact.runtime.cli import (
     drop_keys,
     pick,
 )
-from codapact.runtime.errors import AuthError
+from codapact.runtime.errors import AuthError, CredentialCommandError
 from codapact.runtime.mcp_tools import (
     DIRECT_TOOLS,
     Tool,
     ToolIndex,
     build_tools,
+    launch_line,
     offered,
 )
 from codapact.runtime.protocols.base import MISMATCHES
+from codapact.runtime.protocols.http import redact_secrets
 
 MAX_PARALLEL = 8
 MAX_FOUND = 20
@@ -57,6 +61,8 @@ class Outcome:
 
     text: str
     failed: bool = False
+    partial: bool = False
+    """Whether reading stopped early because the result is already too long to show."""
 
 
 @dataclass(slots=True)
@@ -73,7 +79,7 @@ class OneAtATime:
 
 
 class Session:
-    """Runs tools through the generated handlers with one shared API client."""
+    """Runs tools through the generated handlers with shared settings and credentials."""
 
     def __init__(
         self,
@@ -81,56 +87,65 @@ class Session:
         args: argparse.Namespace,
         make_client: Callable[[dict[str, Any]], Any],
         err: TextIO,
+        max_chars: int,
     ) -> None:
-        """Keep the settings; the client is built by the first call."""
+        """Keep the settings; the first call resolves credentials."""
         self.runtime = runtime
         self.args = args
         self.make_client = make_client
         self.err = err
+        self.max_chars = max_chars
         self.slim = runtime.slim if runtime.slim and runtime._switch(args, "slim") else ()
-        self._client: Any = None
+        self._shared: dict[str, Any] | None = None
         self._lock = threading.Lock()
 
-    def client(self) -> Any:
-        """Return the shared client, resolving settings and credentials when there is none."""
+    def options(self, args: argparse.Namespace) -> dict[str, Any]:
+        """Return the client options calls share, resolving them when there are none."""
+        if getattr(args, "dry_run", False):
+            return self.runtime._shared_options(args, self.err)  # differs by call, costs little
         with self._lock:
-            if self._client is None:
-                options = self.runtime._client_options(self.args, self.err)
+            if self._shared is None:
+                options = self.runtime._shared_options(self.args, self.err)
                 options["auth"] = OneAtATime(options["auth"])
-                self._client = self.make_client(options)
-            return self._client
+                self._shared = options
+            return self._shared
 
-    def forget(self, client: Any) -> None:
-        """Drop ``client``: the next call reads the saved login again (after ``auth login``)."""
+    def forget(self, options: dict[str, Any] | None) -> None:
+        """Drop ``options``: the next call reads the saved login again (after ``auth login``)."""
         with self._lock:
-            if self._client is client:
-                self._client = None
+            if self._shared is options:
+                self._shared = None
 
     def run(self, tool: Tool, arguments: Mapping[str, Any]) -> Outcome:
         """Run one tool and return its result, or why it failed, as text."""
         args = self.args
-        client = None
+        options = None
         mismatches: list[str] = []
         token = MISMATCHES.set(mismatches)
         try:
             args = tool.namespace(arguments, self.args)
             self.runtime.apply_defaults(args)
-            client = self.client()
-            result = tool.leaf.parser.get_default("handler")(client, args)
-            if isinstance(result, Iterable) and not isinstance(result, dict | list | str | bytes):
-                result = list(result)
-            result = drop_keys(result, self.slim)
-            if args.pick:
-                result = pick(_pick_target(result, args.pick), args.pick)
-            return Outcome(self._text(result, tool))
+            missing = tool.missing(args)
+            if missing:
+                raise CodapactError(f"missing required arguments: {', '.join(missing)}")
+            self.runtime._guard_read_only(args)  # may have been turned on since the start
+            options = self.options(args)
+            try:
+                return self._call(tool, args, options)
+            except AuthError:
+                if not getattr(args, "dry_run", False):
+                    raise
+                args.placeholders = True  # show where the missing credential would go
+                return self._call(tool, args, self.options(args))
         except DryRun as dry:
             return Outcome(_json(dry.describe()))
         except CodapactError as error:
-            if isinstance(error, AuthError) and self._show_placeholders(client):
-                return self.run(tool, arguments)
             failure = self.runtime.failure(error, args)
-            if failure.code == EXIT_AUTH and client is not None:
-                self.forget(client)
+            if isinstance(error, CredentialCommandError):
+                print(f"{self.runtime.program}: {error}", file=self.err)
+                failure = replace(failure, message=error.public)
+            if failure.code == EXIT_AUTH and options is not None:
+                self.forget(options)
             return Outcome(self._explain(failure), failed=True)
         except Exception as error:  # noqa: BLE001 - one bad call must not end the server
             traceback.print_exception(error, file=self.err)
@@ -139,13 +154,27 @@ class Session:
             MISMATCHES.reset(token)
             self._report(tool, mismatches)
 
-    def _show_placeholders(self, client: Any) -> bool:
-        """In a dry run without credentials, start over showing where they would go."""
-        if not getattr(self.args, "dry_run", False) or getattr(self.args, "placeholders", False):
-            return False
-        self.args.placeholders = True
-        self.forget(client)
-        return True
+    def _call(self, tool: Tool, args: argparse.Namespace, options: dict[str, Any]) -> Outcome:
+        hooks = self.runtime._call_hooks(args)
+        client = self.make_client({**options, "hooks": hooks} if hooks else options)
+        result = tool.leaf.parser.get_default("handler")(client, args)
+        if isinstance(result, Iterable) and not isinstance(result, dict | list | str | bytes):
+            return self._first_items(result, args.pick)
+        result = drop_keys(result, self.slim)
+        if args.pick:
+            result = pick(_pick_target(result, args.pick), args.pick)
+        return Outcome(self._text(result, tool))
+
+    def _first_items(self, items: Iterable[Any], keys: str | None) -> Outcome:
+        """Read items until there are no more, or more than can be shown."""
+        found: list[str] = []
+        size = 1
+        for item in items:
+            found.append(_json(pick(drop_keys(item, self.slim), keys)))
+            size += len(found[-1]) + 1
+            if size > self.max_chars:
+                return Outcome(f"[{','.join(found)}]", partial=True)
+        return Outcome(f"[{','.join(found)}]")
 
     def _text(self, result: Any, tool: Tool) -> str:
         if result is None:
@@ -162,9 +191,7 @@ class Session:
 
     def command(self, words: str) -> str:
         """Return the command line a person runs in a terminal."""
-        program, distribution = self.runtime.program, self.runtime.distribution
-        run = program if distribution in ("", program) else f"--from {distribution} {program}"
-        return f"uvx {run} {words}"
+        return f"{launch_line(self.runtime.program, self.runtime.distribution, '')} {words}"
 
     def _explain(self, failure: Failure) -> str:
         lines = [failure.message]
@@ -177,7 +204,7 @@ class Session:
             typed = f"run {self.runtime.program} "
             lines.append("Hint: " + failure.hint.replace(typed, f"run {self.command('')}"))
         if failure.details is not None:
-            lines.append(_json(failure.details))
+            lines.append(_json(redact_secrets(failure.details)))
         return "\n".join(lines)
 
     def _report(self, tool: Tool, mismatches: Sequence[str]) -> None:
@@ -307,7 +334,7 @@ class Catalog:
 
     def _call_found(self, caller: str, arguments: Mapping[str, Any]) -> Outcome:
         wanted = str(arguments.get("name") or "")
-        inner = arguments.get("arguments") or {}
+        inner = arguments.get("arguments", {})
         tool = self.tools.get(wanted)
         if tool is None:
             return Outcome(f"no tool named {wanted!r}; search with {FIND}", failed=True)
@@ -338,7 +365,12 @@ class Catalog:
             if size <= room:
                 entry["input_schema"] = schema
             else:
-                entry["note"] = f"schema left out for size: search {tool.name} with limit 1"
+                entry["note"] = (
+                    f"schema left out for size: search {tool.name} with limit 1"
+                    if len(matches) > 1
+                    else "schema larger than this server may send; a person restarts it with a "
+                    "higher --max-result-chars"
+                )
                 size = len(_json(entry))
             room -= size
             found.append(entry)
@@ -350,9 +382,10 @@ class Catalog:
             types.TextContent(type="text", text=outcome.text[: self.max_chars])
         ]
         if len(outcome.text) > self.max_chars:
+            total = "more" if outcome.partial else str(len(outcome.text))
             note = (
                 f"The result was cut: these are the first {self.max_chars} of "
-                f"{len(outcome.text)} characters. Ask for less: pick only the keys you need, "
+                f"{total} characters. Ask for less: pick only the keys you need, "
                 "filter, or read fewer items."
             )
             blocks.append(types.TextContent(type="text", text=note))
@@ -385,15 +418,15 @@ def build_catalog(
     err: TextIO,
 ) -> Catalog:
     """Build the tools and the session for one server."""
-    if args.max_result_chars < 1:
+    if args.mcp_max_chars < 1:
         raise CodapactError("--max-result-chars must be at least 1")
     settings = runtime._file_settings(getattr(args, "config", None))
     defaults = frozenset(str(name).replace("-", "_") for name in settings.get("defaults", {}))
     tools = offered(build_tools(parser, api, defaults), access)
-    mode = args.tools or str((runtime.mcp or {}).get("tools") or "auto")
+    mode = args.mcp_tools or str((runtime.mcp or {}).get("tools") or "auto")
     search = mode == "search" or (mode == "auto" and len(tools) > DIRECT_TOOLS)
-    session = Session(runtime, args, make_client, err)
-    return Catalog(tools, session, access=access, search=search, max_chars=args.max_result_chars)
+    session = Session(runtime, args, make_client, err, args.mcp_max_chars)
+    return Catalog(tools, session, access=access, search=search, max_chars=args.mcp_max_chars)
 
 
 def build_server(catalog: Catalog) -> Server[Any]:
@@ -429,9 +462,10 @@ def serve(
     err: TextIO,
 ) -> None:
     """Serve on stdin and stdout until the client closes them."""
-    catalog = build_catalog(
-        replace(runtime, unattended=True), args, parser, make_client, api, access, err
-    )
+    with contextlib.redirect_stdout(err):  # the SDK keeps stdout clean only once it serves
+        catalog = build_catalog(
+            replace(runtime, unattended=True), args, parser, make_client, api, access, err
+        )
 
     async def main() -> None:
         server = build_server(catalog)

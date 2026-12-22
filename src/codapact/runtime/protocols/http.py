@@ -268,14 +268,15 @@ def _redact_text(text: str) -> str:
     return _SECRET_SCHEMES.sub(r"\1 ***", text)
 
 
-def _redact(value: Any) -> Any:
+def redact_secrets(value: Any) -> Any:
+    """Mask credential-looking keys, pairs and ``Bearer ...`` values in decoded JSON."""
     if isinstance(value, dict):
         return {
-            k: "***" if isinstance(k, str) and _SECRET_NAMES.search(k) else _redact(v)
+            k: "***" if isinstance(k, str) and _SECRET_NAMES.search(k) else redact_secrets(v)
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_redact(v) for v in value]
+        return [redact_secrets(v) for v in value]
     return _redact_text(value) if isinstance(value, str) else value
 
 
@@ -287,7 +288,7 @@ def _raw_error(response: HttpResponse, operation: str) -> Any:
     masked. JSON stays JSON when it fits the limit; anything else is shortened text.
     """
     try:
-        value = _redact(parse_json(response, operation))
+        value = redact_secrets(parse_json(response, operation))
         text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
         if len(text) <= ERROR_TEXT_LIMIT and _printed_size(value) <= ERROR_TEXT_LIMIT:
             return value

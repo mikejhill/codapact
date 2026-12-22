@@ -120,7 +120,7 @@ def test_file_store_cleans_up_after_a_failed_write(
     monkeypatch.setattr(oauth.json, "dump", explode)
     with pytest.raises(OSError, match="disk full"):
         store.save("k", {"a": 1})
-    assert list(tmp_path.iterdir()) == []
+    assert [p.name for p in tmp_path.iterdir()] == ["credentials.json.lock"]  # no temporary file
 
 
 class FakeKeyring:

@@ -38,7 +38,7 @@ from codapact.runtime.abstractions import (
 )
 from codapact.runtime.auth import ChainAuth, EnvAuth, StaticAuth, auth_hint, with_headers
 from codapact.runtime.browser import BrowserAuth
-from codapact.runtime.errors import AuthError
+from codapact.runtime.errors import AuthError, CredentialCommandError
 from codapact.runtime.oauth import (
     ClientAuth,
     OAuth2,
@@ -116,11 +116,11 @@ def _run(argv: list[str]) -> str:
             argv, capture_output=True, text=True, timeout=COMMAND_TIMEOUT, check=False
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise AuthError(f"credential command {argv[0]!r} failed: {error}") from None
+        raise CredentialCommandError(f"credential command {argv[0]!r} failed", str(error)) from None
     if completed.returncode != 0:
         detail = completed.stderr.strip().splitlines()[-1:] or [""]
-        raise AuthError(
-            f"credential command {argv[0]!r} exited {completed.returncode}: {detail[0]}"
+        raise CredentialCommandError(
+            f"credential command {argv[0]!r} exited {completed.returncode}", detail[0]
         )
     return completed.stdout
 

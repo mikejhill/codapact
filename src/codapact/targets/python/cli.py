@@ -615,7 +615,8 @@ def _title(group: Group) -> str:
 
 
 def _handler_name(command: Command) -> str:
-    return "_run_" + "_".join(n.snake for n in command.method_path)
+    # Two underscores keep ``reports daily-summary`` and ``reports-daily summary`` apart.
+    return "_run_" + "__".join(n.snake for n in command.method_path)
 
 
 def _dest(arg: Arg) -> str:

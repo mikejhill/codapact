@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import importlib.metadata
 import json
 import math
+import os
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -71,12 +73,14 @@ class Tool:
             name = argument["name"]
             found = cli_tools.source_member(self.api, operation, sources[name])
             member = expect(found, f"the source of {name}")
-            kind = member.type
-            while isinstance(kind, Nullable) and not argument.get("nullable"):
+            kind, null = member.type, bool(argument.get("nullable"))
+            while isinstance(kind, Nullable) and not null:
                 kind = kind.inner  # the request cannot carry null
-            body = cli_tools.json_schema(self.api, kind, inputs=True)
+            body = cli_tools.json_schema(self.api, kind, inputs=True, null=null)
             body.pop("$schema")
             defs.update(body.pop("$defs", {}))
+            if "type" in body:
+                body.pop("not", None)  # a plain type already excludes null
             if member.docs:
                 body["description"] = member.docs
             if member.default is not None:
@@ -124,6 +128,14 @@ class Tool:
                 "items alone; omit for one page",
             }
         return found
+
+    def missing(self, args: argparse.Namespace) -> list[str]:
+        """Return the required arguments that ``args`` leaves out."""
+        return [
+            a["name"]
+            for a in cli_tools.command_arguments(self.leaf)
+            if a["required"] and getattr(args, "p_" + a["name"], None) is None
+        ]
 
     def namespace(self, arguments: Mapping[str, Any], base: argparse.Namespace) -> Any:
         """Return the arguments as the command's handler reads them from the command line."""
@@ -218,6 +230,7 @@ def _description(leaf: cli_tools.Leaf, meta: Mapping[str, Any], api: Api) -> str
     if meta.get("deprecated"):
         text = f"Deprecated. {text}"
     text = _cut(text, MAX_DOCS)
+    # Said in words: model APIs refuse a tool whose schema has ``anyOf`` at the top.
     for group in meta.get("requires_one_of") or ():
         names = [flag.removeprefix("--").replace("-", "_") for flag in group]
         text += f"\n\nGive at least one of: {', '.join(names)}."
@@ -335,32 +348,46 @@ def add_mcp_commands(
         description="Serve MCP on stdin and stdout until the client closes them. MCP clients "
         "run this; sign in first with the auth login command. Global options such as "
         "--profile apply to every call.",
+        conflict_handler="resolve",
     )
     config = actions.add_parser(
         "config",
         help="print the setup for an MCP client",
         description="Print the command or settings that add this server to an MCP client. "
         "Nothing is changed.",
+        conflict_handler="resolve",
     )
-    config.add_argument("--client", choices=tuple(CLIENTS), required=True, help="the MCP client")
+    # Global options come first: where an extension has an option of the same name, the
+    # one of ``mcp`` replaces it here, and its own ``dest`` keeps the two values apart.
+    add_globals(serve)
+    add_globals(config)
+    config.add_argument(
+        "--client",
+        dest="mcp_client",
+        choices=tuple(CLIENTS),
+        required=True,
+        help="the MCP client",
+    )
     for sub in (serve, config):
         sub.add_argument(
             "--access",
+            dest="mcp_access",
             choices=ACCESS,
             help="read: tools that only read; write: also create and change; all: also delete "
             f"(default: {settings.get('access') or 'read'})",
         )
         sub.add_argument(
             "--tools",
+            dest="mcp_tools",
             choices=TOOL_MODES,
             help="all: one tool per command; search: tools that find and call them; auto: all "
             f"up to {DIRECT_TOOLS} (default: "
             f"{'by client' if sub is config else settings.get('tools') or 'auto'})",
         )
-        add_globals(sub)
         sub.set_defaults(builtin="mcp")
     serve.add_argument(
         "--max-result-chars",
+        dest="mcp_max_chars",
         type=int,
         default=DEFAULT_RESULT_CHARS,
         metavar="N",
@@ -368,35 +395,98 @@ def add_mcp_commands(
     )
 
 
-PASSED_ON = ("access", "profile", "persona", "base_url", "config")
-"""Options of ``mcp config`` that the printed setup repeats for ``mcp serve``."""
+def refuse_output_options(args: argparse.Namespace) -> None:
+    """Refuse options that shape a command's printed output: a tool call has its own."""
+    for name in ("output", "query", "pick"):
+        if getattr(args, name, None) is not None:
+            raise CodapactError(f"--{name} does not apply to mcp; a tool call takes pick instead")
 
 
-def launch(program: str, distribution: str) -> list[str]:
-    """Return the command line that runs the program with the MCP extra."""
-    return ["uvx", "--from", f"{distribution or program}[mcp]", program]
+def passed_on(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[str]:
+    """Return the global options given to ``mcp config``, for ``mcp serve`` to repeat."""
+    words: list[str] = []
+    for action in parser._actions:
+        value = getattr(args, action.dest, None)
+        if (
+            not action.option_strings
+            or action.dest.startswith("mcp_")
+            or action.dest in ("help", "error_format")
+            or value is None
+            or value == action.default
+        ):
+            continue
+        if action.dest == "config":
+            value = os.path.abspath(value)  # the client starts the server in another folder
+        words += _as_words(action, value)
+    return words
 
 
-def launch_line(program: str, distribution: str) -> str:
+def _as_words(action: argparse.Action, value: Any) -> list[str]:
+    """Write an option the way it is typed."""
+    flag = next((o for o in action.option_strings if o.startswith("--")), action.option_strings[0])
+    if isinstance(action, argparse.BooleanOptionalAction):
+        return [flag if value else "--no-" + flag.removeprefix("--")]
+    if action.nargs == 0:
+        return [flag]
+    if isinstance(value, list | tuple):
+        if isinstance(action, argparse._AppendAction):
+            return [word for item in value for word in (flag, str(item))]
+        return [flag, *(str(item) for item in value)]
+    text = str(value)
+    return [f"{flag}={text}"] if text.startswith("-") else [flag, text]
+
+
+def installed_from(distribution: str) -> str | None:
+    """Return where a package came from when that was not the package index (PEP 610)."""
+    try:
+        text = importlib.metadata.distribution(distribution).read_text("direct_url.json")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return None
+    if not text:
+        return None
+    found = json.loads(text)
+    url = str(found["url"])
+    if vcs := found.get("vcs_info"):
+        revision = vcs.get("requested_revision")
+        url = f"{vcs['vcs']}+{url}" + (f"@{revision}" if revision else "")
+    if folder := found.get("subdirectory"):
+        url += f"#subdirectory={folder}"
+    return url
+
+
+def launch(program: str, distribution: str, extra: str = "[mcp]") -> list[str]:
+    """Return the command line that runs the program, from where this copy came from."""
+    package = distribution or program
+    source = installed_from(package)
+    if source is None and not extra and package == program:
+        return ["uvx", program]
+    requirement = package + extra + (f" @ {source}" if source else "")
+    return ["uvx", "--from", requirement, program]
+
+
+def launch_line(program: str, distribution: str, extra: str = "[mcp]") -> str:
     """Return ``launch`` as one line to type."""
-    return " ".join(_quoted(word) for word in launch(program, distribution))
+    return " ".join(
+        word if _PLAIN.fullmatch(word) else f'"{word}"'
+        for word in launch(program, distribution, extra)
+    )
 
 
-def client_config(program: str, distribution: str, args: argparse.Namespace) -> str:
+def client_config(
+    program: str, distribution: str, client: str, tools: str | None, options: Sequence[str]
+) -> str:
     """Return the setup of one MCP client: a command to run, or settings to paste."""
-    client = args.client
     words = [*launch(program, distribution), "mcp", "serve"]
-    words += ["--tools", args.tools or CLIENTS[client]]
-    for name in PASSED_ON:
-        value = getattr(args, name, None)
-        if value:
-            words += ["--" + name.replace("_", "-"), str(value)]
+    words += ["--tools", tools or CLIENTS[client], *options]
     command, *rest = words
-    line = " ".join(_quoted(word) for word in words)
-    if client == "claude-code":
-        return f"claude mcp add --scope user --transport stdio {program} -- {line}\n"
-    if client == "copilot":
-        return f"copilot mcp add {program} -- {line}\n"
+    if client in ("claude-code", "copilot"):
+        line = " ".join(_quoted(word) for word in words)
+        adds = (
+            "claude mcp add --scope user --transport stdio"
+            if client == "claude-code"
+            else ("copilot mcp add")
+        )
+        return f"{adds} {program} -- {line}\n"
     if client == "codex":
         # The first start may download packages, which Codex's 10 seconds do not cover.
         return (
@@ -411,11 +501,15 @@ def client_config(program: str, distribution: str, args: argparse.Namespace) -> 
     return json.dumps(body, indent=2) + "\n"
 
 
+_PLAIN = re.compile(r"[A-Za-z0-9_.:/=@,+-]+")
+
+
 def _quoted(word: str) -> str:
     """Quote a word the way POSIX shells, PowerShell and cmd.exe all read it."""
-    if re.fullmatch(r"[A-Za-z0-9_.:/=@,+-]+", word):
+    if _PLAIN.fullmatch(word):
         return word
-    if set(word) & set('"$`%\\!') and not re.fullmatch(r"[A-Za-z0-9_.:/=@,+ \\-]+", word):
+    # A backslash is itself inside double quotes unless it is doubled or before the quote.
+    if re.search(r'["$`%!\r\n]|\\\\|\\$', word):
         raise CodapactError(f"{word!r} cannot be quoted for every shell; add it by hand")
     return f'"{word}"'
 
@@ -435,5 +529,7 @@ __all__ = [
     "launch",
     "launch_line",
     "offered",
+    "passed_on",
+    "refuse_output_options",
     "tool_names",
 ]
