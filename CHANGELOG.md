@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.24.0](https://github.com/mikejhill/codapact/compare/v0.23.3...v0.24.0) (2026-12-22)
+
+
+### Features
+
+* trust a server's self-signed certificate, or skip validation ([#134](https://github.com/mikejhill/codapact/issues/134)) ([e00a8ed](https://github.com/mikejhill/codapact/commit/e00a8ed2126092aae26ec563ca2ed76bbbbec2f2))
+
 ## [0.23.3](https://github.com/mikejhill/codapact/compare/v0.23.2...v0.23.3) (2026-12-22)
 
 
