@@ -118,8 +118,8 @@ that reject unknown fields keep working.
   `call(operation, args)` encodes and validates arguments, picks the adapter for the
   operation's binding, and decodes the result. `paginate()` follows cursors or offsets.
 - `SafeHttpClient` (default transport): redirects returned, never followed; OS trust store
-  (`truststore`); bounded bodies; DNS pinned against rebinding; private and plaintext
-  addresses only with explicit opt-in.
+  (`truststore`); bounded bodies; DNS pinned against rebinding (every
+  checked address is tried in turn); private and plaintext addresses only with explicit opt-in.
 - `Retry` middleware: idempotent operations only, exponential backoff, honors
   `Retry-After`.
 - Auth: sources (`StaticAuth`, `EnvAuth`, `ChainAuth`, `CommandAuth`, `StoreAuth`) return a
