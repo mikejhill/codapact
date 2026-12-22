@@ -247,7 +247,7 @@ wheels = [
 
 [[package]]
 name = "codapact"
-version = "0.23.2"
+version = "0.23.3"
 source = { editable = "." }
 dependencies = [
     { name = "graphql-core" },
