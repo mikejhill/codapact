@@ -409,15 +409,33 @@ def test_logging_out_or_in_again_reaches_a_running_server(
     assert sent == ["Bearer one", "Bearer one", "Bearer two"]
 
 
+def test_settings_that_do_not_resolve_never_fall_back_to_the_old_ones(
+    petstore: tuple[Path, Any], tmp_path: Path, api_url: str
+) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"base_url": api_url, "allow_private": True}), encoding="utf-8")
+    server = catalog(petstore[1], "--config", str(settings))
+    assert not server.call("pets_get", {"pet_id": 1}).failed
+    settings.write_text('{"base_url": "https://x.example", "timeout": "soon"}', encoding="utf-8")
+    for _ in range(2):
+        assert "timeout must be" in server.call("pets_get", {"pet_id": 1}).text
+
+
+def test_a_key_in_the_base_url_is_not_repeated(petstore: tuple[Path, Any]) -> None:
+    server = catalog(petstore[1], "--base-url", "https://x.example/?api_key=hunter2")
+    assert server.session.command("doctor") == "uvx petstore --base-url URL doctor"
+
+
 def test_error_bodies_and_graphql_messages_are_masked(
     petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     server = catalog(petstore[1])
     handlers = server.tools["pets_get"].leaf.parser._defaults
     for error, shown in (
-        (ApiError("get", 400, None, b'{"access_token":"hunter2"}'), "***"),
+        (ApiError("get", 400, None, b'{"e":{"access_token":"hunter2"}}'), "***"),
+        (ApiError("get", 400, None, b"token=hunter2"), "***"),
         (ApiError("get", 400, None, b"\xff\x00"), "2 bytes of binary data"),
-        (GraphQLResponseError("get", [{"message": "Authorization: Bearer hunter2"}], None), "***"),
+        (GraphQLResponseError("get", [{"message": "access_token=hunter2"}], None), "***"),
     ):
 
         def fail(_client: Any, _args: Any, error: Exception = error) -> Any:

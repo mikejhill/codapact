@@ -89,6 +89,8 @@ LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 """Hosts a saved password may reach over plain HTTP (a local app)."""
 RENEWAL_SCOPE = "renewal_scope"
 """The session record field listing where the saved password was approved for."""
+LOGIN = "login"
+"""Record field: a random id each ``auth login`` gets and its renewals keep."""
 RENEWAL_PAUSED = "renewal_paused"
 """The session record field saying why a saved password stopped being typed."""
 RENEWAL_USERNAME = "renewal_username"
@@ -1109,8 +1111,8 @@ class BrowserSession:
     browser: str | None = None
     ephemeral: bool = False
     """Use a throwaway browser profile (the credential store keeps nothing either)."""
-    _sent: list[Any] | None = field(default=None, repr=False)
-    """The saved cookies the last request was sent with."""
+    _sent: dict[str, Any] | None = field(default=None, repr=False)
+    """The saved record the last request was sent with."""
 
     def saved(self) -> dict[str, Any]:
         """Return the saved session record (empty when there is none)."""
@@ -1135,7 +1137,7 @@ class BrowserSession:
                 f"run {self.login_hint}"
             )
         saved = [c for c in record["cookies"] if isinstance(c, dict)]  # the record checked above
-        self._sent = saved
+        self._sent = record
         jar = cookie_header(saved, request.url)
         existing = request.headers.get("Cookie") or request.headers.get("cookie") or ""
         headers = dict(self.login.headers)
@@ -1155,11 +1157,17 @@ class BrowserSession:
 
         With a saved password, the renewal also types it into trusted sign-in pages.
         Calls whose session ended together renew it once: the others find new cookies.
+        After a logout or another login, the request is not sent again: it could then run
+        under another account.
         """
         del scheme
         with _RENEWING:
-            if self._sent is not None and self.cookies() not in ([], self._sent):
-                return True
+            if self._sent is not None:
+                record = self.saved()
+                if not record or record.get(LOGIN) != self._sent.get(LOGIN):
+                    return False
+                if record["cookies"] != self._sent["cookies"]:
+                    return True
             return self.renew() == "renewed"
 
     def renew(self) -> str:
@@ -1171,6 +1179,7 @@ class BrowserSession:
         password = self.password()
         if self.ephemeral or not (self.directory.exists() or password):
             return "unavailable"
+        login_id = self.saved().get(LOGIN)
         seen: list[str] = []
         outer = self.login.trace
 
@@ -1196,7 +1205,9 @@ class BrowserSession:
             return f"failed: {reason}"
         if cookies == self.cookies():
             return "unchanged"
-        self.save(cookies)
+        if self.saved().get(LOGIN) != login_id:
+            return "failed: the login was replaced or removed meanwhile"
+        self.save(cookies, login_id=login_id)
         return "renewed"
 
     def _pause_password(self, reason: str) -> None:
@@ -1294,10 +1305,10 @@ class BrowserSession:
                 f"sign-in did not finish within {int(INTERACTIVE_TIMEOUT)} seconds "
                 f"(waiting for {', '.join(self.login.cookies)} on {self.login.domain})"
             )
-        self.save(cookies)
+        self.save(cookies, login_id=secrets.token_hex(8))
         return cookies
 
-    def save(self, cookies: list[Cookie]) -> None:
+    def save(self, cookies: list[Cookie], *, login_id: str | None = None) -> None:
         """Store the session cookies with the origin they were issued for.
 
         A password saved for renewal (for this site) is kept.
@@ -1308,6 +1319,8 @@ class BrowserSession:
             "cookies": [dict(c) for c in cookies],
             "saved_at": int(time.time()),
         }
+        if login_id:
+            record[LOGIN] = login_id
         previous = self.saved()
         # paused or not, only auth login replaces or forgets it; in person mode it goes
         if self._owns(previous) and not self.login.person_types_password:

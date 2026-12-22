@@ -498,9 +498,11 @@ def client_config(
         return f"{adds} {program} -- {line}\n"
     if client == "codex":
         # The first start may download packages, which Codex's 10 seconds do not cover.
+        # Unescaped, because JSON's escapes for characters such as emoji are not valid TOML.
+        found = json.dumps(rest, ensure_ascii=False)
         return (
             f"# ~/.codex/config.toml\n[mcp_servers.{program}]\ncommand = {json.dumps(command)}\n"
-            f"args = {json.dumps(rest)}\nstartup_timeout_sec = 60\n"
+            f"args = {found}\nstartup_timeout_sec = 60\n"
         )
     server: dict[str, Any] = {"command": command, "args": rest}
     if client == "vscode":

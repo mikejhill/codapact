@@ -88,7 +88,7 @@ def test_shell_setups_quote_for_every_shell() -> None:
     )
     path = "C:\\work\\a (1)\\Zoë.json"
     assert f'--config "{path}"' in config("copilot", "--config", path)
-    for word in ('a"b', "50%", "\\\\server\\share", "C:\\dir name\\"):
+    for word in ('a"b', "50%", "\\\\server\\share", "C:\\dir name\\", "\U0001f436`"):
         with pytest.raises(CodapactError, match="by hand"):
             config("claude-code", "--config", word)
         assert tomllib.loads(config("codex", word))["mcp_servers"]["acme"]["args"][-1] == word

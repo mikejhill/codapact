@@ -172,20 +172,15 @@ _HIDDEN_KEYS = (
 )
 SECRET_NAMES = re.compile(rf"{_HIDDEN_KEYS}|cookie", re.IGNORECASE)
 _PAIRS = re.compile(
-    r"([A-Za-z][\w.-]*)(\"?[ \t]*[:=][ \t]*)"
+    rf"(?<![\w.-])((?=[\w.-]*(?:{_HIDDEN_KEYS}|cookie))[\w.-]+)(\"?[ \t]*[:=][ \t]*)"
     r"(\"[^\"]*\"|(?:(?:bearer|basic|digest|token)[ \t]+)?[^\s,;&}]+)",
     re.IGNORECASE,
 )
 
 
-def _hide_pair(match: re.Match[str]) -> str:
-    key, separator, _ = match.groups()
-    return f"{key}{separator}***" if SECRET_NAMES.search(key) else match.group(0)
-
-
 def mask_pairs(text: str) -> str:
     """Mask the values of credential-looking ``name=value`` and ``name: value`` pairs."""
-    return _PAIRS.sub(_hide_pair, text)
+    return _PAIRS.sub(r"\1\2***", text)
 
 
 __all__ = [

@@ -709,7 +709,9 @@ def _json_object(response: HttpResponse, url: str) -> dict[str, Any]:
 def _oauth_error(data: Mapping[str, Any], status: int) -> str:
     code = data.get("error") or f"HTTP {status}"
     detail = data.get("error_description")
-    return mask_pairs(f"token request failed: {code}" + (f" ({detail})" if detail else ""))
+    text = f"token request failed: {code}" + (f" ({detail})" if detail else "")
+    # Not every "token WORD": "refresh token expired" is the reason itself.
+    return re.sub(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{6,}", r"\1 ***", mask_pairs(text))
 
 
 # ---------------------------------------------------------------- grants
@@ -1045,7 +1047,17 @@ class OAuth2:
             return None
         if fresh.refresh_token is None:
             fresh = replace(fresh, refresh_token=token.refresh_token)
+        if self._replaced(token):
+            self._token = fresh  # serves this call; the saved login stays as it is now
+            return fresh
         return self._save(fresh)
+
+    def _replaced(self, token: Token) -> bool:
+        """Whether the saved login ``token`` came from was removed or replaced since."""
+        saved = self._load()
+        if saved is None:
+            return self.store is not None
+        return saved.refresh_token != token.refresh_token
 
     def _load(self) -> Token | None:
         data = self.store.load(self.key) if self.store is not None else None

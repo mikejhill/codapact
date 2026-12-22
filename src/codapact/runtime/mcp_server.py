@@ -130,6 +130,7 @@ class Session:
         with self._lock:
             state = self.runtime._login_state(self.args, api)
             if self._shared is None or state != self._state:
+                self._shared = None  # stays so when the new settings do not resolve
                 self._state = state
                 options = self.runtime._shared_options(self.args, self.err)
                 options["auth"] = OneAtATime(options["auth"])
@@ -223,6 +224,8 @@ class Session:
         options: list[str] = []
         for name in ("config", "profile", "base_url"):  # which login the server uses
             value = getattr(self.args, name, None)
+            if name == "base_url" and value and set(value) & set("?@"):
+                value = "URL"  # it may hold a key or password, which nobody else should see
             if value:
                 value = os.path.abspath(value) if name == "config" else str(value)
                 options += ["--" + name.replace("_", "-"), value]
@@ -269,6 +272,8 @@ def _error_body(details: Any) -> str:
             details = details.decode("utf-8")
         except UnicodeDecodeError:
             return f"(the error body is {len(details)} bytes of binary data)"
+        with contextlib.suppress(ValueError):
+            details = json.loads(details)
     if isinstance(details, str):
         return str(redact_secrets(details))
     return _json(redact_secrets(details))
