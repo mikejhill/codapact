@@ -14,12 +14,17 @@ LOCK_TIMEOUT = 10.0
 
 
 @contextlib.contextmanager
-def locked(path: Path) -> Generator[None]:
-    """Hold an exclusive lock on ``path`` (created if missing) across processes."""
+def locked(path: Path, *, required: bool = False) -> Generator[None]:
+    """Hold an exclusive lock on ``path`` (created if missing) across processes.
+
+    A lock file that cannot be opened is ignored unless the lock is ``required``.
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         handle = path.open("a+b")
     except OSError:
+        if required:
+            raise
         yield  # an unwritable lock directory never blocks reading or saving
         return
     with handle:

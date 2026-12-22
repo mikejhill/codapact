@@ -317,15 +317,16 @@ class CliParser(argparse.ArgumentParser):
 
     @override
     def _get_option_tuples(self, option_string: str) -> list[tuple[Any, ...]]:
-        """Match abbreviated options, but never a ``--clear-NAME`` flag.
+        """Match abbreviated options, but never a ``--clear-NAME`` flag or guarded switch.
 
-        A prefix of a clear flag could clear a field the user did not name, so clear
-        flags only match when written in full (an exact match never comes here).
+        A prefix could clear a field, or give up a protection, the user did not name. These
+        only match when written in full (an exact match never comes here).
         """
         return [
             found
             for found in super()._get_option_tuples(option_string)
             if not (isinstance(found[0], argparse._StoreConstAction) and found[0].const is NULL)
+            and not set(GUARDED_SWITCHES) & set(found[0].option_strings)
         ]
 
     @override
@@ -909,22 +910,19 @@ class CliRuntime:
     def _change_trust(args: argparse.Namespace, known: KnownServers) -> dict[str, Any]:
         """Run ``trust add`` or ``trust remove`` and say what changed."""
         server = parse_origin(args.server)
-        before = known.accepted(server)
         result: dict[str, Any] = {"server": server}
         dry_run = bool(getattr(args, "dry_run", False))
         if args.trust_action == "add":
             sha256 = parse_fingerprint(args.fingerprint)
+            before = known.accepted(server) if dry_run else known.add(server, sha256)
             result["fingerprint"] = show_fingerprint(sha256)
             if before is not None and before != sha256:
                 result["replaced"] = show_fingerprint(before)
-            if not dry_run:
-                known.add(server, sha256)
         else:
+            before = known.accepted(server) if dry_run else known.remove(server)
             if before is None:
                 raise CodapactError(f"no certificate is accepted for {server}")
             result["removed"] = show_fingerprint(before)
-            if not dry_run:
-                known.remove(server)
         if dry_run:
             result["dry_run"] = True
         return result
@@ -1056,8 +1054,14 @@ class CliRuntime:
             return file_settings[key], "settings file"
         return None, "default"
 
-    def resolve(self, args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
-        """Resolve client options and where each came from: flag, env, file, default."""
+    def resolve(
+        self, args: argparse.Namespace, err: TextIO | None = None
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Resolve client options and where each came from: flag, env, file, default.
+
+        With ``err``, skipped certificate validation is announced there, before an auth
+        plugin can send anything.
+        """
         file_settings = self._file_settings(getattr(args, "config", None))
         options: dict[str, Any] = {}
         sources: dict[str, str] = {}
@@ -1086,6 +1090,8 @@ class CliRuntime:
         insecure, sources["insecure"] = self._setting(args, file_settings, "insecure")
         if insecure is not None and _on_off(insecure, "insecure", sources["insecure"]):
             options["insecure"] = True
+            if err is not None:
+                self._warn_insecure(args, err)
         options["trust"] = self.known_servers(
             # Accepting saves the certificate, which read-only mode rules out.
             ask=None if self._switch(args, "read_only") else self._certificate_prompt()
@@ -1129,7 +1135,7 @@ class CliRuntime:
 
     def _certificate_prompt(self) -> Callable[[UntrustedCertificateError], bool] | None:
         """Return the question that accepts a certificate, or ``None`` if nobody can answer."""
-        if not _interactive() or _error_format.get() == "json":  # a JSON error stays parseable
+        if not _console() or _error_format.get() == "json":  # a JSON error stays parseable
             return None
         return self._ask_certificate
 
@@ -1159,7 +1165,7 @@ class CliRuntime:
         )
         sys.stderr.write(f"{text}\nTrust this certificate? [y/N] ")
         sys.stderr.flush()
-        # The null device on Windows claims to be a terminal: end of input is No.
+        # End of input is No.
         return sys.stdin.readline().strip().lower() in {"y", "yes"}
 
     def _certificate_hint(self, args: argparse.Namespace, error: UntrustedCertificateError) -> str:
@@ -1193,10 +1199,11 @@ class CliRuntime:
             self.program, "certificate", str(error), EXIT_TRANSPORT, err, hint=hint, details=details
         )
 
-    def _warn_insecure(self, options: Mapping[str, Any], err: TextIO) -> None:
+    def _warn_insecure(self, args: argparse.Namespace, err: TextIO) -> None:
         """Say once per run that certificates are not validated."""
-        if not options.get("insecure"):
+        if getattr(args, "insecure_announced", False):
             return
+        args.insecure_announced = True
         message = "certificate validation is off: anyone on the network path can pose as the server"
         if _error_format.get() == "json":
             body = {"type": "certificate", "message": message}
@@ -1418,9 +1425,9 @@ class CliRuntime:
             args, extras = parser.parse_known_args(words)
             command = selected(parser, args)
             if extras:
+                _name_guarded_switches(parser, words)
                 # Report leftovers against the command they were given to, not the root.
                 command.error(f"unrecognized arguments: {' '.join(extras)}")
-            _no_abbreviated_switches(parser, words)
             return args
         finally:
             _error_format.reset(mode)
@@ -1733,8 +1740,7 @@ class CliRuntime:
                 # Resolved once: the login probe reuses the credential chain doctor inspected,
                 # so a password-manager command runs (and prompts) only once.
                 if not resolved:
-                    resolved.append(self.resolve(args))
-                    self._warn_insecure(resolved[0][0], err)
+                    resolved.append(self.resolve(args, err))
                 return resolved[0]
 
             doctor = cli_tools.Doctor(
@@ -1776,8 +1782,7 @@ class CliRuntime:
             _error_format.reset(token)
 
     def _auth(self, args: argparse.Namespace, api: Api, fmt: str, out: TextIO, err: TextIO) -> int:
-        options, sources = self.resolve(args)
-        self._warn_insecure(options, err)
+        options, sources = self.resolve(args, err)
         chain = options["auth"]
         file_settings = self._file_settings(getattr(args, "config", None))
         profile, _ = self.profile(args, file_settings)
@@ -1998,7 +2003,7 @@ class CliRuntime:
     def _client_options(
         self, args: argparse.Namespace, err: TextIO, resolved: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        options = dict(resolved) if resolved is not None else self.resolve(args)[0]
+        options = dict(resolved) if resolved is not None else self.resolve(args, err)[0]
         # The CLI builds the transport so the response cap also applies to clients
         # generated before ``max_response_bytes`` existed.
         options["transport"] = SafeHttpClient(
@@ -2008,8 +2013,6 @@ class CliRuntime:
             insecure=bool(options.get("insecure")),
             trust=options.pop("trust", None),
         )
-        if not getattr(args, "dry_run", False):
-            self._warn_insecure(options, err)
         options.pop("insecure", None)  # clients generated before it existed do not take it
         if getattr(args, "dry_run", False):
             options["transport"] = DryRunTransport()
@@ -2320,6 +2323,17 @@ def _interactive() -> bool:
         return False
 
 
+def _console() -> bool:
+    """Whether a person sees stderr and answers on stdin.
+
+    Stricter than ``_interactive``: on Windows the null device claims to be a terminal, and
+    a hidden question must not take its answer from whatever was typed ahead.
+    """
+    return _interactive() and (
+        sys.platform != "win32" or (_windows_console(sys.stdin) and _windows_console(sys.stderr))
+    )
+
+
 def _global_options(parser: argparse.ArgumentParser) -> list[dict[str, Any]]:
     found = []
     for action in parser._actions:
@@ -2566,8 +2580,8 @@ GUARDED_SWITCHES = ("--allow-private", "--insecure")
 would otherwise turn on ``--allow-private``. Both give up a protection."""
 
 
-def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[str]) -> None:
-    """Refuse an abbreviated guarded switch on the parser that reads it (root or command)."""
+def _name_guarded_switches(parser: argparse.ArgumentParser, words: Sequence[str]) -> None:
+    """Explain an unknown option that abbreviates a guarded switch, which never matches."""
     here = parser
     skip = False
     for word in words:

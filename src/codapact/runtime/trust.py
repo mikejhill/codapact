@@ -16,7 +16,7 @@ import contextlib
 import json
 import os
 import tempfile
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +25,7 @@ from typing import Any
 from codapact.core.certificates import UntrustedCertificateError, origin, parse_fingerprint
 from codapact.core.errors import ConfigError
 from codapact.core.net import validate_url
+from codapact.runtime.errors import AuthError
 from codapact.runtime.locking import locked
 
 
@@ -75,6 +76,16 @@ def _accepted_today(sha256: str) -> KnownServer:
     return KnownServer(sha256, datetime.now(UTC).date().isoformat())
 
 
+def _without_repeats[T](pairs: Iterable[tuple[str, T]]) -> dict[str, T]:
+    """Build a dict, refusing a repeated key: which of its values counts is unclear."""
+    found: dict[str, T] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"{key!r} appears twice")
+        found[key] = value
+    return found
+
+
 @dataclass(slots=True)
 class KnownServers:
     """The certificates accepted for one program, kept in a small JSON file."""
@@ -95,13 +106,15 @@ class KnownServers:
         if self.path is None:
             return dict(self._memory)
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            return {
-                str(name): KnownServer(
-                    parse_fingerprint(entry["sha256"]), str(entry.get("accepted", ""))
+            text = self.path.read_text(encoding="utf-8")
+            data = json.loads(text, object_pairs_hook=_without_repeats)
+            return _without_repeats(
+                (
+                    parse_origin(name),  # a person may have written it another way
+                    KnownServer(parse_fingerprint(entry["sha256"]), str(entry.get("accepted", ""))),
                 )
                 for name, entry in data["servers"].items()
-            }
+            )
         except FileNotFoundError:
             return {}
         except OSError as error:
@@ -132,15 +145,18 @@ class KnownServers:
             servers.setdefault(problem.origin, _accepted_today(problem.fingerprint))
         return True
 
-    def add(self, origin: str, sha256: str) -> None:
-        """Trust ``sha256`` for ``origin``, replacing the certificate accepted before."""
+    def add(self, origin: str, sha256: str) -> str | None:
+        """Trust ``sha256`` for ``origin``; return the fingerprint it replaces, if any."""
         with self._changing() as servers:
+            before = servers.get(origin)
             servers[origin] = _accepted_today(sha256)
+        return before.sha256 if before else None
 
-    def remove(self, origin: str) -> bool:
-        """Forget ``origin``; return whether it was known."""
+    def remove(self, origin: str) -> str | None:
+        """Forget ``origin``; return the fingerprint that was accepted, if any."""
         with self._changing() as servers:
-            return servers.pop(origin, None) is not None
+            before = servers.pop(origin, None)
+        return before.sha256 if before else None
 
     @contextlib.contextmanager
     def _changing(self) -> Generator[dict[str, KnownServer]]:
@@ -150,12 +166,14 @@ class KnownServers:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with locked(self.path.with_name(self.path.name + ".lock")):
+            with locked(self.path.with_name(self.path.name + ".lock"), required=True):
                 servers = self.all()
                 yield servers
                 self._write(self.path, servers)
         except OSError as error:
             raise ConfigError(f"cannot write {self.path}: {error.strerror}") from None
+        except AuthError as error:  # the lock is taken: this is not about a login
+            raise ConfigError(str(error)) from None
 
     @staticmethod
     def _write(path: Path, servers: Mapping[str, KnownServer]) -> None:

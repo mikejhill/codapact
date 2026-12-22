@@ -29,6 +29,7 @@ from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient
 from codapact.model.api import Api
 from codapact.runtime import Retry, RuntimeClient
 from codapact.runtime.cli import CliRuntime
+from codapact.runtime.errors import AuthError
 from codapact.runtime.trust import KnownServers, PinnedServers, parse_origin
 from tests.support import json_response, openapi, serve
 
@@ -377,7 +378,7 @@ def test_accepted_servers_survive_and_can_be_replaced(tmp_path: Path) -> None:
     again = KnownServers(path)
     assert again.accepted("a:443") == "3" * 64 and list(again.all()) == ["a:443", "b:443"]
     removed = [again.remove("a:443"), again.remove("a:443")]
-    assert removed == [True, False]
+    assert removed == ["3" * 64, None]
     assert list(known.all()) == ["b:443"]
     assert [p.name for p in path.parent.iterdir() if p.suffix != ".lock"] == [path.name]
 
@@ -398,6 +399,40 @@ def test_a_damaged_list_is_an_error_and_stays_as_it_is(tmp_path: Path, text: str
     with pytest.raises(ConfigError, match="is damaged"):
         KnownServers(path).add("a:443", "1" * 64)
     assert path.read_text() == text
+
+
+def test_a_hand_written_list_is_read_unless_it_contradicts_itself(tmp_path: Path) -> None:
+    path = tmp_path / "known_servers.json"
+    one, two = '{"sha256": "' + "1" * 64 + '"}', '{"sha256": "' + "2" * 64 + '"}'
+    path.write_text(f'{{"servers": {{"NAS.lan": {one}}}}}')
+    assert KnownServers(path).accepted("nas.lan:443") == "1" * 64
+    for text in (
+        f'{{"servers": {{"a:443": {one}}}, "servers": {{}}}}',
+        f'{{"servers": {{"a:443": {one}, "a:443": {two}}}}}',
+        f'{{"servers": {{"a:443": {one}, "A": {two}}}}}',
+    ):
+        path.write_text(text)
+        with pytest.raises(ConfigError, match="is damaged"):
+            KnownServers(path).accepted("a:443")
+
+
+def test_the_list_changes_only_under_its_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "known_servers.json"
+    lock = tmp_path / "known_servers.json.lock"
+    lock.mkdir()  # cannot be opened
+    with pytest.raises(ConfigError, match="cannot write"):
+        KnownServers(path).add("a:443", "1" * 64)
+    lock.rmdir()
+
+    def busy(*_: object, **__: object) -> None:
+        raise AuthError("locked by another command")
+
+    monkeypatch.setattr("codapact.runtime.trust.locked", busy)
+    with pytest.raises(ConfigError, match="locked by another command"):
+        KnownServers(path).add("a:443", "1" * 64)
+    assert not path.exists()
 
 
 def test_unreadable_and_unwritable_lists_are_reported(
@@ -438,6 +473,7 @@ class Cli:
             "ACME_CREDENTIAL_STORE": "file",
         }
         self.prompts = ""
+        self.console = True
 
     def __call__(
         self,
@@ -456,6 +492,7 @@ class Cli:
             commands = root.add_subparsers(dest="command", metavar="COMMAND", required=True)
             me = commands.add_parser("trust" if taken else "me")
             runtime.add_global_options(me, hidden=True)
+            me.add_argument("--color", nargs="?")
             me.set_defaults(
                 handler=lambda client, _: client.call("get_me", {}), meta={"read_only": True}
             )
@@ -472,6 +509,7 @@ class Cli:
             terminal = Terminal()
             patch.setattr(sys, "stdin", io.StringIO() if answers is None else Terminal(answers))
             patch.setattr(sys, "stderr", terminal)
+            patch.setattr("codapact.runtime.cli._windows_console", lambda _: self.console)
             code = runtime.main(parser, make, lambda: self.api, argv, stdout=out, stderr=err)
             self.prompts = terminal.getvalue()
         return code, out.getvalue(), err.getvalue()
@@ -624,7 +662,7 @@ def test_insecure_warns_on_every_run_and_stores_nothing(
     assert cli.prompts == "" and not cli.known.exists()
     code, _, err = cli(*argv, "--error-format", "json", env=env)
     assert code == 0 and json.loads(err)["warning"]["type"] == "certificate"
-    assert cli(*argv, "--dry-run", env=env)[2] == ""
+    assert cli(*argv, "--dry-run", env=env)[2].count("validation is off") == 1
 
 
 def test_insecure_is_never_on_by_accident(cli: Cli) -> None:
@@ -632,8 +670,31 @@ def test_insecure_is_never_on_by_accident(cli: Cli) -> None:
     assert code == 2 and "insecure (env ACME_INSECURE) must be true or false" in err
     for off in ("0", "false", ""):
         assert cli("me", env={"ACME_INSECURE": off})[0] == 4
-    with pytest.raises(SystemExit):
-        cli("me", "--insec")
+    for argv in (["me", "--insec"], ["--insec", "me"], ["me", "--color", "--insec"]):
+        with pytest.raises(SystemExit):
+            cli(*argv)
+
+
+def test_an_unseen_question_is_not_asked(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("codapact.runtime.cli.sys.platform", "win32")
+    cli.console = False  # the null device on Windows, which claims to be a terminal
+    assert cli("me", answers="y\n")[0] == 4
+    assert cli.prompts == "" and not cli.known.exists()
+
+
+def test_the_insecure_warning_precedes_an_auth_plugin(
+    cli: Cli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = io.StringIO()
+
+    def fail(*_: object, **__: object) -> None:
+        assert "validation is off" in seen.getvalue()
+        raise ConfigError("the plugin failed")
+
+    monkeypatch.setattr("codapact.runtime.cli.build_cli_auth", fail)
+    runtime = CliRuntime("acme", "ACME", {**cli.env, "ACME_INSECURE": "1"}, model=lambda: cli.api)
+    with pytest.raises(ConfigError, match="the plugin failed"):
+        runtime.resolve(argparse.Namespace(), seen)
 
 
 def test_doctor_reports_certificates(cli: Cli, site: Site) -> None:
@@ -681,3 +742,9 @@ def test_resolved_settings_still_configure_a_client(cli: Cli) -> None:
     options = runtime.settings(argparse.Namespace())
     options["max_response_bytes"] = 1000
     assert RuntimeClient(cli.api, **options).call("get_me", {}) == {"name": "me"}
+
+
+def test_a_dry_run_without_credentials_warns_once(tmp_path: Path) -> None:
+    cli = Cli(me_api("https://api.example", "https://sso.example/token"), tmp_path)
+    code, _, err = cli("me", "--dry-run", "--insecure")
+    assert code == 0 and err.count("validation is off") == 1
