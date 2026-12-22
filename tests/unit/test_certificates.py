@@ -41,6 +41,7 @@ class Site:
     def __init__(self) -> None:
         self.requests: list[HttpRequest] = []
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.renew()
         self.url = ""
 
@@ -359,7 +360,8 @@ def test_accepted_servers_survive_and_can_be_replaced(tmp_path: Path) -> None:
     known.add("a:443", "3" * 64)
     again = KnownServers(path)
     assert again.accepted("a:443") == "3" * 64 and list(again.all()) == ["a:443", "b:443"]
-    assert again.remove("a:443") and not again.remove("a:443")
+    removed = [again.remove("a:443"), again.remove("a:443")]
+    assert removed == [True, False]
     assert list(known.all()) == ["b:443"]
     assert [p.name for p in path.parent.iterdir() if p.suffix != ".lock"] == [path.name]
 
