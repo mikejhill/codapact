@@ -102,6 +102,8 @@ credentials; HTTPS traffic is tunnelled with `CONNECT`. Certificates are verifie
 the operating system's trust store (Windows certificate store, macOS keychain, the system
 bundle on Linux), so TLS-inspecting corporate proxies whose root certificate is installed
 there work without extra settings; `SSL_CERT_FILE` names a PEM bundle to use instead.
+Generated clients can also trust one self-signed certificate, or skip validation; see
+[Servers with a self-signed certificate](#servers-with-a-self-signed-certificate).
 Redirects are never followed: a generated client reports a 3xx as an error that names
 its `Location`.
 
@@ -346,6 +348,7 @@ Precedence: flag, then environment, then settings file.
 | Base URL | `--base-url` | `<PREFIX>_BASE_URL` | `base_url` |
 | Timeout | `--timeout` | `<PREFIX>_TIMEOUT` | `timeout` |
 | Private network | `--allow-private` | `<PREFIX>_ALLOW_PRIVATE` | `allow_private` |
+| Skip certificate validation | `--insecure` | `<PREFIX>_INSECURE=1` | `insecure: true`; see [below](#servers-with-a-self-signed-certificate) |
 | Response validation | `--response-validation strict\|warn\|off` | `<PREFIX>_RESPONSE_VALIDATION` | `response_validation` |
 | Response size limit | none | `<PREFIX>_MAX_RESPONSE_BYTES` | `max_response_bytes` (default 100 MB) |
 | Output format | `-o`/`--output json\|jsonl\|yaml\|table\|raw` | `<PREFIX>_OUTPUT` | `output` |
@@ -365,7 +368,7 @@ the credential variables for the contract's auth schemes.
 Global options work before or after the command: `--base-url`, `--timeout`, `--profile`, `--config`,
 `-o/--output`, `--query PATH` (`data.items[].name`, `data.items[0]`; with `--all` the
 result is the item list, so `[].name`; a path that matches nothing fails with exit 2 and lists the keys that exist), `--dry-run`, `-v/--verbose`, `--error-format`,
-`--allow-private`, and `--response-validation`. Command help lists them in one line;
+`--allow-private`, `--insecure`, and `--response-validation`. Command help lists them in one line;
 `<program> --help` describes each.
 `table` renders a list of objects, unwrapping single-list envelopes such as `{"data": {"items": [...]}}`.
 JSON is indented on a terminal and compact (no whitespace) when stdout is a pipe or file,
@@ -404,8 +407,9 @@ exists. Set `cli.env_prefix` too if the environment variables should keep their 
 
 | Credentials | `<program> auth login\|logout\|status\|token\|profiles\|use`; see [Authentication](#authentication) |
 | Agent skill | `<program> skill show\|install --dir DIR` when `cli.skill` is set; see [Agent skill](#agent-skill) |
+| Certificates | `<program> trust list\|add\|remove`; see [Servers with a self-signed certificate](#servers-with-a-self-signed-certificate) |
 
-`describe`, `doctor`, `completion`, `skill`, and `auth` are skipped when the API has a top-level command
+`describe`, `doctor`, `completion`, `skill`, `trust`, and `auth` are skipped when the API has a top-level command
 of the same name.
 
 API parameters keep their own names even when a global option has the same name. On a
@@ -435,16 +439,17 @@ command built from its own `describe` entry.
 Read-only mode refuses every command without the `read_only` trait (exit `2`, before any
 request); `--dry-run` still shows what it would send. Use it to keep an agent from changing
 data: personas only hide commands, they do not block them. It also refuses the local commands
-that change saved state (`auth login`, `logout`, `renew`, `use` and `skill install`); `auth
-status`, `auth profiles` and `skill show` keep working. Values are `1`/`true`/`yes`/`on`
+that change saved state (`auth login`, `logout`, `renew`, `use`, `trust add`, `trust remove`
+and `skill install`); `auth status`, `auth profiles`, `trust list` and `skill show` keep working. Values are `1`/`true`/`yes`/`on`
 or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "off". An auth
-scheme whose variable would be `<PREFIX>_READ_ONLY` or `<PREFIX>_SLIM` is a generation error.
+scheme whose variable would be `<PREFIX>_READ_ONLY`, `<PREFIX>_INSECURE` or `<PREFIX>_SLIM` is a generation error.
 
 `--slim` drops the keys listed in `cli.slim` from objects at any depth of the result (before
 `--query` and `--pick`), for APIs whose responses repeat links, avatars, and icons.
 
 `--allow-private` must be written in full: argparse would otherwise read `--all` before the
 command name, or on a command without paging, as `--allow-private`. Both are usage errors.
+`--insecure` must be written in full too.
 
 Commands for HTTP `DELETE` operations, or operations named `delete_*`/`remove_*`/`destroy_*`/`purge_*`,
 ask for confirmation on a terminal and require `--yes` otherwise.
@@ -462,6 +467,57 @@ response checks. Generated libraries default to `strict` and raise
 Exit codes: `0` success, `1` API error or contract break, `2` usage or validation, `3` auth
 (missing credentials or HTTP 401/403), `4` transport, `130` interrupted. Root help and
 `describe` list them.
+
+### Servers with a self-signed certificate
+
+When the operating system does not trust a server's certificate, a command on a terminal
+shows the certificate's SHA-256 fingerprint and asks whether to trust it. The default answer
+is No. After a yes, that program trusts exactly that certificate for that server (host and
+port) and does not ask again. Each server is accepted separately, sign-in and token servers
+included. Nothing is sent to a server before its certificate passes.
+
+Compare the fingerprint with the server's own, on the server itself:
+
+```sh
+openssl x509 -in cert.pem -noout -fingerprint -sha256
+```
+
+| Situation | What happens |
+| --- | --- |
+| No terminal, `--error-format json`, or read-only mode | Exit `4`; the error shows the fingerprint and the command that accepts it. `--yes` does not accept a certificate |
+| The certificate differs from the accepted one | Exit `4` with both fingerprints; accept the new one with `trust add` |
+| The server gets a certificate the system trusts | It works without a question; normal validation always comes first |
+
+| Command | Effect |
+| --- | --- |
+| `trust list` | Accepted servers, fingerprints and dates |
+| `trust add HOST[:PORT] FINGERPRINT` | Accept a certificate without a question, for scripts; replaces the one accepted before. The port defaults to 443 |
+| `trust remove HOST[:PORT]` | Forget a server |
+
+Accepted certificates are in `$XDG_CONFIG_HOME/<program>/known_servers.json`, never in the
+operating system's store, and no other program uses them. With
+`<PREFIX>_CREDENTIAL_STORE=memory` they last for one run.
+
+`--insecure` skips validation altogether, for local and high-trust networks: anyone on the
+network path can then pose as the server and read the credentials sent to it. Every run
+prints a warning, `doctor` shows it, and nothing is saved. It does not replace
+`--allow-private`: a self-signed server on a private address needs that option in any case.
+
+Generated Python libraries never ask and never read `known_servers.json`. Name the
+certificate, or skip validation:
+
+```python
+Client(server_fingerprints={"nas.lan:8443": "AA:BB:..."})
+Client(insecure=True)
+```
+
+Like `allow_private`, these configure the default transport, not a `transport` you pass, nor
+the one an `OAuth2` object uses for its token server: give that one
+`http=SafeHttpClient(insecure=True)`, or `trust=PinnedServers({...})`.
+
+Neither setting reaches a browser sign-in, where the browser validates certificates itself,
+or generated TypeScript clients, which use the platform's `fetch` (in Node, set
+`NODE_EXTRA_CA_CERTS`).
 
 ### Agent skill
 

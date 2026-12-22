@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -170,8 +171,8 @@ class Library:
 
 
 @contextmanager
-def serve(handler: Handler) -> Generator[str]:
-    """Serve a handler over real HTTP on loopback; yield the base URL."""
+def serve(handler: Handler, tls: ssl.SSLContext | None = None) -> Generator[str]:
+    """Serve a handler over real HTTP(S) on loopback; yield the base URL."""
 
     class RequestHandler(BaseHTTPRequestHandler):
         def _dispatch(self) -> None:
@@ -197,11 +198,20 @@ def serve(handler: Handler) -> Generator[str]:
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), RequestHandler)
+    class Server(ThreadingHTTPServer):
+        @override
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            """A TLS client may hang up once it has seen the certificate."""
+            if tls is None:
+                super().handle_error(request, client_address)
+
+    server = Server(("127.0.0.1", 0), RequestHandler)
+    if tls is not None:  # a refused handshake is an OSError, which the server skips
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_address[1]}"
+        yield f"{'https' if tls else 'http'}://127.0.0.1:{server.server_address[1]}"
     finally:
         server.shutdown()
         server.server_close()

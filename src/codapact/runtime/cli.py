@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 import textwrap
 import time
@@ -31,6 +32,11 @@ from urllib.parse import quote, quote_plus
 import yaml
 
 from codapact import __version__
+from codapact.core.certificates import (
+    UntrustedCertificateError,
+    parse_fingerprint,
+    show_fingerprint,
+)
 from codapact.core.errors import (
     CodapactError,
     ConfigError,
@@ -65,6 +71,7 @@ from codapact.runtime.extensions import extension_method, load_extension
 from codapact.runtime.middleware import Retry
 from codapact.runtime.oauth import TokenStore, default_store
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
+from codapact.runtime.trust import KnownServers, parse_origin
 
 EXIT_OK = 0
 EXIT_API = 1
@@ -89,9 +96,11 @@ MUTATING_BUILTINS = frozenset(
         ("auth", "renew"),
         ("auth", "use"),
         ("skill", "install"),
+        ("trust", "add"),
+        ("trust", "remove"),
     }
 )
-"""Built-ins refused in read-only mode: they change saved logins or write files."""
+"""Built-ins refused in read-only mode: they change saved logins or trust, or write files."""
 ERROR_FORMATS = ("text", "json")
 VALIDATION_MODES = ("strict", "warn", "off")
 BUILTINS = ("describe", "doctor", "completion", "auth")
@@ -102,6 +111,7 @@ SETTINGS_KEYS = frozenset(
         "base_url",
         "timeout",
         "allow_private",
+        "insecure",
         "max_response_bytes",
         "response_validation",
         "output",
@@ -533,6 +543,7 @@ class CliRuntime:
                 "BASE_URL",
                 "TIMEOUT",
                 "ALLOW_PRIVATE",
+                "INSECURE",
                 "RESPONSE_VALIDATION",
                 "OUTPUT",
                 "ERROR_FORMAT",
@@ -672,6 +683,15 @@ class CliRuntime:
             help=text(f"allow plain HTTP and private hosts (env {e}_ALLOW_PRIVATE)"),
         )
         option(
+            "--insecure",
+            action="store_true",
+            default=keep,
+            help=text(
+                "skip certificate validation, so anyone on the network path can pose as the "
+                f"server (env {e}_INSECURE)"
+            ),
+        )
+        option(
             "--response-validation",
             choices=VALIDATION_MODES,
             default=keep,
@@ -689,7 +709,7 @@ class CliRuntime:
             "--dry-run, -v/--verbose, "
             "--error-format {text,json}, --base-url URL, --timeout SECONDS, --profile NAME, "
             "--config FILE, "
-            "--allow-private, --response-validation {strict,warn,off}"
+            "--allow-private, --insecure, --response-validation {strict,warn,off}"
         )
         body = textwrap.fill(
             options,
@@ -767,6 +787,8 @@ class CliRuntime:
             )
             sub.add_argument("shell", choices=cli_tools.SHELLS)
             sub.set_defaults(builtin="completion")
+        if "trust" not in taken:
+            self._add_trust_commands(commands)
         if self.skill and "skill" not in taken:
             self._add_skill_commands(commands)
         if self.personas and "personas" not in taken:
@@ -821,6 +843,90 @@ class CliRuntime:
         for sub in (show, install):
             self.add_global_options(sub, hidden=True)
         install.set_defaults(builtin="skill")
+
+    def _add_trust_commands(self, commands: argparse._SubParsersAction[Any]) -> None:
+        p = self.program
+        group = commands.add_parser(
+            "trust",
+            help="list, add or remove servers whose certificate you accepted",
+            description="Servers whose certificate this CLI trusts by its fingerprint although "
+            "the operating system does not, such as a self-signed one. On a terminal, a "
+            "command that meets such a server offers to accept it.",
+        )
+        actions = group.add_subparsers(dest="trust_action", metavar="ACTION", required=True)
+        found = actions.add_parser(
+            "list",
+            help="list accepted servers and their fingerprints",
+            description="List accepted servers and their fingerprints.",
+        )
+        add = actions.add_parser(
+            "add",
+            help="trust one certificate for one server",
+            description="Trust the certificate with this fingerprint for this server, in place "
+            "of the one accepted before. Take the fingerprint from the server itself, not "
+            "from an error message: openssl x509 -in CERT.pem -noout -fingerprint -sha256. "
+            f"Example: {p} trust add nas.lan:8443 AA:BB:...",
+        )
+        remove = actions.add_parser(
+            "remove",
+            help="stop trusting a server's accepted certificate",
+            description="Forget the certificate accepted for a server.",
+        )
+        for sub in (add, remove):
+            sub.add_argument(
+                "server", metavar="HOST[:PORT]", help="the server; port 443 if omitted"
+            )
+        add.add_argument("fingerprint", metavar="FINGERPRINT", help="SHA-256, 64 hex digits")
+        for sub in (found, add, remove):
+            self.add_global_options(sub, hidden=True)
+            sub.set_defaults(builtin="trust")
+
+    def _trust(self, args: argparse.Namespace, fmt: str, out: TextIO) -> int:
+        known = self.known_servers()
+        result: Any
+        if args.trust_action == "list":
+            result = [
+                {
+                    "server": name,
+                    "fingerprint": show_fingerprint(entry.sha256),
+                    "accepted": entry.accepted,
+                }
+                for name, entry in known.all().items()
+            ]
+            if self.output_format(args, "table" if out.isatty() else "json") == "table":
+                # A fingerprint is compared in full, and table cells are cut short.
+                for row in result:
+                    out.write(f"{row['server']}  (accepted {row['accepted']})\n")
+                    out.write(f"  {row['fingerprint']}\n")
+                return EXIT_OK
+        else:
+            result = self._change_trust(args, known)
+        render(result, fmt if fmt != "table" else "json", out, compact=self.compact_json(args, out))
+        return EXIT_OK
+
+    @staticmethod
+    def _change_trust(args: argparse.Namespace, known: KnownServers) -> dict[str, Any]:
+        """Run ``trust add`` or ``trust remove`` and say what changed."""
+        server = parse_origin(args.server)
+        before = known.accepted(server)
+        result: dict[str, Any] = {"server": server}
+        dry_run = bool(getattr(args, "dry_run", False))
+        if args.trust_action == "add":
+            sha256 = parse_fingerprint(args.fingerprint)
+            result["fingerprint"] = show_fingerprint(sha256)
+            if before is not None and before != sha256:
+                result["replaced"] = show_fingerprint(before)
+            if not dry_run:
+                known.add(server, sha256)
+        else:
+            if before is None:
+                raise CodapactError(f"no certificate is accepted for {server}")
+            result["removed"] = show_fingerprint(before)
+            if not dry_run:
+                known.remove(server)
+        if dry_run:
+            result["dry_run"] = True
+        return result
 
     def _skill(self, args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         try:
@@ -904,12 +1010,7 @@ class CliRuntime:
             if value is None and where != "default":
                 raise CodapactError(f"{key} ({where}) must be true or false")
             return bool(value)
-        text = str(value).strip().lower()
-        if text in {"1", "true", "yes", "on"}:
-            return True
-        if text in {"0", "false", "no", "off"}:
-            return False
-        raise CodapactError(f"{key} ({where}) must be true or false")
+        return _on_off(value, key, where)
 
     def _guard_read_only(self, args: argparse.Namespace) -> None:
         """Refuse a command that changes data when read-only mode is on (dry runs pass)."""
@@ -981,6 +1082,14 @@ class CliRuntime:
         )
         if allow_private in (True, "1", "true", "yes"):
             options["allow_private"] = True
+        insecure, sources["insecure"] = self._setting(args, file_settings, "insecure")
+        options["insecure"] = insecure is not None and _on_off(
+            insecure, "insecure", sources["insecure"]
+        )
+        options["trust"] = self.known_servers(
+            # Accepting saves the certificate, which read-only mode rules out.
+            ask=None if self._switch(args, "read_only") else self._certificate_prompt()
+        )
         limit, sources["max_response_bytes"] = self._setting(
             args, file_settings, "max_response_bytes"
         )
@@ -1010,6 +1119,89 @@ class CliRuntime:
         """Return the list of saved-login profiles and the default one."""
         memory = self.env.get(f"{self.env_prefix}_CREDENTIAL_STORE", "").lower() == "memory"
         return ProfileIndex(None if memory else self._state_path("profiles.json"))
+
+    def known_servers(
+        self, ask: Callable[[UntrustedCertificateError], bool] | None = None
+    ) -> KnownServers:
+        """Return the servers whose certificate was accepted for this program."""
+        memory = self.env.get(f"{self.env_prefix}_CREDENTIAL_STORE", "").lower() == "memory"
+        return KnownServers(None if memory else self._state_path("known_servers.json"), ask)
+
+    def _certificate_prompt(self) -> Callable[[UntrustedCertificateError], bool] | None:
+        """Return the question that accepts a certificate, or ``None`` if nobody can answer."""
+        if not _interactive() or _error_format.get() == "json":  # a JSON error stays parseable
+            return None
+        return self._ask_certificate
+
+    def _ask_certificate(self, problem: UntrustedCertificateError) -> bool:
+        """Show an unknown certificate and ask whether to trust it; anything but yes is No."""
+        why = f" ({problem.reason})" if problem.reason else ""
+        lines = [
+            f"The certificate of {problem.origin} is not trusted{why}.",
+            f"  SHA-256: {show_fingerprint(problem.fingerprint)}",
+            "Compare this fingerprint with the server's own. A proxy that inspects traffic "
+            "shows its own certificate here.",
+        ]
+        if problem.public:
+            lines.append(
+                "This is a public address, whose certificate should normally be valid: someone "
+                "may be intercepting the connection."
+            )
+        lines.append(
+            f"If you accept, {self.program} will trust exactly this certificate for "
+            f"{problem.origin}."
+        )
+        text = "\n".join(
+            textwrap.fill(line, width=100, break_long_words=False, break_on_hyphens=False)
+            if not line.startswith(" ")
+            else line
+            for line in lines
+        )
+        sys.stderr.write(f"{text}\nTrust this certificate? [y/N] ")
+        sys.stderr.flush()
+        # The null device on Windows claims to be a terminal: end of input is No.
+        return sys.stdin.readline().strip().lower() in {"y", "yes"}
+
+    def _certificate_hint(self, args: argparse.Namespace, error: UntrustedCertificateError) -> str:
+        """Say how a person accepts the certificate a command was refused for."""
+        path = self.known_servers().path
+        if getattr(args, "trust_commands", True) and path is not None:
+            how = (
+                f"run {self.program} trust add {shlex.quote(error.origin)} "
+                f"{show_fingerprint(error.fingerprint)}"
+            )
+        elif path is not None:
+            how = f'set "sha256" for "{error.origin}" under "servers" in {path}'
+        else:
+            how = "run the command on a terminal (accepted certificates are not saved)"
+        return f"only if a person confirms that the server itself shows this fingerprint: {how}"
+
+    def _certificate_error(
+        self, args: argparse.Namespace, error: UntrustedCertificateError, err: TextIO
+    ) -> int:
+        """Report a refused certificate."""
+        details = None
+        if _error_format.get() == "json":
+            details = {
+                "server": error.origin,
+                "fingerprint": show_fingerprint(error.fingerprint),
+                "accepted": show_fingerprint(error.accepted) if error.accepted else None,
+            }
+        hint = self._certificate_hint(args, error)
+        return emit_error(
+            self.program, "certificate", str(error), EXIT_TRANSPORT, err, hint=hint, details=details
+        )
+
+    def _warn_insecure(self, options: Mapping[str, Any], err: TextIO) -> None:
+        """Say once per run that certificates are not validated."""
+        if not options.get("insecure"):
+            return
+        message = "certificate validation is off: anyone on the network path can pose as the server"
+        if _error_format.get() == "json":
+            body = {"type": "certificate", "message": message}
+            print(json.dumps({"warning": body}), file=err)
+        else:
+            print(f"{self.program}: warning: {message}", file=err)
 
     def profile(self, args: argparse.Namespace, file_settings: dict[str, Any]) -> tuple[str, str]:
         """Return the profile in effect and where it came from.
@@ -1041,6 +1233,8 @@ class CliRuntime:
         return SafeHttpClient(
             allow_private=bool(options.get("allow_private")),
             timeout=float(options.get("timeout") or 30.0),
+            insecure=bool(options.get("insecure")),
+            trust=options.get("trust"),
         )
 
     def credentials(
@@ -1405,6 +1599,7 @@ class CliRuntime:
             args = self.parse(parser, words)
             args.command_words = " ".join(selected(parser, args).prog.split()[1:])
             args.argv_words = tuple(words)
+            args.trust_commands = _has_trust_commands(parser)
             builtin = getattr(args, "builtin", None)
             if builtin is not None:
                 return self._builtin(builtin, args, parser, load_model, out, err)
@@ -1435,6 +1630,8 @@ class CliRuntime:
             if name == "skill":
                 return self._skill(args, out, err)
             fmt = self.output_format(args)
+            if name == "trust":
+                return self._trust(args, fmt, out)
             if name == "personas":
                 summary = self.persona_summary(getattr(args, "argv_words", ()), parser)
                 if fmt == "table":
@@ -1534,6 +1731,7 @@ class CliRuntime:
                 # so a password-manager command runs (and prompts) only once.
                 if not resolved:
                     resolved.append(self.resolve(args))
+                    self._warn_insecure(resolved[0][0], err)
                 return resolved[0]
 
             doctor = cli_tools.Doctor(
@@ -1544,6 +1742,7 @@ class CliRuntime:
                 load_model=load_model,
                 settings=settings,
                 dry_run=bool(getattr(args, "dry_run", False)),
+                certificate_fix=lambda error: self._certificate_hint(args, error),
                 config_status=lambda: self._config_check(getattr(args, "config", None)),
                 sessions={
                     name: str(spec["check"]) if spec["check"] else None
@@ -1566,6 +1765,8 @@ class CliRuntime:
             else:
                 render(rows, fmt, out, compact=self.compact_json(args, out))
             return cli_tools.doctor_exit_code(checks)
+        except UntrustedCertificateError as error:
+            return self._certificate_error(args, error, err)
         except CodapactError as error:
             return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
         finally:
@@ -1573,6 +1774,7 @@ class CliRuntime:
 
     def _auth(self, args: argparse.Namespace, api: Api, fmt: str, out: TextIO, err: TextIO) -> int:
         options, sources = self.resolve(args)
+        self._warn_insecure(options, err)
         chain = options["auth"]
         file_settings = self._file_settings(getattr(args, "config", None))
         profile, _ = self.profile(args, file_settings)
@@ -1714,6 +1916,7 @@ class CliRuntime:
             f"{e}_BASE_URL": "API base URL",
             f"{e}_TIMEOUT": "request timeout in seconds",
             f"{e}_ALLOW_PRIVATE": "1 allows plain HTTP and private hosts",
+            f"{e}_INSECURE": "1 skips certificate validation (local, high-trust networks only)",
             f"{e}_RESPONSE_VALIDATION": "strict, warn, or off",
             f"{e}_OUTPUT": "default output format",
             f"{e}_JSON_STYLE": "auto (indent on a terminal), pretty, or compact",
@@ -1799,7 +2002,12 @@ class CliRuntime:
             allow_private=bool(options.get("allow_private")),
             timeout=float(options.get("timeout") or 30.0),
             max_bytes=options.pop("max_response_bytes"),
+            insecure=bool(options.get("insecure")),
+            trust=options.pop("trust", None),
         )
+        if not getattr(args, "dry_run", False):
+            self._warn_insecure(options, err)
+        options.pop("insecure", None)  # clients generated before it existed do not take it
         if getattr(args, "dry_run", False):
             options["transport"] = DryRunTransport()
             options["auth"] = PlaceholderAuth(
@@ -1943,6 +2151,8 @@ class CliRuntime:
                 "max_response_bytes in the settings file"
             )
             return emit_error(p, "transport", str(error), EXIT_TRANSPORT, err, hint=hint)
+        except UntrustedCertificateError as error:
+            return self._certificate_error(args, error, err)
         except TransportError as error:
             hint = f"run {p} doctor to check the base URL, proxy, and connectivity"
             return emit_error(p, "transport", str(error), EXIT_TRANSPORT, err, hint=hint)
@@ -2079,6 +2289,24 @@ def _site_url(url: str) -> str:
     """``site.example/`` → ``https://site.example``, as ``auth login`` saves it."""
     url = url.strip().rstrip("/")
     return url if "://" in url else "https://" + url
+
+
+def _on_off(value: Any, key: str, where: str) -> bool:
+    """Read an on/off setting; anything unclear is an error rather than a silent "off"."""
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise CodapactError(f"{key} ({where}) must be true or false")
+
+
+def _has_trust_commands(parser: argparse.ArgumentParser) -> bool:
+    """Whether ``trust`` is this CLI's own command, not one of the API's."""
+    commands = cli_tools.subcommands(parser)
+    group = commands.choices.get("trust") if commands is not None else None
+    actions = cli_tools.subcommands(group) if group is not None else None
+    return actions is not None and actions.dest == "trust_action"
 
 
 def _interactive() -> bool:
@@ -2330,9 +2558,9 @@ def _pick_target(value: Any, fields: str) -> Any:
     return value
 
 
-GUARDED_SWITCHES = ("--allow-private",)
+GUARDED_SWITCHES = ("--allow-private", "--insecure")
 """Options argparse must not take abbreviated: ``--all`` on a command without paging
-would otherwise turn on ``--allow-private``."""
+would otherwise turn on ``--allow-private``. Both give up a protection."""
 
 
 def _no_abbreviated_switches(parser: argparse.ArgumentParser, words: Sequence[str]) -> None:

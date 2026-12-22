@@ -39,6 +39,7 @@ GLOBAL_FLAGS = frozenset(
         "profile",
         "config",
         "allow-private",
+        "insecure",
         "response-validation",
         "read-only",
         "slim",

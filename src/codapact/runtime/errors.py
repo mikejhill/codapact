@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from codapact.core.certificates import UntrustedCertificateError
 from codapact.core.errors import CodapactError, ResponseTooLargeError, TransportError
 
 __all__ = [
@@ -15,6 +16,7 @@ __all__ = [
     "ResponseValidationError",
     "ResponseValidationWarning",
     "TransportError",
+    "UntrustedCertificateError",
     "ValidationError",
 ]
 

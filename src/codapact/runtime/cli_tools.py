@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from codapact import __version__
+from codapact.core.certificates import UntrustedCertificateError
 from codapact.core.errors import CodapactError, ResponseTooLargeError, TransportError
 from codapact.core.net import HttpRequest, SafeHttpClient, validate_url
 from codapact.model.api import (
@@ -932,6 +933,8 @@ class Doctor:
     """
     call: Callable[[str, str], Any] | None = None
     """Call an operation by name, without arguments, sending only the named scheme."""
+    certificate_fix: Callable[[UntrustedCertificateError], str] | None = None
+    """Say how to accept a certificate that is not trusted."""
 
     def run(self, *, offline: bool) -> list[Check]:
         """Run every check; network checks are skipped when ``offline``."""
@@ -962,6 +965,9 @@ class Doctor:
         proxy = urllib.request.getproxies_environment().get(scheme) if scheme else None
         if proxy:
             checks.append(_proxy_check(proxy))
+        if options.get("insecure"):
+            source = sources.get("insecure", "default")
+            checks.append(Check("certificates", "warn", f"not validated (from {source})"))
         mode = options.get("response_validation", "warn")
         source = sources.get("response_validation", "default")
         checks.append(Check("response validation", "info", f"{mode} (from {source})"))
@@ -1061,7 +1067,8 @@ class Doctor:
             # The server answered; the answer was just too big to read.
             return Check(label, "fail", f"not verified: {where}: {error}", code=1)
         except TransportError as error:
-            return Check(label, "fail", f"not verified: {where}: {error}", code=4)
+            detail = f"not verified: {where}: {error}"
+            return Check(label, "fail", detail, code=4, fix=self._trust_fix(error))
         except CodapactError as error:
             return Check(label, "fail", f"not verified: {where}: {error}", code=1)
         # Name the caller only when the call is about the caller (GET /user, /myself).
@@ -1129,11 +1136,18 @@ class Doctor:
                 found.append(Check(label, "ok", f"from {source} ({scheme.kind.value})"))
         return found
 
+    def _trust_fix(self, error: CodapactError) -> str:
+        if isinstance(error, UntrustedCertificateError) and self.certificate_fix is not None:
+            return self.certificate_fix(error)
+        return ""
+
     def _connect(self, url: str, options: Mapping[str, Any]) -> Check:
         try:
             client = SafeHttpClient(
                 allow_private=bool(options.get("allow_private")),
                 timeout=float(options.get("timeout") or 10.0),
+                insecure=bool(options.get("insecure")),
+                trust=options.get("trust"),
             )
             started = time.monotonic()
             send = self.send or (lambda c, r: c.send(r))
@@ -1142,7 +1156,8 @@ class Doctor:
             # The server answered; only the body was too big to read.
             return Check("connectivity", "ok", f"reached {url}: response exceeds the size limit")
         except CodapactError as error:
-            return Check("connectivity", "fail", f"{url}: {error}")
+            fix = self._trust_fix(error)
+            return Check("connectivity", "fail", f"{url}: {error}", fix=fix)
         elapsed = (time.monotonic() - started) * 1000
         detail = f"reached {url}: HTTP {response.status} in {elapsed:.0f} ms"
         location = response.header("Location") if 300 <= response.status < 400 else None

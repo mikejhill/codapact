@@ -982,7 +982,7 @@ def test_https_requests_use_the_trust_context(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         socket, "getaddrinfo", lambda *_, **__: [(0, 0, 0, "", ("93.184.216.34", 443))]
     )
-    monkeypatch.setattr(socket, "create_connection", lambda *_, **__: object())
+    monkeypatch.setattr(socket, "create_connection", lambda *_, **__: socket.socket())
     used: list[str | None] = []
 
     class Refusing:

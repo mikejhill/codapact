@@ -47,6 +47,7 @@ dev = [
     "twine>=6",
     "hypothesis-jsonschema>=0.23.2",
     "diff-cover>=11.0.1",
+    "trustme>=1.2.1",
 ]
 
 [tool.ruff]

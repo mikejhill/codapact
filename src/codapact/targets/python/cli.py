@@ -219,7 +219,7 @@ def _previous_programs(request: GenerationRequest) -> tuple[str, ...]:
 
 def _settings_free(request: GenerationRequest) -> None:
     """The runtime's own settings must not share a variable with a credential."""
-    settings = ("read_only", "slim") if request.options.get("slim") else ("read_only",)
+    settings = ("read_only", "insecure", *(("slim",) if request.options.get("slim") else ()))
     check_setting_variables(
         request.api, settings, "the generated CLI", request.options.get("auth") or {}
     )

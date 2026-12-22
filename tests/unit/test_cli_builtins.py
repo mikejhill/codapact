@@ -126,7 +126,7 @@ def test_completion_consumes_option_values() -> None:
     assert cli_tools.complete(parser, ["--output=yaml", "things", "g"]) == ["get"]
     assert cli_tools.complete(parser, ["--bogus", "things", "get", "--kind", ""]) == ["a", "b"]
     assert cli_tools.complete(parser, []) == sorted(
-        ["auth", "completion", "describe", "doctor", "things"]
+        ["auth", "completion", "describe", "doctor", "things", "trust"]
     )
     assert cli_tools.complete(parser, ["things", "get", "x"]) == []
 
@@ -345,6 +345,7 @@ def test_powershell_completion_passes_empty_words() -> None:
         "describe",
         "doctor",
         "things",
+        "trust",
     ]
 
 
