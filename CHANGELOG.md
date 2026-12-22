@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.23.2](https://github.com/mikejhill/codapact/compare/v0.23.1...v0.23.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* try every address a host resolves to ([#133](https://github.com/mikejhill/codapact/issues/133)) ([36c2135](https://github.com/mikejhill/codapact/commit/36c2135fbac40a724ca5003ed4204d7109f84914))
+
 ## [0.23.1](https://github.com/mikejhill/codapact/compare/v0.23.0...v0.23.1) (2026-12-21)
 
 

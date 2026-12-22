@@ -231,6 +231,14 @@ def test_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("builtins.input", lambda prompt: "")
     with pytest.raises(CodapactError, match="cancelled"):
         runtime.confirm(_cli_args(yes=False), "x delete")
+
+    def ended(prompt: str) -> str:
+        raise EOFError
+
+    # The Windows null device answers isatty() with True, then has nothing to read.
+    monkeypatch.setattr("builtins.input", ended)
+    with pytest.raises(CodapactError, match="x delete is destructive; pass --yes"):
+        runtime.confirm(_cli_args(yes=False), "x delete")
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     with pytest.raises(CodapactError, match="--yes"):
         runtime.confirm(_cli_args(), "x delete")
