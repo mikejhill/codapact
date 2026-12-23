@@ -324,3 +324,39 @@ def test_optional_keys_of_records_inside_maps_are_null() -> None:
     assert shown({"id": "1", "x": {"type": "t"}}, "x.items", "open") == {"x.items": None}
     with pytest.raises(PickError):
         shown({"id": "1", "schema": None}, "schema.any.itms")
+
+
+def test_an_untyped_value_leaves_unknown_keys_to_the_data() -> None:
+    api = Api(
+        "u",
+        "1",
+        types=(record("Issue", key=TEXT, fields=Primitive(ScalarKind.ANY)),),
+        operations=(Operation("get", OperationKind.QUERY, (), Ref("Issue")),),
+    )
+
+    def shown(fields: Any, names: str) -> Any:
+        chosen = picker(names, lambda: api, "get")
+        assert chosen is not None
+        return chosen.result({"key": "P-1", "fields": fields})
+
+    assert shown({"statusCategory": 1}, "fields.status_category") == {"fields.status_category": 1}
+    assert shown(None, "fields.status") == {"fields.status": None}
+    assert shown([], "fields[].name") == {"fields[].name": []}
+    for wrong in ("fields.nme", "fields[0]"):
+        with pytest.raises(PickError):
+            shown({"name": 1}, wrong)
+
+
+def test_an_index_past_a_missing_text_field_is_refused() -> None:
+    with pytest.raises(PickError):
+        pick({"accounts": [{"id": "a"}]}, "id,name[0]", "many")
+    with pytest.raises(PickError):
+        pick({"accounts": [{"id": "a"}]}, "id,note[].x", "many")
+
+
+def test_optional_and_unknown_keys_of_listed_records() -> None:
+    value = {"data": {"month": MONTH}}
+    assert pick(value, "categories[].note", "month") == {"categories[].note": [None]}
+    with pytest.raises(PickError):
+        pick(value, "categories[].nte", "month")
+    assert drop_keys(value, ()) is value
