@@ -1,0 +1,202 @@
+"""``--pick``: which object the keys belong to, and what an unknown key does."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from codapact.core.errors import CodapactError
+from codapact.model.api import Api, Operation, OperationKind, PagePagination
+from codapact.model.types import (
+    Alias,
+    Field,
+    ListOf,
+    MapOf,
+    Nullable,
+    Primitive,
+    Record,
+    Ref,
+    ScalarKind,
+    TypeExpr,
+    Union,
+    Variant,
+)
+from codapact.runtime.picking import PickError, drop_keys, picker
+
+TEXT = Primitive(ScalarKind.STRING)
+
+
+def record(title: str, /, **fields: TypeExpr) -> Record:
+    return Record(title, tuple(Field(key, kind, required=False) for key, kind in fields.items()))
+
+
+API = Api(
+    "bank",
+    "1",
+    types=(
+        record("Account", id=TEXT, name=TEXT, note=Nullable(TEXT), owner=Ref("OwnerOrBot")),
+        record("Owner", display_name=TEXT),
+        record("Bot", label=TEXT),
+        Union("OwnerOrBot", (Variant(Ref("Owner")), Variant(Ref("Bot")))),
+        Alias("Accounts", ListOf(Ref("Account"))),
+        record("One", data=Ref("OneData")),
+        record("OneData", account=Ref("Account")),
+        record("Many", accounts=Ref("Accounts"), total=TEXT),
+        record("MonthData", month=Ref("Month")),
+        record("Month", month=TEXT, income=TEXT, note=TEXT, categories=ListOf(Ref("Account"))),
+        record("MonthOut", data=Ref("MonthData")),
+        record("Loose", rows=ListOf(MapOf(TEXT))),
+    ),
+    operations=tuple(
+        Operation(name, OperationKind.QUERY, (), Ref(result), pagination=paging)
+        for name, result, paging in (
+            ("one", "One", None),
+            ("many", "Many", PagePagination("page", ("accounts",))),
+            ("month", "MonthOut", None),
+            ("loose", "Loose", None),
+        )
+    ),
+)
+ACCOUNT = {"id": "a", "name": "Cash", "owner": {"display_name": "Mo"}, "tags": []}
+MONTH = {"month": "May", "income": 5, "categories": [{"id": "c", "name": "Rent", "balance": 1}]}
+
+
+def pick(value: Any, fields: str, operation: str = "none", **more: Any) -> Any:
+    chosen = picker(fields, lambda: API, operation, **more)
+    assert chosen is not None
+    return chosen.result(value)
+
+
+@pytest.mark.parametrize("operation", ["one", "none"])
+def test_a_wrapped_record_is_picked_from_not_its_wrapper_or_lists(operation: str) -> None:
+    value = {"data": {"account": ACCOUNT}}
+    assert pick(value, "id, name", operation) == {"id": "a", "name": "Cash"}
+    assert pick(value, "account.name", operation) == {"account.name": "Cash"}
+    assert pick(value, "data.account.id", operation) == {"data.account.id": "a"}
+    versioned = {"data": {"account": ACCOUNT, "server_knowledge": 3}}
+    assert pick(versioned, "id", operation) == {"id": "a"}
+    assert pick(versioned, "server_knowledge", operation) == {"server_knowledge": 3}
+
+
+@pytest.mark.parametrize("operation", ["month", "none"])
+def test_a_record_with_a_list_is_not_unwrapped_to_the_list(operation: str) -> None:
+    value = {"data": {"month": MONTH}}
+    assert pick(value, "income", operation) == {"income": 5}
+    assert pick(value, "categories[].name", operation) == {"categories[].name": ["Rent"]}
+    with pytest.raises(PickError, match=r"'balance'; did you mean categories\[\]\.balance\?"):
+        pick(value, "balance", operation)
+
+
+def test_an_optional_key_the_record_leaves_out_is_null_not_the_nested_one() -> None:
+    value = {"data": {"month": {"categories": [{"note": "x"}], "income": 5, "month": "May"}}}
+    assert pick(value, "note", "month") == {"note": None}
+
+
+def test_rows_are_picked_from_their_envelope() -> None:
+    value = {"accounts": [ACCOUNT, {"id": "b"}], "total": 2}
+    assert pick(value, "id", "many") == [{"id": "a"}, {"id": "b"}]
+    assert pick(value, "name", "none") == [{"name": "Cash"}, {"name": None}]
+    assert pick(value, "total", "many") == {"total": 2}
+    assert pick({"data": {"items": [{"id": 1}], "cursor": 3}}, "id") == [{"id": 1}]
+    assert pick([{"id": 1, "x": 2}], "id") == [{"id": 1}]
+
+
+def test_an_unknown_key_is_an_error_that_says_what_there_is() -> None:
+    value = {"accounts": [ACCOUNT], "total": 2}
+    with pytest.raises(PickError) as error:
+        pick(value, "id,nme", "many")
+    assert str(error.value) == (
+        "pick: no result has the key 'nme'; did you mean name? "
+        "Available keys: id, name, owner, tags, note"
+    )
+    with pytest.raises(PickError) as error:
+        pick(value, "qqq,zzz", "many")
+    assert "'qqq', 'zzz'. Available keys: id" in str(error.value)
+    assert str(error.value).endswith("accounts, total")  # the keys around the rows count too
+    with pytest.raises(PickError, match=r"did you mean owner\.display_name\?"):
+        pick(value, "displayName", "many")
+    wide = {f"key{n}": n for n in range(40)}
+    with pytest.raises(PickError, match=r"key29, \.\.\. \(40 keys\)$"):
+        pick(wide, "zzz")
+
+
+def test_other_spellings_of_a_key_find_it_when_only_one_matches() -> None:
+    value = {"display_name": "Mo", "statusCategory": {"iconUrl": "u"}}
+    assert pick(value, "displayName,status_category.icon_url") == {
+        "displayName": "Mo",
+        "status_category.icon_url": "u",
+    }
+    with pytest.raises(PickError):
+        pick({"fooBar": 1, "foo_bar": 2}, "FooBar")
+    with pytest.raises(PickError):
+        pick({"_": 1}, "-")
+
+
+def test_what_the_data_cannot_tell_is_not_an_error() -> None:
+    assert pick({"owner": None, "id": 1}, "owner.name,owner.tags[].id") == {
+        "owner.name": None,
+        "owner.tags[].id": None,
+    }
+    assert pick({"tags": [], "id": 1}, "tags[].id,tags[0].id") == {
+        "tags[].id": [],
+        "tags[0].id": None,
+    }
+    assert pick({"tags": None}, "tags[].id,tags[0]") == {"tags[].id": [], "tags[0]": None}
+    assert pick([], "id") == []
+    assert pick({"user": None}, "id") == {"user": None}
+    assert pick({"data": None}, "account.id", "one") is None
+    assert pick(["a", "b"], "id") == ["a", "b"]
+    assert pick("text", "id") == "text"
+    assert pick([{"id": 1}, "raw"], "id") == [{"id": 1}, "raw"]
+
+
+def test_an_empty_list_is_checked_against_the_contract() -> None:
+    empty = {"accounts": [], "total": 0}
+    assert pick(empty, "id,owner.label", "many") == []
+    with pytest.raises(PickError, match="did you mean name"):
+        pick(empty, "nme", "many")
+    assert pick({"rows": []}, "id", "loose") == []
+
+
+def test_lists_and_indexes_inside_a_record() -> None:
+    value = {"rows": [{"cells": [{"n": 1}, {"n": 2}]}, {"cells": [{"n": 3}]}], "id": 1, "x": {}}
+    picked = pick(value, "rows[].cells[].n,rows[-1].cells[0].n")
+    assert picked == {"rows[].cells[].n": [1, 2, 3], "rows[-1].cells[0].n": 3}
+    for wrong in ("id[0]", "rows[].nope", "rows.cells"):
+        with pytest.raises(PickError):
+            pick(value, wrong)
+    with pytest.raises(CodapactError, match="cannot read"):
+        pick(value, "rows[*].id")
+
+
+def test_the_contract_follows_paging_and_queries() -> None:
+    def shown(value: Any, fields: str, query: str) -> Any:
+        return pick(value, fields, "many", query=query)
+
+    assert shown([{"id": 1}], "note", "accounts") == [{"note": None}]
+    assert shown([{"id": 1}], "note", "accounts[]") == [{"note": None}]
+    assert shown({"id": 1}, "note", "accounts[0]") == {"note": None}
+    with pytest.raises(PickError):
+        shown([{"id": 1}], "total", "accounts[]")
+    items = picker("note,owner.label", lambda: API, "many", items=True)
+    assert items is not None
+    assert items.item({"id": 1}) == {"note": None, "owner.label": None}
+    items.check()
+    wrong = picker("nme", None, "many", items=True)
+    assert wrong is not None
+    wrong.item({"name": 1})
+    with pytest.raises(PickError):
+        wrong.check()
+    assert picker(" , ", lambda: API, "many") is None
+
+
+def test_slim_covers_both_spellings_and_spares_picked_keys() -> None:
+    value = {"avatarUrls": 1, "user": {"avatar_urls": 2, "self": 3, "id": 4}}
+    assert drop_keys(value, ("avatarUrls", "self")) == {"user": {"id": 4}}
+    keep = picker("user.avatar_urls", None, "none")
+    assert drop_keys(value, ("avatarUrls", "self"), keep) == {
+        "avatarUrls": 1,
+        "user": {"avatar_urls": 2, "id": 4},
+    }
+    assert drop_keys(value, ("avatarUrls",), keep) is value

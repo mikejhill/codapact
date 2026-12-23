@@ -446,8 +446,17 @@ and `skill install`); `auth status`, `auth profiles`, `trust list` and `skill sh
 or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "off". An auth
 scheme whose variable would be `<PREFIX>_READ_ONLY`, `<PREFIX>_INSECURE` or `<PREFIX>_SLIM` is a generation error.
 
-`--slim` drops the keys listed in `cli.slim` from objects at any depth of the result (before
-`--query` and `--pick`), for APIs whose responses repeat links, avatars, and icons.
+`--slim` drops the keys listed in `cli.slim`, in the API's spelling or in snake_case, from
+objects at any depth of the result (before `--query`), for APIs whose responses repeat links,
+avatars, and icons. Keys named in `--pick` stay.
+
+`--pick KEYS` keeps the comma-separated keys of the result, or of each object in its list.
+Wrappers are looked through: `--pick id` works on `{"data": {"account": {"id": ...}}}` and on
+`{"items": [{"id": ...}], "total": 2}`, and applies to the outermost object that has one of the
+keys. Name keys inside others by path (`owner.name`, `items[].id`). `displayName` also finds
+`display_name`. A key the contract declares but the result leaves out is `null`; one that
+neither has is an error (exit `2`) listing the keys there are. After a command that changes
+data it is a warning, with the whole result, because the change is made.
 
 `--allow-private` must be written in full: argparse would otherwise read `--all` before the
 command name, or on a command without paging, as `--allow-private`. Both are usage errors.
@@ -573,12 +582,13 @@ Claude Desktop, Cursor and VS Code may put every listed tool in front of the mod
 get `auto`, where a large coda is searched on the server instead. `--persona` narrows either.
 
 **Arguments.** Those of the command, named without dashes (`--pet-id` is `pet_id`), plus
-`pick` (keys to keep) and, on paginated commands, `max_items` (follow pages up to that many
+`pick` (keys to keep, as `--pick` does) and, on paginated commands, `max_items` (follow pages up to that many
 items). Binary arguments take text; `@FILE` is not read, unlike on the command line. An
 extension that opens files named in an argument does so here too, on a model's say: have it
 refuse when `args.builtin == "mcp"`.
 
-**Results** are compact JSON. One longer than `--max-result-chars` (60,000) is cut, with a
+**Results** are compact JSON, without the `cli.slim` keys unless `pick` names them
+(`<PREFIX>_SLIM=0`, or `slim: false` in the settings file, keeps them). One longer than `--max-result-chars` (60,000) is cut, with a
 note that says so, and paging stops there. Failures come back as tool errors that name the tool's arguments; a
 missing login says which command a person runs. Responses that break the contract are logged
 on stderr. What a failing credential command printed goes to stderr only, and

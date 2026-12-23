@@ -212,6 +212,47 @@ def test_calls_results_and_errors(petstore: tuple[Path, Any], api_url: str) -> N
     assert not server.call("pets_list", {"max_items": None, "pick": None}).failed
 
 
+def test_an_unknown_pick_fails_a_read_and_annotates_a_write(
+    petstore: tuple[Path, Any], api_url: str
+) -> None:
+    server = catalog(petstore[1], "--base-url", api_url, "--allow-private")
+    for arguments in ({"pick": ["nme"]}, {"pick": ["nme"], "max_items": 3}):
+        outcome = server.call("pets_list", arguments)
+        assert outcome.failed and "no result has the key 'nme'; did you mean name?" in outcome.text
+    outcome = server.call("pets_create", {"name": "Zed", "pick": ["nme"]})
+    assert not outcome.failed and json.loads(outcome.text)["name"] == "Zed"
+    assert "do not repeat the call" in outcome.note
+    assert outcome.note in str(server.content(outcome)[-1])
+    outcome = server.call("pets_create", {"name": "Zed", "pick": ["name"]})
+    assert json.loads(outcome.text) == {"name": "Zed"} and not outcome.note
+
+    options = ("--base-url", api_url, "--allow-private")
+    code, out, err = run_cli(petstore[1], *options, "pets", "create", "--name", "Z", "--pick", "x")
+    assert code == 0 and json.loads(out)["name"] == "Z" and "warning: pick: no result" in err
+    for more in ((), ("--all", "-o", "jsonl"), ("--all",), ("--query", "items[]")):
+        words = ("pets", "list", *more, "--pick", "nme")
+        code, _, err = run_cli(petstore[1], *options, *words)
+        assert code == 2 and "did you mean name?" in err, more
+    code, _, err = run_cli(petstore[1], "pets", "list", "--pick", "a[*]")
+    assert code == 2 and "pick cannot read" in err
+
+
+def test_boilerplate_is_left_out_unless_picked_or_kept(
+    petstore: tuple[Path, Any], api_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = petstore[1]
+    monkeypatch.setattr(cli, "RUNTIME", replace(cli.RUNTIME, slim=("name",)))
+    server = catalog(cli, "--base-url", api_url, "--allow-private")
+    assert "unless pick names them: name." in server.instructions()
+    assert "name" not in json.loads(server.call("pets_get", {"pet_id": 1}).text)
+    picked = server.call("pets_get", {"pet_id": 1, "pick": ["name"]})
+    assert json.loads(picked.text) == {"name": "Miso"}
+    monkeypatch.setenv("PETSTORE_SLIM", "0")
+    kept = catalog(cli, "--base-url", api_url, "--allow-private")
+    assert "name" in json.loads(kept.call("pets_get", {"pet_id": 1}).text)
+    assert "unless pick" not in kept.instructions()
+
+
 def test_a_long_result_is_cut_and_says_so(petstore: tuple[Path, Any], api_url: str) -> None:
     flags = ("--base-url", api_url, "--allow-private", "--max-result-chars", "20")
     server = catalog(petstore[1], *flags)

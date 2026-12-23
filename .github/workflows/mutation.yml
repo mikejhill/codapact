@@ -36,7 +36,7 @@ jobs:
           - {name: runtime-cli-runtime, patterns: 'codapact.runtime.cli.xǁCliRuntimeǁ[!_]*'}
           - {name: runtime-cli-auth, patterns: 'codapact.runtime.cli_auth.*'}
           - {name: runtime-cli-tools, patterns: 'codapact.runtime.cli_tools.*'}
-          - {name: runtime-mcp, patterns: 'codapact.runtime.mcp_tools.* codapact.runtime.mcp_server.*'}
+          - {name: runtime-mcp, patterns: 'codapact.runtime.mcp_tools.* codapact.runtime.mcp_server.* codapact.runtime.picking.*'}
           - {name: runtime-auth, patterns: 'codapact.runtime.oauth.* codapact.runtime.auth.* codapact.runtime.credentials.*'}
           - {name: runtime-core, patterns: 'codapact.runtime.arguments.* codapact.runtime.middleware.* codapact.runtime.errors.* codapact.runtime.abstractions.* codapact.runtime.protocols.* codapact.runtime.client.* codapact.runtime.codec.* codapact.runtime.selftest.*'}
           - {name: pipeline, patterns: 'codapact.pipeline.* codapact.plugins.* codapact.commands.*'}

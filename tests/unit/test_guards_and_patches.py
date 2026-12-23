@@ -13,7 +13,7 @@ from codapact.pipeline import patch
 from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.defaults import default_registry
 from codapact.pipeline.pipeline import Pipeline
-from codapact.runtime.cli import drop_keys
+from codapact.runtime.picking import drop_keys
 from tests.support import import_generated
 from tests.unit.test_multi_source import TICKETS, _data, _run, _write
 
