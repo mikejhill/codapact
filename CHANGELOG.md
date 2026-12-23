@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.25.1](https://github.com/mikejhill/codapact/compare/v0.25.0...v0.25.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* pick from the right record and refuse unknown keys ([#145](https://github.com/mikejhill/codapact/issues/145)) ([d76f381](https://github.com/mikejhill/codapact/commit/d76f381675cb764e353ec82e2469f83068871f6a))
+
 ## [0.25.0](https://github.com/mikejhill/codapact/compare/v0.24.1...v0.25.0) (2026-12-22)
 
 
