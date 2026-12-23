@@ -197,6 +197,7 @@ class Session:
         if keep:
             try:
                 result = keep.result(result)
+                note = keep.left_out()
             except PickError as error:
                 if tool.effect == "read":
                     raise
@@ -224,6 +225,7 @@ class Session:
         if keep:
             try:
                 keep.check()
+                note = "" if partial else keep.left_out()
             except PickError as error:
                 if tool.effect != "read":
                     note = MADE.format(error)
