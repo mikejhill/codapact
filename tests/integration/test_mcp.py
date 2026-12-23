@@ -219,6 +219,10 @@ def test_an_unknown_pick_fails_a_read_and_annotates_a_write(
     for arguments in ({"pick": ["nme"]}, {"pick": ["nme"], "max_items": 3}):
         outcome = server.call("pets_list", arguments)
         assert outcome.failed and "no result has the key 'nme'; did you mean name?" in outcome.text
+    for arguments in ({"pick": ["owner"]}, {"pick": ["owner"], "max_items": 3}):
+        outcome = server.call("pets_list", arguments)
+        assert json.loads(outcome.text)[0] == {"owner": None}
+        assert "No result has 'owner'" in outcome.note
     outcome = server.call("pets_create", {"name": "Zed", "pick": ["nme"]})
     assert not outcome.failed and json.loads(outcome.text)["name"] == "Zed"
     assert "do not repeat the call" in outcome.note

@@ -380,3 +380,20 @@ def test_a_record_that_shares_its_wrappers_name(operation: str, more: dict[str, 
 def test_a_list_that_shares_its_wrappers_name_stays_inside_it() -> None:
     value = {"tags": [{"tags": 1, "id": 2}]}
     assert pick(value, "tags") == {"tags": value["tags"]}
+
+
+def test_keys_the_api_left_out_are_explained() -> None:
+    chosen = picker("id,note", lambda: API, "many")
+    assert chosen is not None
+    assert chosen.result({"accounts": [{"id": 1}]}) == [{"id": 1, "note": None}]
+    assert chosen.left_out().startswith("No result has 'note', which reads as null. The API may")
+    chosen = picker("id,note", lambda: API, "many")
+    assert chosen is not None
+    chosen.result({"accounts": [{"id": 1}, {"note": None}]})
+    assert chosen.left_out() == ""
+    # Sent on request only, like the fields of a Jira issue search.
+    with pytest.raises(PickError, match=r"'owner\.nme'.*name the key there"):
+        pick({"accounts": [{"id": 1}]}, "owner.nme", "many")
+    with pytest.raises(PickError) as error:
+        pick({"accounts": [{"id": 1}]}, "nme", "many")
+    assert "name the key there" not in str(error.value)

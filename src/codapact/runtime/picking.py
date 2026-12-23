@@ -31,6 +31,10 @@ from codapact.model.types import (
 
 STEP = re.compile(r"(?P<key>[^.\[\]]*)(?P<index>\[(?:-?\d{1,9})?\])?")
 MAX_KEYS = 30
+ON_REQUEST = (
+    "The API may send a key only when asked: if there is an argument such as fields, expand "
+    "or include, name the key there."
+)
 
 type Path = tuple[tuple[str, str | None], ...]
 """Steps of ``a.b[0].c[]``: each a key and an index (``[0]``, ``[]`` or none)."""
@@ -385,6 +389,20 @@ class Picker:
         if unknown:
             raise PickError(self._explain(unknown))
 
+    def left_out(self) -> str:
+        """Say which picked keys are ``null`` because no result had them, if any.
+
+        The contract declares them, so they may be optional, or sent only on request.
+        """
+        names = [
+            name
+            for name in self.paths
+            if ABSENT in self.seen.get(name, ()) and FOUND not in self.seen[name]
+        ]
+        if not names:
+            return ""
+        return f"No result has {', '.join(map(repr, names))}, which reads as null. {ON_REQUEST}"
+
     def _explain(self, unknown: Sequence[str]) -> str:
         here = list(dict.fromkeys([*map(str, self.sample), *self.shape.names()]))
         nested = [
@@ -408,9 +426,12 @@ class Picker:
         ]
         keys = list(dict.fromkeys(str(key) for names in lists for key in names))
         more = f", ... ({len(keys)} keys)" if len(keys) > MAX_KEYS else ""
-        return (
-            f"{message}{'?' if close else '.'} Available keys: {', '.join(keys[:MAX_KEYS])}{more}"
-        )
+        message += f"{'?' if close else '.'} Available keys: {', '.join(keys[:MAX_KEYS])}{more}"
+        heads = [self.paths[name][0][0] for name in unknown]
+        declared = [head for head in heads if find_key(self.shape.names(), head) is not None]
+        if any(self.sample and find_key(self.sample, head) is None for head in declared):
+            message += f". {ON_REQUEST}"
+        return message
 
 
 def _is_wrapper(value: Any) -> bool:

@@ -584,7 +584,8 @@ Claude Desktop, Cursor and VS Code may put every listed tool in front of the mod
 get `auto`, where a large coda is searched on the server instead. `--persona` narrows either.
 
 **Arguments.** Those of the command, named without dashes (`--pet-id` is `pet_id`), plus
-`pick` (keys to keep, as `--pick` does) and, on paginated commands, `max_items` (follow pages up to that many
+`pick` (keys to keep, as `--pick` does; a note says when a declared key is `null` because
+no result has it) and, on paginated commands, `max_items` (follow pages up to that many
 items). Binary arguments take text; `@FILE` is not read, unlike on the command line. An
 extension that opens files named in an argument does so here too, on a model's say: have it
 refuse when `args.builtin == "mcp"`.
