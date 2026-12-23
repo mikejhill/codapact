@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.25.3](https://github.com/mikejhill/codapact/compare/v0.25.2...v0.25.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* say when a picked key is null because the API left it out ([#149](https://github.com/mikejhill/codapact/issues/149)) ([9be82b2](https://github.com/mikejhill/codapact/commit/9be82b27aaa86f04f33a506f009db036f9a66485))
+
 ## [0.25.2](https://github.com/mikejhill/codapact/compare/v0.25.1...v0.25.2) (2026-12-23)
 
 
