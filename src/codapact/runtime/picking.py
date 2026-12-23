@@ -326,10 +326,34 @@ class Picker:
         if chosen is None:
             chosen = found[-1]
             self.around = found[:-1]
+        else:
+            chosen = self._innermost(found[found.index(chosen) :])
         self.shape = chosen.shape
         picked = self.item(chosen.value)
         self.check()
         return value if chosen.value is None else picked
+
+    def _innermost(self, found: Sequence[Level]) -> Level:
+        """Go from a wrapper to the record inside that shares its name and has the keys.
+
+        ``{"month": {"month": "2026-05-01", "income": 5}}``: ``month`` is the date, and
+        ``month.month`` still reads it from outside.
+        """
+        chosen = found[0]
+        for inner in found[1:]:
+            more = self._count(inner) - self._count(chosen)
+            if not isinstance(inner.value, dict) or more < (0 if _is_wrapper(chosen.value) else 1):
+                break
+            chosen = inner
+        return chosen
+
+    def _count(self, level: Level) -> int:
+        """How many of the picked paths this level has or declares."""
+        return sum(
+            any(read(record, path)[1] != ABSENT for record in level.records)
+            or bool(level.shape.declares(path))
+            for path in self.paths.values()
+        )
 
     @staticmethod
     def _holds(level: Level, heads: Sequence[str]) -> bool:
