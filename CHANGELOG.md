@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.25.2](https://github.com/mikejhill/codapact/compare/v0.25.1...v0.25.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* pick from a record that shares its wrapper's name ([#147](https://github.com/mikejhill/codapact/issues/147)) ([b475c74](https://github.com/mikejhill/codapact/commit/b475c74fc620d5389a713fe294f4a9e18097a098))
+
 ## [0.25.1](https://github.com/mikejhill/codapact/compare/v0.25.0...v0.25.1) (2026-12-23)
 
 
