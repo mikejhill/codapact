@@ -233,8 +233,36 @@ def test_an_unknown_pick_fails_a_read_and_annotates_a_write(
         words = ("pets", "list", *more, "--pick", "nme")
         code, _, err = run_cli(petstore[1], *options, *words)
         assert code == 2 and "did you mean name?" in err, more
+    for more in (("--all",), ("--all", "-o", "jsonl"), ()):  # declared, but no pet has one
+        code, out, err = run_cli(petstore[1], *options, "pets", "list", *more, "--pick", "owner")
+        assert code == 0 and '"owner"' in out, err
+    code, _, err = run_cli(petstore[1], "pets", "list", "--query", "a[*]", "--pick", "id")
+    assert code == 2 and "invalid --query step" in err
     code, _, err = run_cli(petstore[1], "pets", "list", "--pick", "a[*]")
     assert code == 2 and "pick cannot read" in err
+
+
+def test_paged_calls_with_an_unknown_pick_say_what_is_certain(
+    petstore: tuple[Path, Any], api_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = petstore[1]
+    options = ("--base-url", api_url, "--allow-private")
+    server = catalog(cli, *options)
+    listing = server.tools["pets_list"]
+    server.session.max_chars = 10
+    cut = server.call("pets_list", {"max_items": 4, "pick": ["id", "late"]})
+    assert not cut.failed and cut.partial and "read so far" in cut.note
+    writing = replace(listing, effect="write")
+    monkeypatch.setitem(server.tools, "pets_list", writing)
+    made = server.call("pets_list", {"max_items": 2, "pick": ["nme"]})
+    assert not made.failed and "do not repeat the call" in made.note
+    runtime = cli.RUNTIME
+    args = argparse.Namespace(meta={"read_only": False, "operation": "list_pets"}, pick="nme")
+    keep = runtime._picker(args, items=True)
+    keep.item({"id": 1})
+    err = io.StringIO()
+    assert runtime._picked(args, keep.check, err, "whole") == "whole"
+    assert "warning: pick: no result has the key 'nme'" in err.getvalue()
 
 
 def test_boilerplate_is_left_out_unless_picked_or_kept(

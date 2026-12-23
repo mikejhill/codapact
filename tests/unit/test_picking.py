@@ -145,7 +145,7 @@ def test_what_the_data_cannot_tell_is_not_an_error() -> None:
     assert pick({"tags": None}, "tags[].id,tags[0]") == {"tags[].id": [], "tags[0]": None}
     assert pick([], "id") == []
     assert pick({"user": None}, "id") == {"user": None}
-    assert pick({"data": None}, "account.id", "one") is None
+    assert pick({"data": None}, "account.id", "one") == {"data": None}
     assert pick(["a", "b"], "id") == ["a", "b"]
     assert pick("text", "id") == "text"
     assert pick([{"id": 1}, "raw"], "id") == [{"id": 1}, "raw"]
@@ -200,3 +200,77 @@ def test_slim_covers_both_spellings_and_spares_picked_keys() -> None:
         "user": {"avatar_urls": 2, "id": 4},
     }
     assert drop_keys(value, ("avatarUrls",), keep) is value
+
+
+def test_items_collected_across_pages_keep_their_contract() -> None:
+    def shown(value: Any, fields: str) -> Any:
+        return pick(value, fields, "many", items=True)
+
+    assert shown([{"id": 1}], "note") == [{"note": None}]
+    for value in ([{"id": 1}], []):
+        with pytest.raises(PickError, match="did you mean name"):
+            shown(value, "nme")
+    none = picker("nme", lambda: API, "many", items=True)
+    assert none is not None
+    with pytest.raises(PickError):
+        none.check()  # an empty stream
+
+
+def test_lists_of_lists_are_picked_from() -> None:
+    assert pick([[{"id": 1, "x": 2}], []], "id") == [[{"id": 1}], []]
+    with pytest.raises(PickError):
+        pick([[{"id": 1}]], "nme")
+    assert pick({"accounts": [[{"id": 1}]]}, "id", "many") == [[{"id": 1}]]
+
+
+def test_the_contract_rules_out_keys_where_there_is_no_data() -> None:
+    with pytest.raises(PickError):
+        pick({"accounts": [], "total": 0}, "accounts[].nme", "many")
+    with pytest.raises(PickError):
+        pick([], "nme", "many", query="accounts")
+    for wrong in ("name[0]", "name.x"):  # a text, not a list or an object
+        with pytest.raises(PickError):
+            pick({"accounts": [ACCOUNT]}, wrong, "many")
+    assert pick({"rows": [], "n": 1}, "rows[].any", "loose") == {"rows[].any": []}
+
+
+def test_a_wrapper_that_leaves_out_its_own_key_gives_way() -> None:
+    api = Api(
+        "w",
+        "1",
+        types=(record("Wrap", name=TEXT, data=Ref("In")), record("In", id=TEXT, name=TEXT)),
+        operations=(Operation("get", OperationKind.QUERY, (), Ref("Wrap")),),
+    )
+    chosen = picker("name", lambda: api, "get")
+    assert chosen is not None
+    assert chosen.result({"data": {"id": "a", "name": "Cash"}}) == {"name": "Cash"}
+
+
+def test_a_record_with_an_id_keeps_its_lists() -> None:
+    value = {"id": "a", "types": [{"display_name": "x"}]}
+    with pytest.raises(PickError, match=r"did you mean types\[\]\.display_name"):
+        pick(value, "display_name")
+
+
+def test_odd_keys_and_huge_indexes_are_pick_errors() -> None:
+    with pytest.raises(PickError, match="cannot read"):
+        pick([1], f"a[{'9' * 5000}]")
+    with pytest.raises(PickError, match="Available keys: 1, b"):
+        pick({1: "a", "b": 2}, "zzz")
+
+
+@pytest.mark.parametrize(
+    ("key", "field"),
+    [
+        ("avatarURLSmall", "avatar_url_small"),
+        ("avatar-urls", "avatar_urls"),
+        ("icon2x", "icon_2_x"),
+        ("16x16", "16_x_16"),
+    ],
+)
+def test_slim_uses_the_names_records_get(key: str, field: str) -> None:
+    assert drop_keys({key: 1, field: 2, "id": 3}, (key,)) == {"id": 3}
+
+
+def test_slim_keeps_a_key_that_differs_by_its_underscore() -> None:
+    assert drop_keys({"_links": 1, "links": 2, "é": 3}, ("_links", "é")) == {"links": 2}

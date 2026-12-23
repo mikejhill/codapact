@@ -2203,6 +2203,8 @@ class CliRuntime:
             query = getattr(args, "query", None)
             fields = getattr(args, "pick", None)
             parse_picks(fields or "")  # a bad path fails before the request
+            if query:
+                select(None, query)
             caught: list[warnings.WarningMessage] = []
             streamed = items = False
             try:
@@ -2223,7 +2225,7 @@ class CliRuntime:
                                     out.write("\n")
                                     out.flush()
                                 if keep:
-                                    keep.check()
+                                    self._picked(args, keep.check, err)
                             else:
                                 items = True
                                 result = list(result)
@@ -2239,13 +2241,8 @@ class CliRuntime:
             if query:
                 result = select(result, query, strict=True)
             if keep:
-                try:
-                    result = keep.result(result)
-                except PickError as error:
-                    if self.reads(args):
-                        raise
-                    # The change is made: failing now would invite a second one.
-                    print(f"{p}: warning: {error}", file=err)
+                whole = result
+                result = self._picked(args, lambda: keep.result(whole), err, whole)
         except DryRun as dry:
             render(
                 dry.describe(),
@@ -2269,10 +2266,22 @@ class CliRuntime:
         render(result, fmt, out, compact=self.compact_json(args, out))
         return EXIT_OK
 
-    @staticmethod
-    def reads(args: argparse.Namespace) -> bool:
-        """Whether the command only reads, so that running it again is harmless."""
-        return bool((getattr(args, "meta", None) or {}).get("read_only"))
+    def _picked(
+        self,
+        args: argparse.Namespace,
+        pick: Callable[[], Any],
+        err: TextIO,
+        otherwise: Any = None,
+    ) -> Any:
+        """Return what ``pick`` returns; after a change, an unknown key is only a warning."""
+        try:
+            return pick()
+        except PickError as error:
+            if (getattr(args, "meta", None) or {}).get("read_only"):
+                raise
+            # The change is made: failing now would invite a second one.
+            print(f"{self.program}: warning: {error}", file=err)
+            return otherwise
 
     def _picker(
         self, args: argparse.Namespace, *, items: bool = False, query: str | None = None

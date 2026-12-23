@@ -52,6 +52,7 @@ from codapact.runtime.protocols.http import redact_secrets
 MAX_PARALLEL = 8
 MAX_FOUND = 20
 MAX_REPORTED = 5
+MADE = "The change is made; do not repeat the call. {}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,7 +200,7 @@ class Session:
             except PickError as error:
                 if tool.effect == "read":
                     raise
-                note = f"The change is made; do not repeat the call. {error}"
+                note = MADE.format(error)
         return Outcome(self._text(result, tool), note=note)
 
     @staticmethod
@@ -219,9 +220,18 @@ class Session:
             if size > self.max_chars:
                 partial = True
                 break
+        note = ""
         if keep:
-            keep.check()
-        return Outcome(f"[{','.join(found)}]", partial=partial)
+            try:
+                keep.check()
+            except PickError as error:
+                if tool.effect != "read":
+                    note = MADE.format(error)
+                elif partial:  # a later item may have the key
+                    note = f"In the items read so far: {error}"
+                else:
+                    raise
+        return Outcome(f"[{','.join(found)}]", partial=partial, note=note)
 
     def _text(self, result: Any, tool: Tool) -> str:
         if result is None:

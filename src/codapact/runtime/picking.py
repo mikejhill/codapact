@@ -14,18 +14,22 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from codapact.core.errors import CodapactError
+from codapact.core.naming import Name
 from codapact.model.api import Api
 from codapact.model.types import (
     Alias,
     ListOf,
+    MapOf,
     Nullable,
+    Primitive,
     Record,
     Ref,
+    ScalarKind,
     TypeExpr,
     Union,
 )
 
-STEP = re.compile(r"(?P<key>[^.\[\]]*)(?P<index>\[(?:-?\d+)?\])?")
+STEP = re.compile(r"(?P<key>[^.\[\]]*)(?P<index>\[(?:-?\d{1,9})?\])?")
 MAX_KEYS = 30
 
 type Path = tuple[tuple[str, str | None], ...]
@@ -43,7 +47,7 @@ def plain(name: str) -> str:
 
 def find_key(known: Iterable[str], name: str) -> str | None:
     """Return the key ``name`` means: itself, or the only one that differs in spelling."""
-    names = list(known)
+    names = list(known)  # a custom protocol may use keys that are not text
     if name in names:
         return name
     wanted = plain(name)
@@ -81,19 +85,28 @@ class Shape:
         types = {definition.name: definition for definition in api.types} if api else {}
         self.records: list[Record] = []
         self.lists: list[ListOf] = []
+        self.known = True
+        """Whether the contract settles what is here; not for maps and untyped values."""
         seen: set[str] = set()
         todo = list(nodes)
+        if not todo:
+            self.known = False
         while todo:
             node = todo.pop()
             if isinstance(node, Nullable):
                 todo.append(node.inner)
             elif isinstance(node, ListOf):
                 self.lists.append(node)
+            elif isinstance(node, MapOf) or (
+                isinstance(node, Primitive) and node.scalar is ScalarKind.ANY
+            ):
+                self.known = False
             elif isinstance(node, Ref) and node.name not in seen:
                 seen.add(node.name)
                 found = types.get(node.name)
                 if isinstance(found, Record):
                     self.records.append(found)
+                    self.known = self.known and found.additional is None
                 elif isinstance(found, Alias):
                     todo.append(found.target)
                 elif isinstance(found, Union):
@@ -125,6 +138,13 @@ class Shape:
         """Return what is declared for the elements of a list."""
         return Shape(self.api, [node.item for node in self.lists])
 
+    def items_of(self, rows: Any) -> Shape:
+        """Return what is declared for the objects in ``rows``, a list or lists of lists."""
+        shape = self.item()
+        while isinstance(rows, list) and rows and isinstance(rows[0], list):
+            rows, shape = rows[0], shape.item()
+        return shape
+
     def at(self, path: Path) -> Shape:
         """Return what is declared at the end of ``path``."""
         shape = self
@@ -133,15 +153,18 @@ class Shape:
             shape = shape.item() if index else shape
         return shape
 
-    def declares(self, path: Path) -> bool:
-        """Whether the contract has ``path``, so that its absence is an answer."""
+    def declares(self, path: Path) -> bool | None:
+        """Whether the contract has ``path``; ``None`` when it does not settle that."""
         shape = self
         for key, index in path:
             if key:
                 if find_key(shape.names(), key) is None:
-                    return False
+                    return False if shape.known else None
                 shape = shape.key(key)
-            shape = shape.item() if index else shape
+            if index:
+                if not shape.lists:
+                    return False if shape.known else None
+                shape = shape.item()
         return True
 
 
@@ -196,27 +219,33 @@ class Level:
     @property
     def records(self) -> list[dict[str, Any]]:
         """The objects here."""
-        found = self.value if isinstance(self.value, list) else [self.value]
-        return [item for item in found if isinstance(item, dict)]
+        found, todo = [], [self.value]
+        while todo:
+            value = todo.pop()
+            if isinstance(value, list):
+                todo += reversed(value)
+            elif isinstance(value, dict):
+                found.append(value)
+        return found
 
 
 def levels(value: Any, shape: Shape) -> Iterator[Level]:
     """Yield ``value`` and what it wraps, outermost first.
 
     An object with one key is a wrapper. One with more keys may still wrap a list of rows
-    or a record (``{"items": [...], "total": 2}``) unless two wrappers already led to it:
-    then it is the record itself, and its lists belong to it.
+    or a record (``{"items": [...], "total": 2}``) unless it has an ``id`` or two wrappers
+    already led to it: then it is the record itself, and its lists belong to it.
     """
     wrappers = 0
     where: Path = ()
     while True:
         if isinstance(value, list):
-            shape = shape.item()
+            shape = shape.items_of(value)
         yield Level(where, value, shape)
         if not isinstance(value, dict) or wrappers > 3:
             return
         only = len(value) == 1
-        if not only and wrappers > 1:
+        if not only and (wrappers > 1 or "id" in value):
             return
         lists = [k for k, v in value.items() if isinstance(v, list)]
         objects = [k for k, v in value.items() if isinstance(v, dict)]
@@ -238,6 +267,8 @@ class Picker:
 
     paths: dict[str, Path]
     shape: Shape
+    items: bool = False
+    """Whether ``shape`` is that of one item of the lists it gets, not of the whole."""
     around: list[Level] = field(default_factory=list)
     seen: dict[str, set[str]] = field(default_factory=dict)
     sample: dict[str, Any] = field(default_factory=dict)
@@ -259,51 +290,54 @@ class Picker:
         """Pick from a whole response: in the outermost object that has one of the keys."""
         if not isinstance(value, dict | list):
             return value
-        found = list(levels(value, self.shape))
-        heads = [path[:1] for path in self.paths.values()]
-        chosen = next((level for level in found if self._fits(level, heads)), None)
+        if self.items and isinstance(value, list):
+            found = [Level((), value, self.shape)]
+        else:
+            found = list(levels(value, self.shape))
+        heads = [path[0][0] for path in self.paths.values() if path[0][0]]
+        # A plain wrapper that declares a key but lacks it gives way to what it wraps.
+        chosen = next(
+            (
+                level
+                for level in found
+                if self._holds(level, heads)
+                or (not _is_wrapper(level.value) and self._declares(level, heads))
+            ),
+            next((level for level in found if self._declares(level, heads)), None),
+        )
         if chosen is None:
-            if isinstance(value, list) and not self._objects(value):
-                return value  # a list of plain values, or none at all
             chosen = found[-1]
-            if chosen.value is None:
-                return value
             self.around = found[:-1]
         self.shape = chosen.shape
         picked = self.item(chosen.value)
-        if chosen.value == []:  # no data to look the keys up in, so only the contract can
-            for name in self.paths:
-                self.seen.setdefault(name, set()).add(ABSENT if self.shape.names() else UNKNOWN)
         self.check()
-        return picked
+        return value if chosen.value is None else picked
 
     @staticmethod
-    def _objects(value: list[Any]) -> bool:
-        return any(isinstance(item, dict) for item in value)
+    def _holds(level: Level, heads: Sequence[str]) -> bool:
+        return any(find_key(record, head) is not None for record in level.records for head in heads)
 
     @staticmethod
-    def _fits(level: Level, heads: Sequence[Path]) -> bool:
-        return any(
-            level.shape.declares(((head[0][0], None),))
-            or any(read(record, head)[1] != ABSENT for record in level.records)
-            for head in heads
-            if head[0][0]
-        )
+    def _declares(level: Level, heads: Sequence[str]) -> bool:
+        return any(level.shape.declares(((head, None),)) for head in heads)
 
     def check(self) -> None:
-        """Refuse keys that no result had, unless the contract says they are optional."""
-        unknown = [
-            name
-            for name, path in self.paths.items()
-            if ABSENT in self.seen.get(name, ())
-            and FOUND not in self.seen[name]
-            and not self.shape.declares(path)
-        ]
+        """Refuse keys that no result had, unless the contract says they are optional.
+
+        Without data to look in (no results, or ``null`` on the way), a key is refused
+        only when the contract rules it out.
+        """
+        unknown = []
+        for name, path in self.paths.items():
+            states = self.seen.get(name, {UNKNOWN})
+            declared = self.shape.declares(path)
+            if FOUND not in states and (declared is False or (ABSENT in states and not declared)):
+                unknown.append(name)
         if unknown:
             raise PickError(self._explain(unknown))
 
     def _explain(self, unknown: Sequence[str]) -> str:
-        here = list(dict.fromkeys([*self.sample, *self.shape.names()]))
+        here = list(dict.fromkeys([*map(str, self.sample), *self.shape.names()]))
         nested = [
             f"{key}{'[]' if isinstance(value, list) else ''}.{inner}"
             for key, value in self.sample.items()
@@ -319,12 +353,19 @@ class Picker:
         message = f"pick: no result has the key {', '.join(map(repr, unknown))}"
         if close:
             message += f"; did you mean {', '.join(dict.fromkeys(close))}"
-        lists = [here, *(list(level.value) for level in self.around if len(level.value) > 1)]
+        lists = [
+            here,
+            *(list(level.value) for level in self.around if not _is_wrapper(level.value)),
+        ]
         keys = list(dict.fromkeys(str(key) for names in lists for key in names))
         more = f", ... ({len(keys)} keys)" if len(keys) > MAX_KEYS else ""
         return (
             f"{message}{'?' if close else '.'} Available keys: {', '.join(keys[:MAX_KEYS])}{more}"
         )
+
+
+def _is_wrapper(value: Any) -> bool:
+    return isinstance(value, dict) and len(value) == 1
 
 
 def picker(
@@ -351,7 +392,7 @@ def picker(
             shape = shape.at(next(iter(parse(query).values()), ()))
             if "[]" in query:  # the matches come as a list of their own
                 return Picker(paths, _listed(shape))
-    return Picker(paths, shape)
+    return Picker(paths, shape, items)
 
 
 def _listed(shape: Shape) -> Shape:
@@ -369,7 +410,9 @@ def drop_keys(value: Any, keys: Sequence[str], keep: Picker | None = None) -> An
     wanted = [key for key in keys if plain(key) not in asked]
     if not wanted:
         return value
-    drop = {*wanted, *(re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower() for key in wanted)}
+    # A leading underscore is part of the name: ``_links`` must not drop ``links``.
+    names = [key for key in wanted if re.match(r"[A-Za-z0-9]", key)]
+    drop = {*wanted, *(Name.parse(key).snake for key in names)}
 
     def walk(item: Any) -> Any:
         if isinstance(item, dict):
