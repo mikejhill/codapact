@@ -117,7 +117,8 @@ class Tool:
             "pick": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": 'Keep only these keys of each result object, e.g. ["id", "name"]',
+                "description": "Keep only these keys of the result, or of each object in its list, "
+                'e.g. ["id", "name"]. Name keys inside others by path: "owner.name", "items[].id"',
             }
         }
         if self.meta.get("paginated"):

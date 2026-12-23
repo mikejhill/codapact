@@ -35,10 +35,6 @@ from codapact.runtime.cli import (
     CliRuntime,
     DryRun,
     Failure,
-    _pick_target,
-    drop_keys,
-    pick,
-    select,
 )
 from codapact.runtime.errors import AuthError, CredentialCommandError, GraphQLResponseError
 from codapact.runtime.mcp_tools import (
@@ -49,12 +45,14 @@ from codapact.runtime.mcp_tools import (
     launch_line,
     offered,
 )
+from codapact.runtime.picking import Picker, PickError, drop_keys, parse, picker
 from codapact.runtime.protocols.base import MISMATCHES
 from codapact.runtime.protocols.http import redact_secrets
 
 MAX_PARALLEL = 8
 MAX_FOUND = 20
 MAX_REPORTED = 5
+MADE = "The change is made; do not repeat the call. {}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +63,8 @@ class Outcome:
     failed: bool = False
     partial: bool = False
     """Whether reading stopped early because the result is already too long to show."""
+    note: str = ""
+    """What the model should know about a result that is not quite what it asked for."""
 
 
 @dataclass(slots=True)
@@ -114,7 +114,8 @@ class Session:
         self.make_client = make_client
         self.err = err
         self.max_chars = max_chars
-        self.slim = runtime.slim if runtime.slim and runtime._switch(args, "slim") else ()
+        # A model pays for every key it reads, so boilerplate goes unless a person keeps it.
+        self.slim = runtime.slim if runtime.slim and runtime._switch(args, "slim", True) else ()
         self._shared: dict[str, Any] | None = None
         self._state: Any = None
         self._lock = threading.Lock()
@@ -155,7 +156,7 @@ class Session:
             missing = tool.missing(args)
             if missing:
                 raise CodapactError(f"missing required arguments: {', '.join(missing)}")
-            _check_paths(args.pick)
+            parse(args.pick or "")  # after the request, a write would look failed
             self.runtime._guard_read_only(args)  # may have been turned on since the start
             options = self.options(args, tool.api)
             try:
@@ -189,22 +190,48 @@ class Session:
         client = self.make_client({**options, "hooks": hooks})
         result = tool.leaf.parser.get_default("handler")(client, args)
         if isinstance(result, Iterable) and not isinstance(result, dict | list | str | bytes):
-            return self._first_items(result, args.pick)
-        result = drop_keys(result, self.slim)
-        if args.pick:
-            result = pick(_pick_target(result, args.pick), args.pick)
-        return Outcome(self._text(result, tool))
+            return self._first_items(result, tool, args.pick)
+        keep = self._picker(tool, args.pick)
+        result = drop_keys(result, self.slim, keep)
+        note = ""
+        if keep:
+            try:
+                result = keep.result(result)
+            except PickError as error:
+                if tool.effect == "read":
+                    raise
+                note = MADE.format(error)
+        return Outcome(self._text(result, tool), note=note)
 
-    def _first_items(self, items: Iterable[Any], keys: str | None) -> Outcome:
+    @staticmethod
+    def _picker(tool: Tool, keys: str | None, *, items: bool = False) -> Picker | None:
+        return picker(keys, lambda: tool.api, str(tool.meta.get("operation")), items=items)
+
+    def _first_items(self, items: Iterable[Any], tool: Tool, keys: str | None) -> Outcome:
         """Read items until there are no more, or more than can be shown."""
         found: list[str] = []
         size = 1
+        partial = False
+        keep = self._picker(tool, keys, items=True)
         for item in items:
-            found.append(_json(pick(drop_keys(item, self.slim), keys)))
+            shown = drop_keys(item, self.slim, keep)
+            found.append(_json(keep.item(shown) if keep else shown))
             size += len(found[-1]) + 1
             if size > self.max_chars:
-                return Outcome(f"[{','.join(found)}]", partial=True)
-        return Outcome(f"[{','.join(found)}]")
+                partial = True
+                break
+        note = ""
+        if keep:
+            try:
+                keep.check()
+            except PickError as error:
+                if tool.effect != "read":
+                    note = MADE.format(error)
+                elif partial:  # a later item may have the key
+                    note = f"In the items read so far: {error}"
+                else:
+                    raise
+        return Outcome(f"[{','.join(found)}]", partial=partial, note=note)
 
     def _text(self, result: Any, tool: Tool) -> str:
         if result is None:
@@ -253,17 +280,6 @@ class Session:
             lines.append(f"{len(mismatches) - MAX_REPORTED} more mismatches")
         for line in lines:
             print(f"{self.runtime.program}: warning: {tool.name}: {line}", file=self.err)
-
-
-def _check_paths(keys: str | None) -> None:
-    """Refuse a bad ``pick`` before the request: after it, a write would look failed."""
-    for key in (keys or "").split(","):
-        try:
-            select({}, key.strip())
-        except CodapactError:
-            raise CodapactError(
-                f"pick cannot read {key!r}; it takes keys such as name, a.b, a[0] or a[].b"
-            ) from None
 
 
 def _error_body(details: Any) -> str:
@@ -380,6 +396,11 @@ class Catalog:
         }.get(self.access)
         if missing:
             lines.append(missing)
+        if self.session.slim:
+            lines.append(
+                "Results leave these keys out unless pick names them: "
+                f"{', '.join(self.session.slim)}."
+            )
         return "\n".join(line for line in lines if line)
 
     def call(self, name: str, arguments: Mapping[str, Any]) -> Outcome:
@@ -452,6 +473,8 @@ class Catalog:
                 "filter, or read fewer items."
             )
             blocks.append(types.TextContent(type="text", text=note))
+        if outcome.note:
+            blocks.append(types.TextContent(type="text", text=outcome.note))
         return blocks
 
 

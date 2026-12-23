@@ -26,6 +26,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn, TextIO, override
 from urllib.parse import quote, quote_plus
@@ -71,6 +72,8 @@ from codapact.runtime.errors import (
 from codapact.runtime.extensions import extension_method, load_extension
 from codapact.runtime.middleware import Retry
 from codapact.runtime.oauth import TokenStore, default_store
+from codapact.runtime.picking import STEP, Picker, PickError, drop_keys, picker
+from codapact.runtime.picking import parse as parse_picks
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
 from codapact.runtime.trust import KnownServers, parse_origin
 
@@ -1017,8 +1020,8 @@ class CliRuntime:
         if answer.strip().lower() not in {"y", "yes"}:
             raise CodapactError("cancelled")
 
-    def _switch(self, args: argparse.Namespace, key: str) -> bool:
-        """An on/off setting: the flag, then ``<PREFIX>_<KEY>``, then the settings file."""
+    def _switch(self, args: argparse.Namespace, key: str, default: bool = False) -> bool:
+        """An on/off setting: the flag, then ``<PREFIX>_<KEY>``, the settings file, ``default``."""
         file_settings = self._file_settings(getattr(args, "config", None))
         value, where = self._setting(args, file_settings, key)
         env_key = f"{self.env_prefix}_{key.upper()}"
@@ -1029,7 +1032,7 @@ class CliRuntime:
         if value is None or value is False or value is True:
             if value is None and where != "default":
                 raise CodapactError(f"{key} ({where}) must be true or false")
-            return bool(value)
+            return default if value is None else value
         return _on_off(value, key, where)
 
     def _guard_read_only(self, args: argparse.Namespace) -> None:
@@ -2200,8 +2203,11 @@ class CliRuntime:
             client = make_client(self._client_options(args, err))
             query = getattr(args, "query", None)
             fields = getattr(args, "pick", None)
+            parse_picks(fields or "")  # a bad path fails before the request
+            if query:
+                select(None, query)
             caught: list[warnings.WarningMessage] = []
-            streamed = False
+            streamed = items = False
             try:
                 with warnings.catch_warnings(record=True) as recorder:
                     warnings.simplefilter("always", ResponseValidationWarning)
@@ -2212,12 +2218,17 @@ class CliRuntime:
                         ):
                             if fmt == "jsonl" and not query:
                                 streamed = True
+                                keep = self._picker(args, items=True)
                                 for item in result:
-                                    value = pick(drop_keys(item, slim), fields)
+                                    value = drop_keys(item, slim, keep)
+                                    value = keep.item(value) if keep else value
                                     out.write(_jsonl(value))
                                     out.write("\n")
                                     out.flush()
+                                if keep:
+                                    self._picked(args, keep.check, err)
                             else:
+                                items = True
                                 result = list(result)
                     finally:
                         caught.extend(recorder)
@@ -2226,12 +2237,19 @@ class CliRuntime:
                 self._report_mismatches(caught, err)
             if streamed:
                 return EXIT_OK
-            result = drop_keys(result, slim)
+            keep = self._picker(args, items=items, query=query)
+            result = drop_keys(result, slim, keep)
             if query:
-                result = select(result, query, strict=True)
-            elif fields:
-                result = _pick_target(result, fields)
-            result = pick(result, fields)
+                found = self._picked(
+                    args, partial(select, result, query, strict=True), err, _MISSING
+                )
+                if found is _MISSING:
+                    keep = None  # its keys belong to what the query would have found
+                else:
+                    result = found
+            if keep:
+                whole = result
+                result = self._picked(args, lambda: keep.result(whole), err, whole)
         except DryRun as dry:
             render(
                 dry.describe(),
@@ -2254,6 +2272,31 @@ class CliRuntime:
             return self.failure(error, args).emit(p, err)
         render(result, fmt, out, compact=self.compact_json(args, out))
         return EXIT_OK
+
+    def _picked(
+        self,
+        args: argparse.Namespace,
+        pick: Callable[[], Any],
+        err: TextIO,
+        otherwise: Any = None,
+    ) -> Any:
+        """Return what ``pick`` returns; after a change, a key it misses is only a warning."""
+        try:
+            return pick()
+        except PickError as error:
+            if (getattr(args, "meta", None) or {}).get("read_only", True):
+                raise
+            # The change is made: failing now would invite a second one.
+            print(f"{self.program}: warning: {error}", file=err)
+            return otherwise
+
+    def _picker(
+        self, args: argparse.Namespace, *, items: bool = False, query: str | None = None
+    ) -> Picker | None:
+        """Return what applies ``--pick`` to the command's results."""
+        operation = str((getattr(args, "meta", None) or {}).get("operation"))
+        fields = getattr(args, "pick", None)
+        return picker(fields, self.model, operation, items=items, query=query)
 
     def failure(self, error: CodapactError, args: argparse.Namespace) -> Failure:
         """Say what went wrong with a command, in terms of what the caller typed."""
@@ -2541,7 +2584,6 @@ def describe_invalid(error: ValidationError, flags: dict[str, str]) -> str:
     return str(error)
 
 
-_STEP = re.compile(r"(?P<key>[^.\[\]]*)(?P<index>\[(?:-?\d+)?\])?")
 _QUERY_SYNTAX = "--query takes a dotted path: a.b, a[0], a[-1], a[] (not JMESPath)"
 _MISSING = object()
 
@@ -2558,7 +2600,7 @@ def select(value: Any, query: str, *, strict: bool = False) -> Any:
     spread = False
     miss: tuple[str, Any] | None = None  # first step that found nothing, and what it looked in
     for number, raw in enumerate(query.split(".")):
-        step = _STEP.fullmatch(raw)
+        step = STEP.fullmatch(raw)
         if step is None:
             raise CodapactError(f"invalid --query step {raw!r}; {_QUERY_SYNTAX}")
         key, index = step.group("key"), step.group("index")
@@ -2584,7 +2626,7 @@ def select(value: Any, query: str, *, strict: bool = False) -> Any:
         current = nxt
         spread = spread or index == "[]"
     if strict and miss is not None and all(item is _MISSING for item in current):
-        raise CodapactError(_no_match(query, *miss))
+        raise PickError(_no_match(query, *miss))
     found = [None if item is _MISSING else item for item in current]
     return found if spread else found[0]
 
@@ -2691,30 +2733,6 @@ def _cell(value: Any) -> str:
     return text if len(text) <= MAX_CELL else text[: MAX_CELL - 1] + "…"
 
 
-def _pick_target(value: Any, fields: str) -> Any:
-    """Return what ``--pick`` applies to when no ``--query`` is given.
-
-    A response envelope such as ``{"data": {"items": [...], "cursor": 3}}`` is
-    unwrapped to its single list (the rows ``--output table`` shows), unless a
-    picked key names a top-level field of the envelope itself.
-    """
-    if not isinstance(value, dict):
-        return value
-    heads = {name.strip().split(".", 1)[0] for name in fields.split(",") if name.strip()}
-    if heads & set(value):
-        return value
-    current: dict[str, Any] = value
-    for _ in range(3):
-        lists = [v for v in current.values() if isinstance(v, list)]
-        if len(lists) == 1:
-            return lists[0]
-        nested = [v for v in current.values() if isinstance(v, dict)]
-        if len(current) != 1 or not nested:
-            return value
-        current = nested[0]
-    return value
-
-
 GUARDED_SWITCHES = ("--allow-private", "--insecure")
 """Options argparse must not take abbreviated: ``--all`` on a command without paging
 would otherwise turn on ``--allow-private``. Both give up a protection."""
@@ -2752,31 +2770,3 @@ def _name_guarded_switches(parser: argparse.ArgumentParser, words: Sequence[str]
                 if name == "--all":
                     here.error("--all: give it after a paginated command's name")
                 here.error(f"{name}: write {switch} in full")
-
-
-def drop_keys(value: Any, keys: Sequence[str]) -> Any:
-    """``value`` without ``keys`` in any object, at any depth (``--slim``)."""
-    if not keys:
-        return value
-    drop = frozenset(keys)
-
-    def walk(item: Any) -> Any:
-        if isinstance(item, dict):
-            return {k: walk(v) for k, v in item.items() if k not in drop}
-        if isinstance(item, list):
-            return [walk(v) for v in item]
-        return item
-
-    return walk(value)
-
-
-def pick(value: Any, fields: str | None) -> Any:
-    """Keep only ``fields`` (comma-separated dotted paths) of an object or list of objects."""
-    if not fields:
-        return value
-    if isinstance(value, list):
-        return [pick(item, fields) for item in value]
-    if not isinstance(value, dict):
-        return value
-    names = [name.strip() for name in fields.split(",") if name.strip()]
-    return {name: select(value, name) for name in names}
