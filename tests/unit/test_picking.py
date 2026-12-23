@@ -265,7 +265,7 @@ def test_odd_keys_and_huge_indexes_are_pick_errors() -> None:
         ("avatarURLSmall", "avatar_url_small"),
         ("avatar-urls", "avatar_urls"),
         ("icon2x", "icon_2_x"),
-        ("16x16", "16_x_16"),
+        ("16x16", "n16_x_16"),
     ],
 )
 def test_slim_uses_the_names_records_get(key: str, field: str) -> None:
@@ -274,3 +274,53 @@ def test_slim_uses_the_names_records_get(key: str, field: str) -> None:
 
 def test_slim_keeps_a_key_that_differs_by_its_underscore() -> None:
     assert drop_keys({"_links": 1, "links": 2, "é": 3}, ("_links", "é")) == {"links": 2}
+
+
+def test_a_query_over_collected_items_keeps_the_contract() -> None:
+    def shown(value: Any, fields: str, query: str) -> Any:
+        return pick(value, fields, "many", items=True, query=query)
+
+    assert shown([{"id": 1}], "note", "[]") == [{"note": None}]
+    assert shown({"id": 1}, "note", "[0]") == {"note": None}
+    with pytest.raises(PickError):
+        shown([{"id": 1}], "nme", "[]")
+
+
+def test_a_key_outside_the_contract_does_not_fail_for_want_of_data() -> None:
+    def shown(accounts: Any, fields: str) -> Any:
+        return pick({"accounts": accounts, "total": 1}, fields, "many")
+
+    assert shown([{"id": 1, "extra": [{"id": 2}]}], "extra[].id") == [{"extra[].id": [2]}]
+    assert shown([{"id": 1, "extra": []}], "extra[].id") == [{"extra[].id": []}]
+    assert shown([{"id": 1, "nam": None}], "nam.x") == [{"nam.x": None}]
+    assert shown([], "extra[].id") == []
+
+
+def test_optional_keys_of_records_inside_maps_are_null() -> None:
+    api = Api(
+        "m",
+        "1",
+        types=(
+            record("Issue", schema=MapOf(Ref("Kind")), id=TEXT),
+            record("Kind", type=TEXT, items=TEXT),
+            Record("Open", (Field("id", TEXT),), additional=Ref("Kind")),
+        ),
+        operations=(
+            Operation("get", OperationKind.QUERY, (), Ref("Issue")),
+            Operation("open", OperationKind.QUERY, (), Ref("Open")),
+        ),
+    )
+
+    def shown(value: Any, fields: str, operation: str = "get") -> Any:
+        chosen = picker(fields, lambda: api, operation)
+        assert chosen is not None
+        return chosen.result(value)
+
+    issue = {"id": "1", "schema": {"summary": {"type": "string"}}}
+    assert shown(issue, "schema.summary.items") == {"schema.summary.items": None}
+    for wrong in ("schema.summary.itms", "schema.nothing"):
+        with pytest.raises(PickError):
+            shown(issue, wrong)
+    assert shown({"id": "1", "x": {"type": "t"}}, "x.items", "open") == {"x.items": None}
+    with pytest.raises(PickError):
+        shown({"id": "1", "schema": None}, "schema.any.itms")

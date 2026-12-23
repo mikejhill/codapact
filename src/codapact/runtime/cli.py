@@ -26,6 +26,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn, TextIO, override
 from urllib.parse import quote, quote_plus
@@ -2239,7 +2240,13 @@ class CliRuntime:
             keep = self._picker(args, items=items, query=query)
             result = drop_keys(result, slim, keep)
             if query:
-                result = select(result, query, strict=True)
+                found = self._picked(
+                    args, partial(select, result, query, strict=True), err, _MISSING
+                )
+                if found is _MISSING:
+                    keep = None  # its keys belong to what the query would have found
+                else:
+                    result = found
             if keep:
                 whole = result
                 result = self._picked(args, lambda: keep.result(whole), err, whole)
@@ -2273,11 +2280,11 @@ class CliRuntime:
         err: TextIO,
         otherwise: Any = None,
     ) -> Any:
-        """Return what ``pick`` returns; after a change, an unknown key is only a warning."""
+        """Return what ``pick`` returns; after a change, a key it misses is only a warning."""
         try:
             return pick()
         except PickError as error:
-            if (getattr(args, "meta", None) or {}).get("read_only"):
+            if (getattr(args, "meta", None) or {}).get("read_only", True):
                 raise
             # The change is made: failing now would invite a second one.
             print(f"{self.program}: warning: {error}", file=err)
@@ -2619,7 +2626,7 @@ def select(value: Any, query: str, *, strict: bool = False) -> Any:
         current = nxt
         spread = spread or index == "[]"
     if strict and miss is not None and all(item is _MISSING for item in current):
-        raise CodapactError(_no_match(query, *miss))
+        raise PickError(_no_match(query, *miss))
     found = [None if item is _MISSING else item for item in current]
     return found if spread else found[0]
 

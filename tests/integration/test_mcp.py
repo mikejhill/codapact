@@ -229,6 +229,9 @@ def test_an_unknown_pick_fails_a_read_and_annotates_a_write(
     options = ("--base-url", api_url, "--allow-private")
     code, out, err = run_cli(petstore[1], *options, "pets", "create", "--name", "Z", "--pick", "x")
     assert code == 0 and json.loads(out)["name"] == "Z" and "warning: pick: no result" in err
+    words = ("pets", "create", "--name", "Q", "--query", "nope", "--pick", "x")
+    code, out, err = run_cli(petstore[1], *options, *words)
+    assert code == 0 and json.loads(out)["name"] == "Q" and err.count("warning") == 1
     for more in ((), ("--all", "-o", "jsonl"), ("--all",), ("--query", "items[]")):
         words = ("pets", "list", *more, "--pick", "nme")
         code, _, err = run_cli(petstore[1], *options, *words)

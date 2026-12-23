@@ -455,8 +455,10 @@ Wrappers are looked through: `--pick id` works on `{"data": {"account": {"id": .
 `{"items": [{"id": ...}], "total": 2}`, and applies to the outermost object that has one of the
 keys. Name keys inside others by path (`owner.name`, `items[].id`). `displayName` also finds
 `display_name`. A key the contract declares but the result leaves out is `null`; one that
-neither has is an error (exit `2`) listing the keys there are. After a command that changes
-data it is a warning, with the whole result, because the change is made.
+neither has is an error (exit `2`) listing the keys there are. When there is no data to look
+in, only a key that looks like a misspelled one is refused. An object with an `id` is a record:
+its own list needs a path (`comments[].name`). After a command that changes data, a key that
+`--pick` or `--query` does not find is a warning, because the change is made.
 
 `--allow-private` must be written in full: argparse would otherwise read `--all` before the
 command name, or on a command without paging, as `--allow-private`. Both are usage errors.

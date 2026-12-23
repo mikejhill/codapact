@@ -82,11 +82,14 @@ class Shape:
     def __init__(self, api: Api | None, nodes: Sequence[TypeExpr] = ()) -> None:
         """Resolve ``nodes`` to records and lists; a union stands for all its variants."""
         self.api = api
+        self.nodes = tuple(nodes)
         types = {definition.name: definition for definition in api.types} if api else {}
         self.records: list[Record] = []
         self.lists: list[ListOf] = []
+        self.values: list[TypeExpr] = []
+        """What maps, and records open to more keys, hold under any key."""
         self.known = True
-        """Whether the contract settles what is here; not for maps and untyped values."""
+        """Whether the contract settles what is here; not for untyped values."""
         seen: set[str] = set()
         todo = list(nodes)
         if not todo:
@@ -97,16 +100,17 @@ class Shape:
                 todo.append(node.inner)
             elif isinstance(node, ListOf):
                 self.lists.append(node)
-            elif isinstance(node, MapOf) or (
-                isinstance(node, Primitive) and node.scalar is ScalarKind.ANY
-            ):
+            elif isinstance(node, MapOf):
+                self.values.append(node.value)
+            elif isinstance(node, Primitive) and node.scalar is ScalarKind.ANY:
                 self.known = False
             elif isinstance(node, Ref) and node.name not in seen:
                 seen.add(node.name)
                 found = types.get(node.name)
                 if isinstance(found, Record):
                     self.records.append(found)
-                    self.known = self.known and found.additional is None
+                    if found.additional is not None:
+                        self.values.append(found.additional)
                 elif isinstance(found, Alias):
                     todo.append(found.target)
                 elif isinstance(found, Union):
@@ -130,6 +134,8 @@ class Shape:
     def key(self, name: str) -> Shape:
         """Return what is declared under ``name``."""
         known = find_key(self.names(), name)
+        if known is None:
+            return Shape(self.api, self.values)
         return Shape(
             self.api, [f.type for record in self.records for f in record.fields if f.name == known]
         )
@@ -156,16 +162,28 @@ class Shape:
     def declares(self, path: Path) -> bool | None:
         """Whether the contract has ``path``; ``None`` when it does not settle that."""
         shape = self
+        certain: bool | None = True
         for key, index in path:
             if key:
-                if find_key(shape.names(), key) is None:
+                certain = True if find_key(shape.names(), key) is not None else None
+                if certain is None and not shape.values:
                     return False if shape.known else None
                 shape = shape.key(key)
             if index:
                 if not shape.lists:
                     return False if shape.known else None
                 shape = shape.item()
-        return True
+        return certain
+
+    def misspells(self, path: Path) -> bool:
+        """Whether ``path`` has an undeclared key much like a declared one."""
+        shape = self
+        for key, index in path:
+            names = shape.names()
+            if key and find_key(names, key) is None and not shape.values:
+                return bool(difflib.get_close_matches(key, names, n=1))
+            shape = shape.at(((key, index),))
+        return False
 
 
 # ---------------------------------------------------------------- the data's side
@@ -324,14 +342,21 @@ class Picker:
     def check(self) -> None:
         """Refuse keys that no result had, unless the contract says they are optional.
 
-        Without data to look in (no results, or ``null`` on the way), a key is refused
-        only when the contract rules it out.
+        Without data to look in (no results, or ``null`` on the way), only a key that looks
+        misspelled is refused: APIs also return keys their contract does not declare.
         """
         unknown = []
         for name, path in self.paths.items():
             states = self.seen.get(name, {UNKNOWN})
-            declared = self.shape.declares(path)
-            if FOUND not in states and (declared is False or (ABSENT in states and not declared)):
+            head = path[0][0]
+            extra = find_key(self.sample, head) and find_key(self.shape.names(), head) is None
+            if FOUND in states:
+                continue
+            if ABSENT in states:
+                refused = not self.shape.declares(path)
+            else:
+                refused = not extra and self.shape.misspells(path)
+            if refused:
                 unknown.append(name)
         if unknown:
             raise PickError(self._explain(unknown))
@@ -389,6 +414,8 @@ def picker(
     if api is not None and any(op.name == operation for op in api.operations):
         shape = Shape.of_result(api, operation, items=items)
         if query:
+            shape = _listed(shape) if items else shape
+            items = False
             shape = shape.at(next(iter(parse(query).values()), ()))
             if "[]" in query:  # the matches come as a list of their own
                 return Picker(paths, _listed(shape))
@@ -396,8 +423,7 @@ def picker(
 
 
 def _listed(shape: Shape) -> Shape:
-    nodes: list[TypeExpr] = [Ref(record.name) for record in shape.records]
-    return Shape(shape.api, [ListOf(node) for node in [*nodes, *shape.lists]])
+    return Shape(shape.api, [ListOf(node) for node in shape.nodes])
 
 
 def drop_keys(value: Any, keys: Sequence[str], keep: Picker | None = None) -> Any:
@@ -412,7 +438,8 @@ def drop_keys(value: Any, keys: Sequence[str], keep: Picker | None = None) -> An
         return value
     # A leading underscore is part of the name: ``_links`` must not drop ``links``.
     names = [key for key in wanted if re.match(r"[A-Za-z0-9]", key)]
-    drop = {*wanted, *(Name.parse(key).snake for key in names)}
+    snake = [Name.parse(key).snake for key in names]
+    drop = {*wanted, *(f"n{name}" if name[0].isdigit() else name for name in snake)}
 
     def walk(item: Any) -> Any:
         if isinstance(item, dict):
