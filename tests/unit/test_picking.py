@@ -360,3 +360,23 @@ def test_optional_and_unknown_keys_of_listed_records() -> None:
     with pytest.raises(PickError):
         pick(value, "categories[].nte", "month")
     assert drop_keys(value, ()) is value
+
+
+@pytest.mark.parametrize("operation", ["month", "none"])
+@pytest.mark.parametrize("more", [{}, {"server_knowledge": 3}])
+def test_a_record_that_shares_its_wrappers_name(operation: str, more: dict[str, int]) -> None:
+    value = {"data": {"month": MONTH, **more}}
+    assert pick(value, "month,income", operation) == {"month": "May", "income": 5}
+    assert pick(value, "month.month,month.income", operation) == {
+        "month.month": "May",
+        "month.income": 5,
+    }
+    if not more:
+        assert pick(value, "month", operation) == {"month": "May"}
+        with pytest.raises(PickError, match="'incme'; did you mean income"):
+            pick(value, "month,incme", operation)
+
+
+def test_a_list_that_shares_its_wrappers_name_stays_inside_it() -> None:
+    value = {"tags": [{"tags": 1, "id": 2}]}
+    assert pick(value, "tags") == {"tags": value["tags"]}
