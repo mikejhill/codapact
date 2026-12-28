@@ -75,7 +75,7 @@ jobs:
           persist-credentials: false
           # The tag run's own commit, which the CI run above tested.
           ref: ${{ github.sha }}
-      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - run: uv sync --locked
@@ -166,7 +166,7 @@ jobs:
               echo "::error::$name differs from the attached asset; ship a new patch release"; exit 1
             fi
           done
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           # A retry skips files PyPI already has; the next step checks they match this build.
           skip-existing: true
