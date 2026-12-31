@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.27.0](https://github.com/mikejhill/codapact/compare/v0.26.0...v0.27.0) (2026-12-31)
+
+
+### Features
+
+* settle server trust and check the login at auth login ([#162](https://github.com/mikejhill/codapact/issues/162)) ([60c398b](https://github.com/mikejhill/codapact/commit/60c398b525c47db09c29fa3e58667c2e5e3a40ef))
+
 ## [0.26.0](https://github.com/mikejhill/codapact/compare/v0.25.3...v0.26.0) (2026-12-31)
 
 
