@@ -167,7 +167,8 @@ def test_the_list_is_saved_apart_from_certificates(tmp_path: Path) -> None:
     servers = PrivateServers(path)
     servers.add(NAS)
     assert servers.all() == {NAS: "2026-01-01"}  # the first approval stays
-    assert servers.remove(NAS) and not servers.remove(NAS)
+    removed = [servers.remove(NAS), servers.remove(NAS)]
+    assert removed == [True, False]
     path.write_text('{"servers": ["nas.lan"]}')
     with pytest.raises(ConfigError, match="is damaged"):
         servers.allows(NAS)
