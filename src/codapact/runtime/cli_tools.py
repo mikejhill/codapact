@@ -23,7 +23,14 @@ from codapact.core.errors import (
     ResponseTooLargeError,
     TransportError,
 )
-from codapact.core.net import HttpRequest, PrivateAccess, SafeHttpClient, server_url, validate_url
+from codapact.core.net import (
+    HttpRequest,
+    PrivateAccess,
+    SafeHttpClient,
+    is_public_literal,
+    server_url,
+    validate_url,
+)
 from codapact.model.api import (
     Api,
     AuthKind,
@@ -1131,7 +1138,9 @@ class Doctor:
             if private is None or not private.allows(server):
                 hint = f"--allow-private or {self.env_prefix}_ALLOW_PRIVATE=1"
                 detail = f"{url} is plain HTTP; needs {hint}"
-                fix = self._trust_fix(PrivateAddressError(detail, server, (), plaintext=True))
+                fix = ""
+                if not is_public_literal(server):  # a name is not looked up here
+                    fix = self._trust_fix(PrivateAddressError(detail, server, (), plaintext=True))
                 checks.append(Check("base url", "fail", detail, fix=fix))
                 return False
         checks.append(Check("base url", "ok", f"{url} (from {source})"))

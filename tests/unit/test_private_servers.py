@@ -247,8 +247,9 @@ def test_an_explicit_no_switches_saved_servers_off(cli: Cli, url: str) -> None:
     for server in (url, secure):
         assert cli("trust", "allow-private", server)[0] == 0
     assert cli("me", answers="", env=off)[0] == 4 and cli.prompts == ""
-    code, _, err = cli("me", "--base-url", secure, env=off)
-    assert code == 4 and "ruled out by allow_private (env ACME_ALLOW_PRIVATE)" in err
+    for server in (url, secure):
+        code, _, err = cli("me", "--base-url", server, env=off)
+        assert code == 4 and "ruled out by allow_private (env ACME_ALLOW_PRIVATE)" in err
 
 
 def test_without_a_yes_the_error_names_the_command(cli: Cli, url: str) -> None:
@@ -333,6 +334,24 @@ def test_signing_in_without_an_answer_says_what_is_left(url: str, tmp_path: Path
     assert code == 0 and "note" not in json.loads(out)
 
 
+def test_signing_in_goes_by_what_later_commands_find(url: str, tmp_path: Path) -> None:
+    for value, ruled_out in (("1", False), ("0", True)):
+        cli = acme(token_api(url), tmp_path / value)
+        env = {"ACME_ALLOW_PRIVATE": value}
+        for answers, piped in ((None, "token"), ("\ntoken\n", "")):
+            login = (*LOGIN, "--allow-private")
+            code, out, _ = cli(*login, answers=answers, piped=piped, env=env)
+            note = json.loads(out).get("note", "")
+            assert code == 0 and ("ruled out by allow_private (env" in note) == ruled_out
+            assert "trust allow-private" not in note and "Connect to" not in cli.prompts
+        assert (cli("me", env=env)[0] == 4) == ruled_out and saved(cli) == set()
+
+
+def test_signing_in_to_a_relative_server_still_works(tmp_path: Path) -> None:
+    code, out, _ = acme(token_api("/api/v1"), tmp_path)(*LOGIN, piped="token")
+    assert code == 0 and "note" not in json.loads(out)
+
+
 def test_signing_in_needs_no_lookup(tmp_path: Path, names: Resolver) -> None:
     names()  # offline
     code, out, _ = acme(token_api(NAS), tmp_path)(*LOGIN, piped="token")
@@ -346,6 +365,19 @@ def test_doctor_reports_a_private_server(cli: Cli, url: str) -> None:
     cli("trust", "allow-private", url)
     rows = {r["check"]: r for r in json.loads(cli("doctor")[1])}
     assert (rows["base url"]["status"], rows["connectivity"]["status"]) == ("ok", "ok")
+
+
+def test_doctor_offers_no_permission_a_public_address_cannot_get(cli: Cli) -> None:
+    out = cli("doctor", "--offline", "--base-url", "http://1.1.1.1")[1]
+    row = next(r for r in json.loads(out) if r["check"] == "base url")
+    assert row["status"] == "fail" and "trust allow-private" not in json.dumps(row)
+
+
+def test_a_damaged_list_keeps_the_certificate(cli: Cli) -> None:
+    assert cli("trust", "add", "nas.lan", "a" * 64)[0] == 0
+    cli.known.with_name("private_servers.json").write_text("{")
+    code, _, err = cli("trust", "remove", "nas.lan")
+    assert code == 2 and "is damaged" in err and "nas.lan:443" in cli.known.read_text()
 
 
 def test_a_sign_in_server_is_allowed_separately(url: str, tmp_path: Path) -> None:

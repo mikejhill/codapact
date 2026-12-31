@@ -47,7 +47,13 @@ from codapact.core.errors import (
     TransportError,
 )
 from codapact.core.naming import env_variable
-from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient, is_public_literal
+from codapact.core.net import (
+    HttpRequest,
+    HttpResponse,
+    SafeHttpClient,
+    is_public_literal,
+    validate_url,
+)
 from codapact.model.api import (
     Api,
     AuthKind,
@@ -93,6 +99,8 @@ EXIT_CODES = {
     EXIT_INTERRUPTED: "interrupted (Ctrl-C)",
 }
 OUTPUT_FORMATS = ("json", "jsonl", "yaml", "table", "raw")
+ALLOWING = (True, "1", "true", "yes")
+"""Values that turn ``allow_private`` on."""
 JSON_STYLES = ("auto", "pretty", "compact")
 MUTATING_BUILTINS = frozenset(
     {
@@ -982,6 +990,7 @@ class CliRuntime:
         urls = [text] if "://" in text else [f"https://{text}", f"http://{text}"]
         servers = [parse_server(url) for url in urls]
         private = self.private_servers()
+        private.all()  # a damaged list stops the command before the certificate is gone
         dry_run = getattr(args, "dry_run", False)
         name = servers[0].partition("://")[2]
         result: dict[str, Any] = {"server": name if len(servers) > 1 else servers[0]}
@@ -1160,14 +1169,15 @@ class CliRuntime:
         allow_private, sources["allow_private"] = self._setting(
             args, file_settings, "allow_private"
         )
-        if allow_private in (True, "1", "true", "yes"):
+        if allow_private in ALLOWING:
             options["allow_private"] = True
         # Accepting a server saves it, which read-only mode rules out.
         asking = not self._switch(args, "read_only") and self._can_ask()
-        if allow_private is None:  # an explicit "false" also rules out the saved servers
-            options["private_access"] = self.private_servers(
-                ask=self._ask_private if asking else None
-            )
+        options["private_access"] = (
+            self.private_servers(ask=self._ask_private if asking else None)
+            if allow_private is None
+            else PrivateServers(None)  # an explicit "false" also rules out the saved servers
+        )
         insecure, sources["insecure"] = self._setting(args, file_settings, "insecure")
         if insecure is not None and _on_off(insecure, "insecure", sources["insecure"]):
             options["insecure"] = True
@@ -1237,9 +1247,8 @@ class CliRuntime:
 
     def _private_hint(self, args: argparse.Namespace, error: PrivateAddressError) -> str:
         """Say how a person allows the private server a command was refused for."""
-        settings = self._file_settings(getattr(args, "config", None))
-        value, source = self._setting(args, settings, "allow_private")
-        if value is not None and not source.startswith("flag"):
+        value, source = self._lasting_allow_private(args)
+        if value is not None:
             return f"private servers are ruled out by allow_private ({source}); a person set it"
         if getattr(args, "trust_commands", True) and self.private_servers().path is not None:
             return (
@@ -1251,8 +1260,13 @@ class CliRuntime:
             "addresses and plain HTTP on any server"
         )
 
+    def _lasting_allow_private(self, args: argparse.Namespace) -> tuple[Any, str]:
+        """Return ``allow_private`` as later commands find it: without this one's flag."""
+        settings = self._file_settings(getattr(args, "config", None))
+        return self._setting(argparse.Namespace(), settings, "allow_private")
+
     def _settle_private(
-        self, args: argparse.Namespace, options: Mapping[str, Any], source: str, site: str
+        self, args: argparse.Namespace, options: Mapping[str, Any], site: str
     ) -> str:
         """Ask at sign-in whether later commands may reach a private ``site``.
 
@@ -1260,12 +1274,16 @@ class CliRuntime:
         next command would be the first to be refused. Returns how to prevent that when
         nobody allowed the server, else "".
         """
-        if source.startswith("flag"):
-            servers = self.private_servers(self._ask_private if self._can_ask() else None)
-        else:
-            servers = options.get("private_access")
-        if servers is None:  # the environment or the settings file decides
+        try:
+            validate_url(site)
+        except ConfigError:  # the contract's relative or placeholder URL: no server yet
             return ""
+        lasting, _ = self._lasting_allow_private(args)
+        if lasting in ALLOWING:
+            return ""
+        servers = options["private_access"]
+        if options.get("allow_private") and lasting is None:  # by the flag
+            servers = self.private_servers(self._ask_private if self._can_ask() else None)
         try:
             SafeHttpClient(private=servers).permit(site)
         except PrivateAddressError as error:
@@ -2014,7 +2032,7 @@ class CliRuntime:
             base_url_source=sources.get("base_url", ""),
             fallback_base_url=str(file_settings.get("base_url") or contract),
             base_url=str(options.get("base_url") or contract),
-            settle_private=partial(self._settle_private, args, options, sources["allow_private"]),
+            settle_private=partial(self._settle_private, args, options),
             show_steps=_error_format.get() != "json",  # a JSON error stays parseable
         )
         try:
