@@ -238,7 +238,15 @@ def test_first_use_is_allowed_once(cli: Cli, url: str) -> None:
     assert saved(cli) == {url} and not cli.known.exists()
     assert cli("me", answers="")[0] == 0 and cli.prompts == ""
     assert cli("me")[0] == 0
-    code, _, err = cli("me", env={"ACME_ALLOW_PRIVATE": "0"})  # an explicit no wins
+
+
+def test_an_explicit_no_switches_saved_servers_off(cli: Cli, url: str) -> None:
+    off = {"ACME_ALLOW_PRIVATE": "0"}
+    secure = url.replace("http:", "https:")
+    for server in (url, secure):
+        assert cli("trust", "allow-private", server)[0] == 0
+    assert cli("me", answers="", env=off)[0] == 4 and cli.prompts == ""
+    code, _, err = cli("me", "--base-url", secure, env=off)
     assert code == 4 and "ruled out by allow_private (env ACME_ALLOW_PRIVATE)" in err
 
 
