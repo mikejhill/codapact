@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.26.0](https://github.com/mikejhill/codapact/compare/v0.25.3...v0.26.0) (2026-12-31)
+
+
+### Features
+
+* remember approved private servers one by one ([#159](https://github.com/mikejhill/codapact/issues/159)) ([83b35c4](https://github.com/mikejhill/codapact/commit/83b35c476b9db24d7dcdf6e6adb537acb303f8b4))
+
 ## [0.25.3](https://github.com/mikejhill/codapact/compare/v0.25.2...v0.25.3) (2026-12-23)
 
 
