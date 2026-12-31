@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 from collections.abc import Callable, Generator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +14,14 @@ import pytest
 
 from codapact.core.errors import ConfigError, PrivateAddressError, TransportError
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient, is_public_literal
-from codapact.model.api import Api
+from codapact.model.api import Api, AuthKind
 from codapact.runtime import Retry, RuntimeClient
+from codapact.runtime.cli_tools import Check, Doctor
+from codapact.runtime.credentials import AuthContext
+from codapact.runtime.errors import AuthError, GraphQLResponseError
 from codapact.runtime.trust import PrivateServers, parse_server
 from tests.support import json_response, openapi, serve
-from tests.unit.test_certificates import Cli, me_api
+from tests.unit.test_certificates import Cli, Site, me_api
 
 NAS = "https://nas.lan:8443"
 Resolver = Callable[..., None]
@@ -41,8 +46,21 @@ def names(monkeypatch: pytest.MonkeyPatch) -> Resolver:
     return resolve
 
 
+class Reached(Exception):
+    """The policy let the connection through."""
+
+
 def permit(url: str, private: PrivateServers | None, **options: Any) -> None:
-    SafeHttpClient(private=private, trust_env=False, **options).permit(url)
+    """Apply the private-network policy to ``url`` without a connection."""
+
+    def connect(*_: object) -> None:
+        raise Reached
+
+    client = SafeHttpClient(private=private, trust_env=False, **options)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("codapact.core.net._connect", connect)
+        with contextlib.suppress(Reached):
+            client.reach(url)
 
 
 def allowing(*servers: str) -> PrivateServers:
@@ -134,7 +152,7 @@ def test_a_declined_server_is_asked_about_once_per_run(names: Resolver) -> None:
 
 
 def test_through_a_proxy_only_literal_addresses_are_known(names: Resolver) -> None:
-    names()
+    names(proxy="203.0.113.9")
     proxy = {"proxy": "http://proxy.lan:3128"}
     nobody = PrivateServers(None)
     permit(NAS, nobody, **proxy)  # the proxy resolves it
@@ -332,6 +350,221 @@ def test_signing_in_without_an_answer_says_what_is_left(url: str, tmp_path: Path
     assert saved(cli) == set()
     code, out, _ = cli(*LOGIN, piped="token", env={"ACME_ALLOW_PRIVATE": "1"})
     assert code == 0 and "note" not in json.loads(out)
+
+
+def test_signing_in_settles_everything_the_next_command_needs(tmp_path: Path) -> None:
+    site = Site()
+    with serve(site.answer, site.context) as url:
+        site.url = url
+        for switch in ((), ("--insecure",), ("--allow-private", "--insecure")):
+            cli = acme(token_api(url), tmp_path / str(len(switch)))
+            code, out, _ = cli(*LOGIN, *switch, answers="y\ny\ntoken\n")
+            result = json.loads(out)
+            assert code == 0 and "note" not in result
+            assert (
+                result["verified"] is True and result["check"] == "accepted by GET /me as name me"
+            )
+            assert "Connect to this server?" in cli.prompts
+            assert "Trust this certificate?" in cli.prompts
+            assert cli("me")[0] == 0  # as an agent runs it
+        site.renew()
+        code, out, _ = cli(*LOGIN, answers="\nreplace\ntoken\n")
+        assert code == 0 and json.loads(out)["verified"] is True and cli("me")[0] == 0
+
+
+def test_signing_in_without_a_terminal_names_every_step_left(tmp_path: Path) -> None:
+    site = Site()
+    with serve(site.answer, site.context) as url:
+        cli = acme(token_api(url), tmp_path)
+        code, out, _ = cli(*LOGIN, piped="token")
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is False and "trust allow-private" in result["note"]
+        code, out, _ = cli(*LOGIN, "--allow-private", piped="token")
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is False and "is not trusted" in result["check"]
+        assert "trust allow-private" in result["note"] and "trust add" in result["note"]
+        code, out, _ = cli(*LOGIN, "--allow-private", "--insecure", piped="token")
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is True and "trust add" in result["note"]
+        assert saved(cli) == set() and not cli.known.exists()
+
+
+def test_signing_in_with_a_wrong_token_fails(tmp_path: Path) -> None:
+    def refuse(request: HttpRequest) -> HttpResponse:
+        good = request.headers.get("Authorization") == "Bearer good"
+        return json_response(200 if good else 401, {"name": "me"})
+
+    with serve(refuse) as url:
+        cli = acme(token_api(url), tmp_path)
+        allowed = {"ACME_ALLOW_PRIVATE": "1"}
+        code, out, err = cli(*LOGIN, piped="wrong", env=allowed)
+        assert (code, out) == (3, "")
+        assert "the login is saved, but it does not work: rejected by GET /me (HTTP 401)" in err
+        assert "acme auth login --profile default" in err
+        code, _, err = cli(*LOGIN, "--error-format", "json", piped="wrong", env=allowed)
+        assert code == 3 and json.loads(err)["error"]["type"] == "auth"
+        # Another credential that works must not hide that this one does not.
+        for other in ({"ACME_KEY": "good"}, {"ACME_KEY_COMMAND": "echo good"}):
+            assert cli(*LOGIN, piped="wrong", env=allowed | other)[0] == 3
+            code, out, _ = cli(*LOGIN, piped="good", env=allowed | other)
+            result = json.loads(out)
+            assert code == 0 and result["verified"] is True
+            assert f"commands use {next(iter(other))} instead of this login" in result["note"]
+        for bad in ("to\u2014ken", "to\rken"):
+            code, _, err = cli(*LOGIN, piped=bad, env=allowed)
+            assert code == 3 and "not saved: the credential for key" in err
+            code, _, err = cli("me", env=allowed | {"ACME_KEY": bad})
+            assert code == 4 and "characters HTTP cannot carry" in err and "ken" not in err
+        code, out, _ = cli(*LOGIN, "--dry-run", piped="good", env=allowed)
+        assert code == 0 and "not checked: --dry-run" in json.loads(out)["check"]
+        code, out, _ = cli(*LOGIN, piped="good", env=allowed)
+        assert code == 0 and json.loads(out)["verified"] is True
+
+
+def test_signing_in_while_the_server_is_down_is_saved(tmp_path: Path) -> None:
+    cli = acme(token_api("http://127.0.0.1:1"), tmp_path)
+    code, out, _ = cli(*LOGIN, piped="token", env={"ACME_ALLOW_PRIVATE": "1"})
+    result = json.loads(out)
+    assert code == 0 and result["verified"] is False and "note" not in result
+    assert "not checked: HTTP request failed" in result["check"]
+
+
+def test_signing_in_says_why_a_login_was_not_checked(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = {"ACME_ALLOW_PRIVATE": "1"}
+
+    def check(cli: Cli, *argv: str, **env: str) -> str:
+        code, out, _ = cli(*argv, piped="token", env=allowed | env)
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is False
+        return str(result["check"])
+
+    cli = acme(token_api(url), tmp_path)
+    memory = check(cli, *LOGIN, ACME_CREDENTIAL_STORE="memory")
+    assert memory == "not checked: ACME_CREDENTIAL_STORE=memory keeps no login"
+    # A command is not run: it could fail with a secret in its message, or ask a person.
+    ran = "codapact.runtime.credentials._run"
+    monkeypatch.setattr(ran, lambda _: pytest.fail("ran the command"))
+    for command in ("print-token", 'unclosed "quote'):
+        env = allowed | {"ACME_KEY_COMMAND": command}
+        code, out, _ = cli(*LOGIN, piped="t", env=env)
+        assert code == 0 and json.loads(out)["verified"] is True
+    pair = {"ACME_KEY_USERNAME": "other", "ACME_KEY_PASSWORD": "pw"}
+    login = ("auth", "login", "--username", "me", "--with-token")
+    basic = acme(basic_api(url), tmp_path / "pair")
+    for env, expected in ((pair, True), ({"ACME_KEY_PASSWORD": "pw"}, False)):
+        code, out, _ = basic(*login, piped="pw", env=allowed | env)
+        assert (
+            code == 0 and ("ACME_KEY_USERNAME and" in json.loads(out).get("note", "")) == expected
+        )
+    cli.auth_config = {"key": {"fields": {"pin": {}}}}
+    fields = ("auth", "login", "--field", "pin=1")
+    assert "set ACME_AUTH_PLUGIN" in check(cli, *fields)
+    plugin = {"ACME_AUTH_PLUGIN": "tests.unit.test_private_servers:pin_plugin"}
+    assert "ACME_KEY_PIN in the environment" in check(cli, *fields, ACME_KEY_PIN="2", **plugin)
+    code, out, _ = cli(*fields, env=allowed | plugin)
+    assert code == 0 and json.loads(out)["verified"] is True
+    plugin = {"ACME_AUTH_PLUGIN": "tests.unit.test_private_servers:other_plugin"}
+    assert "does not sign in to key" in check(cli, *fields, **plugin)
+    plugin = {"ACME_AUTH_PLUGIN": "tests.unit.test_private_servers:strict_plugin"}
+    strict = acme(token_api(url), tmp_path / "strict")
+    strict.auth_config = cli.auth_config
+    code, _, err = strict(*fields, env=allowed | plugin)
+    assert code == 3 and "that pin is wrong" in err
+    cli.auth_config = {"key": {"browser": {"login_url": url, "cookies": ["sid"]}}}
+    with monkeypatch.context() as patch:
+        login = "codapact.runtime.cli_auth.AuthCommands.login"
+        patch.setattr(login, lambda *_: {"scheme": "key"})
+        code, out, _ = cli("auth", "login", env=allowed)
+    assert code == 0 and "verified" not in json.loads(out)  # the sign-in page accepted it
+    cli = acme(basic_api(url), tmp_path / "basic")
+    asked = check(cli, "auth", "login", "--username", "me", "--no-save-secret")
+    assert asked == "not checked: the password is asked when a command needs it"
+    code, out, _ = cli(
+        *("auth", "login", "--username", "me", "--no-save-secret"), answers="\n", env=allowed
+    )
+    assert code == 0 and "the password is asked" in json.loads(out)["check"]
+    doctor = Doctor("acme", "1", "ACME", {}, lambda: cli.api, lambda: ({}, {}), lambda: ROW)
+    assert doctor.check_login(cli.api, "key", "", "default", None).status == "skip"
+
+
+def pin_plugin(context: AuthContext) -> dict[str, str]:
+    """Send the declared field as the token."""
+    return {"key": context.fields("key", required=False).get("pin", "")}
+
+
+def other_plugin(_: AuthContext) -> dict[str, str]:
+    """Serve another scheme only."""
+    return {"other": "token"}
+
+
+def strict_plugin(context: AuthContext) -> dict[str, str]:
+    """Refuse the declared field once it is saved."""
+    if context.fields("key", required=False):
+        raise AuthError("that pin is wrong")
+    return {}
+
+
+def test_signing_in_with_oauth_uses_the_token_just_issued(tmp_path: Path) -> None:
+    issued: list[str] = []
+
+    def api_server(request: HttpRequest) -> HttpResponse:
+        if request.url.endswith("/token"):
+            issued.append(request.url)
+            token = {"access_token": "issued", "token_type": "Bearer", "expires_in": 20}
+            return json_response(200, token)
+        return json_response(200, {"name": "me"})
+
+    with serve(api_server) as url:
+        cli = acme(me_api(url, url + "/token"), tmp_path)
+        env = {"ACME_ALLOW_PRIVATE": "1"}
+        env |= {"ACME_SSO_CLIENT_ID": "id", "ACME_SSO_CLIENT_SECRET": "s3cret"}
+        login = ("auth", "login", "--flow", "client_credentials")
+        result = json.loads(cli(*login, env=env)[1])
+        assert result["verified"] is True and "note" not in result and len(issued) == 1
+        result = json.loads(cli(*LOGIN, piped="token", env=env)[1])
+        assert "commands use the configured OAuth client credentials" in result["note"]
+        assert result["verified"] is True and len(issued) == 1
+
+
+def test_signing_in_to_an_endpoint_with_a_query(url: str, tmp_path: Path) -> None:
+    cli = acme(token_api(url + "/api?tenant=1"), tmp_path)
+    code, out, _ = cli(*LOGIN, piped="token")
+    assert code == 0 and f"trust allow-private {url}" in json.loads(out)["note"]
+
+
+def test_a_login_check_never_repeats_what_a_graphql_server_says(tmp_path: Path) -> None:
+    api = token_api(NAS)
+
+    def call(*_: str) -> None:
+        raise GraphQLResponseError("get_me", [{"message": "bad token s3cret"}], None)
+
+    doctor = Doctor("acme", "1", "ACME", {}, lambda: api, lambda: ({}, {}), lambda: ROW, call=call)
+    found = doctor.check_login(api, "key", "saved login", "default", None)
+    assert (found.status, found.code) == ("fail", 1) and "s3cret" not in found.detail
+
+
+def test_signing_in_over_plain_http_uses_the_flag(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("http_proxy", url)  # which resolves the name, so nobody knows its address
+    cli = acme(token_api("http://api.example"), tmp_path)
+    code, out, _ = cli(*LOGIN, "--allow-private", piped="token")
+    result = json.loads(out)
+    assert code == 0 and result["verified"] is True
+    assert "later commands refuse this server: plaintext HTTP" in result["note"]
+
+
+ROW = Check("config", "ok", "")
+
+
+def basic_api(url: str) -> Api:
+    """``GET /me`` with a username and password."""
+    api = token_api(url)
+    (scheme,) = api.auth_schemes
+    return replace(api, auth_schemes=(replace(scheme, kind=AuthKind.BASIC),))
 
 
 def test_signing_in_goes_by_what_later_commands_find(url: str, tmp_path: Path) -> None:

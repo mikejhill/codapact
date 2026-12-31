@@ -42,6 +42,7 @@ from codapact.core.certificates import (
 from codapact.core.errors import (
     CodapactError,
     ConfigError,
+    PlaintextError,
     PrivateAddressError,
     ResponseTooLargeError,
     TransportError,
@@ -63,10 +64,16 @@ from codapact.runtime import cli_auth, cli_tools, mcp_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
 from codapact.runtime.arguments import NULL
-from codapact.runtime.auth import ChainAuth, EnvAuth, FunctionAuthenticator
+from codapact.runtime.auth import (
+    AuthProvider,
+    ChainAuth,
+    EnvAuth,
+    FunctionAuthenticator,
+    StaticAuth,
+)
 from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES, RuntimeClient
 from codapact.runtime.credentials import cli_auth as build_cli_auth
-from codapact.runtime.credentials import field_specs
+from codapact.runtime.credentials import field_specs, field_variable, scheme_settings
 from codapact.runtime.errors import (
     ApiError,
     AuthError,
@@ -891,10 +898,11 @@ class CliRuntime:
         add = actions.add_parser(
             "add",
             help="trust one certificate for one server",
-            description="Trust the certificate with this fingerprint for this server, in place "
-            "of the one accepted before. Take the fingerprint from the server itself, not "
-            "from an error message: openssl x509 -in CERT.pem -noout -fingerprint -sha256. "
-            f"Example: {p} trust add nas.lan:8443 AA:BB:...",
+            description="Connect to this server, show its certificate's fingerprint, and ask "
+            "whether to trust it, in place of the one accepted before. This needs a terminal. "
+            "A script names the fingerprint instead, taken from the server itself, not from an "
+            "error message: openssl x509 -in CERT.pem -noout -fingerprint -sha256. "
+            f"Examples: {p} trust add nas.lan:8443; {p} trust add nas.lan:8443 AA:BB:...",
         )
         private = actions.add_parser(
             "allow-private",
@@ -913,7 +921,12 @@ class CliRuntime:
         )
         add.add_argument("server", metavar="HOST[:PORT]", help="the server; port 443 if omitted")
         remove.add_argument("server", metavar="SERVER", help="HOST[:PORT] or URL, as listed")
-        add.add_argument("fingerprint", metavar="FINGERPRINT", help="SHA-256, 64 hex digits")
+        add.add_argument(
+            "fingerprint",
+            metavar="FINGERPRINT",
+            nargs="?",
+            help="SHA-256, 64 hex digits, to trust without a question",
+        )
         for sub in (found, add, private, remove):
             self.add_global_options(sub, hidden=True)
             sub.set_defaults(builtin="trust")
@@ -955,13 +968,40 @@ class CliRuntime:
     def _trust_certificate(self, args: argparse.Namespace, known: KnownServers) -> dict[str, Any]:
         """Run ``trust add`` and say what changed."""
         server = parse_origin(args.server)
-        sha256 = parse_fingerprint(args.fingerprint)
+        named = args.fingerprint
+        sha256 = parse_fingerprint(named) if named is not None else ""
         if known.path is None:  # it would be forgotten when this command ends
             raise self._not_saved("accepted certificates", "accept its certificate there")
         dry_run = getattr(args, "dry_run", False)
+        if named is None:
+            return self._trust_presented(args, known, server, ask=not dry_run and self._can_ask())
         before = known.accepted(server) if dry_run else known.add(server, sha256)
         result = {"server": server, "fingerprint": show_fingerprint(sha256)}
         if before is not None and before != sha256:
+            result["replaced"] = show_fingerprint(before)
+        return result
+
+    def _trust_presented(
+        self, args: argparse.Namespace, known: KnownServers, server: str, *, ask: bool
+    ) -> dict[str, Any]:
+        """Offer the certificate ``server`` presents now; refused, it is an error."""
+        settings = self._file_settings(getattr(args, "config", None))
+        options: dict[str, Any] = {}
+        self._resolve_timeout(args, settings, options)
+        self._resolve_private(args, settings, options, asking=ask)
+        before = known.accepted(server)
+        client = SafeHttpClient(
+            allow_private=bool(options.get("allow_private")),
+            timeout=_connect_timeout(options),
+            trust=self.known_servers(ask=self._ask_certificate if ask else None),
+            private=options["private_access"],
+        )
+        client.reach(f"https://{server}")
+        after = known.accepted(server)
+        if after is None or after == before:
+            return {"server": server, "unchanged": "its certificate is already trusted"}
+        result = {"server": server, "fingerprint": show_fingerprint(after)}
+        if before is not None:
             result["replaced"] = show_fingerprint(before)
         return result
 
@@ -1158,25 +1198,11 @@ class CliRuntime:
             options["base_url"] = _site_url(str(base_url))
         else:
             sources["base_url"] = "contract"
-        timeout, sources["timeout"] = self._setting(args, file_settings, "timeout")
-        if timeout:
-            try:
-                options["timeout"] = float(timeout)
-            except ValueError:
-                raise CodapactError(
-                    f"timeout must be a number of seconds, not {timeout!r}"
-                ) from None
-        allow_private, sources["allow_private"] = self._setting(
-            args, file_settings, "allow_private"
-        )
-        if allow_private in ALLOWING:
-            options["allow_private"] = True
+        sources["timeout"] = self._resolve_timeout(args, file_settings, options)
         # Accepting a server saves it, which read-only mode rules out.
         asking = not self._switch(args, "read_only") and self._can_ask()
-        options["private_access"] = (
-            self.private_servers(ask=self._ask_private if asking else None)
-            if allow_private is None
-            else PrivateServers(None)  # an explicit "false" also rules out the saved servers
+        sources["allow_private"] = self._resolve_private(
+            args, file_settings, options, asking=asking
         )
         insecure, sources["insecure"] = self._setting(args, file_settings, "insecure")
         if insecure is not None and _on_off(insecure, "insecure", sources["insecure"]):
@@ -1207,6 +1233,39 @@ class CliRuntime:
             options, file_settings, str(plugin or ""), profile, usernames
         )
         return options, sources
+
+    def _resolve_timeout(
+        self, args: argparse.Namespace, file_settings: dict[str, Any], options: dict[str, Any]
+    ) -> str:
+        """Put the timeout, if one is set, in ``options``; return where it came from."""
+        timeout, source = self._setting(args, file_settings, "timeout")
+        if timeout:
+            try:
+                options["timeout"] = float(timeout)
+            except ValueError:
+                raise CodapactError(
+                    f"timeout must be a number of seconds, not {timeout!r}"
+                ) from None
+        return source
+
+    def _resolve_private(
+        self,
+        args: argparse.Namespace,
+        file_settings: dict[str, Any],
+        options: dict[str, Any],
+        *,
+        asking: bool,
+    ) -> str:
+        """Put which private servers may be reached in ``options``; return its source."""
+        allow_private, source = self._setting(args, file_settings, "allow_private")
+        if allow_private in ALLOWING:
+            options["allow_private"] = True
+        options["private_access"] = (
+            self.private_servers(ask=self._ask_private if asking else None)
+            if allow_private is None
+            else PrivateServers(None)  # an explicit "false" also rules out the saved servers
+        )
+        return source
 
     def profiles(self) -> ProfileIndex:
         """Return the list of saved-login profiles and the default one."""
@@ -1243,7 +1302,7 @@ class CliRuntime:
                 "credentials included."
             )
         lines.append(f"If you accept, {self.program} will allow {problem.server}, no other server.")
-        return self._ask_server(lines, "Connect to this server?")
+        return self._ask_server(lines, "Connect to this server? [y/N]")
 
     def _private_hint(self, args: argparse.Namespace, error: PrivateAddressError) -> str:
         """Say how a person allows the private server a command was refused for."""
@@ -1265,44 +1324,83 @@ class CliRuntime:
         settings = self._file_settings(getattr(args, "config", None))
         return self._setting(argparse.Namespace(), settings, "allow_private")
 
-    def _settle_private(
+    def _settle_server(
         self, args: argparse.Namespace, options: Mapping[str, Any], url: str
-    ) -> str:
-        """Ask at sign-in whether later commands may reach ``url`` if it is private.
+    ) -> cli_auth.Settled:
+        """Connect to ``url`` at sign-in, asking what later commands would need answered.
 
-        A sign-in may send nothing itself, and ``--allow-private`` covers it alone, so the
-        next command would be the first to be refused. Returns how to prevent that when
-        nobody allowed the server, else "".
+        A sign-in may send nothing itself, and ``--allow-private`` and ``--insecure`` cover
+        it alone, so the next command, often an agent's, would be the first to be refused.
         """
         lasting, _ = self._lasting_allow_private(args)
-        if lasting in ALLOWING:
-            return ""
+        flagged = bool(options.get("allow_private")) and lasting not in ALLOWING
         servers = options["private_access"]
-        if options.get("allow_private") and lasting is None:  # by the flag
+        if flagged and lasting is None:
             servers = self.private_servers(self._ask_private if self._can_ask() else None)
-        client = SafeHttpClient(private=servers)
+        settings = self._file_settings(getattr(args, "config", None))
+        insecure, source = self._setting(argparse.Namespace(), settings, "insecure")
+        client = SafeHttpClient(
+            allow_private=lasting in ALLOWING,
+            timeout=_connect_timeout(options),
+            insecure=insecure is not None and _on_off(insecure, "insecure", source),
+            trust=options["trust"],
+            private=servers,
+        )
         try:
             client.proxy_for(url)
-        except ConfigError:  # an unusable proxy: only a request needs to report it
-            return ""
+        except ConfigError as error:  # an unusable proxy: only a request needs to report it
+            return cli_auth.Settled(problem=str(error))
+        todo: list[str] = []
         try:
-            client.permit(url)
-        except PrivateAddressError as error:
-            hint = self._private_hint(args, error)
-            return f"{error.server} has a private address, which later commands refuse; {hint}"
-        except TransportError:
-            pass  # not a private address, or unknown for now
-        return ""
+            try:
+                client.reach(url)
+            except (PlaintextError, PrivateAddressError) as error:
+                private = isinstance(error, PrivateAddressError)
+                if isinstance(error, PrivateAddressError):
+                    todo.append(
+                        f"{error.server} has a private address, which later commands refuse; "
+                        + self._private_hint(args, error)
+                    )
+                if not flagged:
+                    raise
+                dataclasses.replace(client, allow_private=True).reach(url)
+                if not private:  # plain HTTP to an address not known to be private
+                    todo.append(f"later commands refuse this server: {error}")
+        except UntrustedCertificateError as error:
+            todo.append(f"{error}; {self._certificate_hint(args, error)}")
+            problem = "" if options.get("insecure") else str(error)
+            return cli_auth.Settled("; ".join(todo), problem)
+        except TransportError as error:
+            return cli_auth.Settled("; ".join(todo), str(error))
+        return cli_auth.Settled("; ".join(todo))
 
     def _ask_certificate(self, problem: UntrustedCertificateError) -> bool:
-        """Show an unknown certificate and ask whether to trust it; anything but yes is No."""
-        why = f" ({problem.reason})" if problem.reason else ""
-        lines = [
-            f"The certificate of {problem.origin} is not trusted{why}.",
-            f"  SHA-256: {show_fingerprint(problem.fingerprint)}",
-            "Compare this fingerprint with the server's own. A proxy that inspects traffic "
-            "shows its own certificate here.",
-        ]
+        """Show an unknown or changed certificate and ask whether to trust it.
+
+        A changed one can mean an interception, so a habitual "y" does not accept it.
+        """
+        changed = problem.accepted is not None
+        if problem.accepted is not None:
+            advice = (
+                "This is normal if the server's certificate was renewed or replaced, or the "
+                "server was set up again. If you know of no such change, someone may be "
+                "intercepting the connection: do not accept it."
+            )
+            lines = [
+                f"WARNING: the certificate of {problem.origin} has changed since you accepted it.",
+                f"  Accepted SHA-256: {show_fingerprint(problem.accepted)}",
+                f"  Now SHA-256:      {show_fingerprint(problem.fingerprint)}",
+                advice,
+                "To be sure, compare the new fingerprint with the server's own.",
+            ]
+        else:
+            why = f" ({problem.reason})" if problem.reason else ""
+            lines = [
+                f"The certificate of {problem.origin} is not trusted{why}.",
+                f"  SHA-256: {show_fingerprint(problem.fingerprint)}",
+                "Compare this fingerprint with the server's own. A proxy that inspects traffic "
+                "shows its own certificate here.",
+            ]
         if problem.public:
             lines.append(
                 "This is a public address, whose certificate should normally be valid: someone "
@@ -1310,33 +1408,43 @@ class CliRuntime:
             )
         lines.append(
             f"If you accept, {self.program} will trust exactly this certificate for "
-            f"{problem.origin}."
+            f"{problem.origin}" + (", in place of the old one." if changed else ".")
         )
-        return self._ask_server(lines, "Trust this certificate?")
+        if changed:
+            return self._ask_server(
+                lines,
+                'Type "replace" to trust the new certificate, or press Enter to refuse:',
+                frozenset({"replace"}),
+            )
+        return self._ask_server(lines, "Trust this certificate? [y/N]")
 
     @staticmethod
-    def _ask_server(lines: Sequence[str], question: str) -> bool:
-        """Show ``lines`` and ask ``question`` on the terminal; only yes counts."""
+    def _ask_server(
+        lines: Sequence[str], question: str, accepting: frozenset[str] = frozenset({"y", "yes"})
+    ) -> bool:
+        """Show ``lines`` and ask ``question`` on the terminal; only ``accepting`` counts."""
         text = "\n".join(
             textwrap.fill(line, width=100, break_long_words=False, break_on_hyphens=False)
             if not line.startswith(" ")
             else line
             for line in lines
         )
-        sys.stderr.write(f"{text}\n{question} [y/N] ")
+        sys.stderr.write(f"{text}\n{question} ")
         sys.stderr.flush()
         # End of input is No.
-        return sys.stdin.readline().strip().lower() in {"y", "yes"}
+        return sys.stdin.readline().strip().lower() in accepting
 
     def _certificate_hint(self, args: argparse.Namespace, error: UntrustedCertificateError) -> str:
         """Say how a person accepts the certificate a command was refused for."""
         path = self.known_servers().path
         if getattr(args, "trust_commands", True) and path is not None:
-            how = (
-                f"run {self.program} trust add {shlex.quote(error.origin)} "
-                f"{show_fingerprint(error.fingerprint)}"
+            # Without the fingerprint: an agent must not accept it by copying this command.
+            return (
+                "a person can accept it on a terminal: run "
+                f"{self.program} trust add {shlex.quote(error.origin)}, which shows the "
+                "certificate and asks; a script adds the fingerprint the server itself shows"
             )
-        elif path is not None:
+        if path is not None:
             entry = json.dumps({"servers": {error.origin: {"sha256": error.fingerprint}}})
             how = f"put {entry} in {path}, next to any servers already there"
         else:
@@ -1913,30 +2021,7 @@ class CliRuntime:
                     resolved.append(self.resolve(args, err))
                 return resolved[0]
 
-            doctor = cli_tools.Doctor(
-                program=self.program,
-                version=self.program_version,
-                env_prefix=self.env_prefix,
-                env=self.env,
-                load_model=load_model,
-                settings=settings,
-                dry_run=bool(getattr(args, "dry_run", False)),
-                server_fix=lambda error: (
-                    self._private_hint(args, error)
-                    if isinstance(error, PrivateAddressError)
-                    else self._certificate_hint(args, error)
-                ),
-                config_status=lambda: self._config_check(getattr(args, "config", None)),
-                sessions={
-                    name: str(spec["check"]) if spec["check"] else None
-                    for name, spec in (self.auth_config or {}).items()
-                    if "check" in spec
-                },
-                call=lambda operation, scheme: self._probe(
-                    args, load_model(), operation, scheme, resolved=settings()[0]
-                ),
-            )
-            checks = doctor.run(offline=args.offline)
+            checks = self._doctor(args, load_model, settings).run(offline=args.offline)
             rows = [c.as_dict() for c in checks]
             fmt = self.output_format(args, "table" if out.isatty() else "json")
             if fmt == "table":
@@ -1950,12 +2035,42 @@ class CliRuntime:
             return cli_tools.doctor_exit_code(checks)
         except UntrustedCertificateError as error:
             return self._certificate_error(args, error, err)
-        except PrivateAddressError as error:
+        except TransportError as error:
             return self.failure(error, args).emit(self.program, err)
         except CodapactError as error:
             return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
         finally:
             _error_format.reset(token)
+
+    def _doctor(
+        self,
+        args: argparse.Namespace,
+        load_model: Callable[[], Api],
+        settings: Callable[[], tuple[dict[str, Any], dict[str, str]]],
+    ) -> cli_tools.Doctor:
+        return cli_tools.Doctor(
+            program=self.program,
+            version=self.program_version,
+            env_prefix=self.env_prefix,
+            env=self.env,
+            load_model=load_model,
+            settings=settings,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            server_fix=lambda error: (
+                self._private_hint(args, error)
+                if isinstance(error, PrivateAddressError)
+                else self._certificate_hint(args, error)
+            ),
+            config_status=lambda: self._config_check(getattr(args, "config", None)),
+            sessions={
+                name: str(spec["check"]) if spec["check"] else None
+                for name, spec in (self.auth_config or {}).items()
+                if "check" in spec
+            },
+            call=lambda operation, scheme: self._probe(
+                args, load_model(), operation, scheme, resolved=settings()[0]
+            ),
+        )
 
     def _mcp(
         self,
@@ -2033,7 +2148,7 @@ class CliRuntime:
             base_url_source=sources.get("base_url", ""),
             fallback_base_url=str(file_settings.get("base_url") or contract),
             base_url=str(options.get("base_url") or contract),
-            settle_private=partial(self._settle_private, args, options),
+            settle_server=partial(self._settle_server, args, options),
             show_steps=_error_format.get() != "json",  # a JSON error stays parseable
         )
         try:
@@ -2042,8 +2157,27 @@ class CliRuntime:
                 out.write(commands.secret(args) + "\n")
                 return 0
             result = commands.run(args)
+            found = None
+            if args.auth_action == "login":
+                found = self._check_login(args, api, commands, result, err)
         except AuthError as error:
             return emit_error(self.program, "auth", str(error), EXIT_AUTH, err)
+        if args.auth_action == "login":
+            if found is not None and found.status == "fail" and found.code is None:
+                message = f"the login is saved, but it does not work: {found.detail}"
+                return emit_error(
+                    self.program, "auth", message, EXIT_AUTH, err, hint=found.fix or None
+                )
+            if found is not None:
+                result["verified"] = found.status == "ok"
+                result["check"] = found.detail
+            notes = [
+                str(result.get("note", "")),
+                self._overriding(commands.scheme(result["scheme"]), result, file_settings),
+                found.fix if found is not None else "",
+            ]
+            if any(notes):
+                result["note"] = "; ".join(filter(None, notes))
         compact = self.compact_json(args, out)
         if args.auth_action == "status":
             fmt = self.output_format(args, "table" if out.isatty() else "json")
@@ -2051,6 +2185,77 @@ class CliRuntime:
         else:
             render(result, fmt if fmt != "table" else "json", out, compact=compact)
         return EXIT_OK
+
+    def _check_login(
+        self,
+        args: argparse.Namespace,
+        api: Api,
+        commands: cli_auth.AuthCommands,
+        saved: Mapping[str, Any],
+        err: TextIO,
+    ) -> cli_tools.Check | None:
+        """Make one read-only call with the login just saved, and with no other credential.
+
+        ``saved`` is what ``login`` reported. Nothing else that could supply a credential
+        is consulted: it may be a command that asks a person, and it proves nothing about
+        this login. ``None`` for a browser sign-in: the site's own page has accepted it.
+        """
+        name = str(saved["scheme"])
+        scheme = commands.scheme(name)
+        if commands.uses_browser(scheme):
+            return None
+        args = argparse.Namespace(**vars(args))
+        args.profile = commands.profile or None  # --new has just named it
+        options, sources = self.resolve(args, err)
+        providers: tuple[AuthProvider, ...] = options["auth"].providers
+        fields = field_specs((self.auth_config or {}).get(name))
+        given = [field_variable(self.env_prefix, name, field) for field in fields]
+        reason = commands.unreachable(str(options.get("base_url") or commands.contract_url))
+        if getattr(args, "dry_run", False):
+            reason = "--dry-run"
+        elif self.profiles().path is None:
+            reason = f"{self.env_prefix}_CREDENTIAL_STORE=memory keeps no login"
+        elif "password" in saved:
+            reason = "the password is asked when a command needs it"
+        elif fields and isinstance(providers[0], EnvAuth):
+            reason = f"no auth plugin uses these fields; set {self.env_prefix}_AUTH_PLUGIN"
+        elif overriding := [variable for variable in given if self.env.get(variable)]:
+            reason = f"{', '.join(overriding)} in the environment overrides it"
+        elif fields and providers[0].credential(scheme) is None:
+            reason = f"the auth plugin does not sign in to {name}"
+        # Declared fields are for the plugin, which comes first; any other login is itself one.
+        options["auth"] = ChainAuth(providers[:1] if fields else providers[-1:])
+        record = commands.store.load(name) or {}
+        if record.get("type") == "oauth2":  # just issued: used as it is, never refreshed
+            options["auth"] = StaticAuth({name: str(record.get("access_token"))})
+        doctor = self._doctor(args, lambda: api, lambda: (options, sources))
+        skipped = f"not checked: {reason}" if reason else None
+        return doctor.check_login(api, name, "saved login", commands.profile_name, skipped)
+
+    def _overriding(
+        self, scheme: AuthScheme, saved: Mapping[str, Any], file_settings: Mapping[str, Any]
+    ) -> str:
+        """Say which setting commands take the credential from instead of a saved login.
+
+        It follows the order of the credential chain, and only looks: a command is not run.
+        """
+        base = env_variable(self.env_prefix, scheme.name)
+        source = ""
+        if EnvAuth(self.env_prefix, self.env).credential(scheme) is not None:
+            basic = scheme.kind is AuthKind.BASIC
+            source = f"{base}_USERNAME and {base}_PASSWORD" if basic else base
+        elif scheme.kind is not AuthKind.CUSTOM and self.env.get(f"{base}_COMMAND", "").strip():
+            source = f"{base}_COMMAND"
+        elif scheme.kind is AuthKind.OAUTH2 and saved.get("flow") != "ClientCredentials":
+            configured = {
+                **((self.auth_config or {}).get(scheme.name) or {}),
+                **((file_settings.get("auth") or {}).get(scheme.name) or {}),
+            }
+            client = scheme_settings(scheme, self.env_prefix, self.env, configured)
+            interactive = client.flow in ("device_code", "authorization_code")
+            if client.client_id and client.client_secret and not interactive:
+                source = "the configured OAuth client credentials"
+        return f"commands use {source} instead of this login" if source else ""
 
     def _start_steps(self, api: Api, *, grouped: bool = False) -> list[str]:
         """Return the steps an agent or script follows to start using this CLI."""
@@ -2647,6 +2852,11 @@ def _has_trust_commands(parser: argparse.ArgumentParser) -> bool:
     group = commands.choices.get("trust") if commands is not None else None
     actions = cli_tools.subcommands(group) if group is not None else None
     return actions is not None and actions.dest == "trust_action"
+
+
+def _connect_timeout(options: Mapping[str, Any]) -> float:
+    """Return how long to wait for a server that is only connected to."""
+    return min(float(options.get("timeout") or 10.0), 10.0)
 
 
 def _interactive() -> bool:

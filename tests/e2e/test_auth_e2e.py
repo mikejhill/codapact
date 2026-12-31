@@ -203,13 +203,13 @@ def test_profiles_keep_separate_logins(cli: Cli) -> None:
     login = ("auth", "login", "--scheme", "bearer", "--with-token")
     first = json.loads(cli(*login, stdin=STATIC_BEARER + "\n").stdout)
     assert first["profile"] == "default" and "note" not in first
+    assert first["verified"] is True and "accepted by GET /whoami/bearer" in first["check"]
     second = cli(*login, "--new", stdin="wrong-token\n")
-    assert second.returncode == 0, second.stderr
-    added = json.loads(second.stdout)
-    assert added["profile"] == "profile-2"
-    assert "auth use profile-2" in added["note"]
+    assert second.returncode == 3 and second.stdout == ""
+    assert "rejected by GET /whoami/bearer (HTTP 401)" in second.stderr
+    assert "auth login --scheme bearer --profile profile-2" in second.stderr
     named = json.loads(cli(*login, "--profile", "ops", stdin=STATIC_BEARER + "\n").stdout)
-    assert named["profile"] == "ops"
+    assert named["profile"] == "ops" and "auth use ops" in named["note"]
     saved = json.loads((cli.home / "authlab" / "credentials.json").read_text())
     assert set(saved) == {"default:bearer", "profile-2:bearer", "ops:bearer"}
     rows = cli.json("auth", "profiles")

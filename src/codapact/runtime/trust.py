@@ -211,16 +211,23 @@ class KnownServers(_SavedServers[KnownServer, UntrustedCertificateError]):
         return known.sha256 if known else None
 
     def offer(self, problem: UntrustedCertificateError) -> bool:
-        """Ask once per run about an unknown certificate, and save it when accepted.
+        """Ask once per run about an unknown or changed certificate, and save it when accepted.
 
-        Another command may have accepted a certificate for this server during the question.
-        That one stays: the caller checks again and finds that the two differ.
+        A yes replaces only the certificate the question named. Another command may have
+        accepted or removed one for this server meanwhile. That decision stays: the caller
+        checks again and finds that the two differ.
         """
         if not self._agreed(problem, problem.origin, problem.fingerprint):
             return False
         with self._changing() as servers:
-            servers.setdefault(problem.origin, KnownServer(problem.fingerprint, _today()))
+            now = servers.get(problem.origin)
+            if (now.sha256 if now else None) == problem.accepted:
+                servers[problem.origin] = KnownServer(problem.fingerprint, _today())
         return True
+
+    def offer_replacement(self, problem: UntrustedCertificateError) -> bool:
+        """Ask once per run about a changed certificate, as ``offer`` does."""
+        return self.offer(problem)
 
     def add(self, origin: str, sha256: str) -> str | None:
         """Trust ``sha256`` for ``origin``; return the fingerprint it replaces, if any."""

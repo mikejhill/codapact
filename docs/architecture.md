@@ -148,9 +148,24 @@ person's permission for one server.
 | What is remembered | One `scheme://host:port` | The smallest grant that serves the need. The scheme keeps plain HTTP a separate, explicit choice |
 | Where | `private_servers.json`, beside `known_servers.json` | Not in the profile: token servers need it too, and several profiles share a server. Not in `known_servers.json`: an older version of the CLI rewrites that file and would drop it |
 | Bound to the resolved address | No | Home networks hand out new addresses. Whoever controls the name can already point it at a public address, which is never asked about; HTTPS is what proves the server's identity. Plain HTTP proves nothing, so its permission holds only while every address is known to be private |
-| When it asks | At `auth login`, else on first contact; only on a terminal | A login may send no request, and the next command is often an agent's |
+| When it asks | At `auth login`, else on first contact; only on a terminal | The next command is often an agent's, which cannot answer |
 | Scripts and agents | `trust allow-private URL`; errors name it | An explicit act, never a side effect of `--yes` or `--allow-private` |
 | Libraries | Unchanged | A library has no person to ask |
+
+### Decision: signing in proves the login works (2026-12-31)
+
+`auth login` saved a token without contacting the server, so an untrusted certificate or a wrong
+token surfaced at the next command, often an agent's. A changed certificate could be accepted
+only by typing its fingerprint.
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| When servers are accepted | `auth login` connects before it asks for the credential | A person is there to answer, and no secret is typed for a server they refuse |
+| How the login is checked | `doctor`'s signed-in call, after saving | One definition of "works"; `check: false` turns it off |
+| The server refuses it | Exit `3`; the login stays saved | A script must notice. Storing first keeps one path for all flows, OAuth included |
+| It cannot be checked | Exit `0`, `verified: false` | Setting up offline, or before `trust` commands, stays possible |
+| A changed certificate | On a terminal, a warning with both fingerprints; only the word `replace` accepts | Renewal is the usual cause and nobody compares hex by typing it. A habitual `y` must not accept an interception |
+| Without a terminal | Refused. The hint omits the fingerprint argument | An agent must not accept a certificate by copying a command from an error |
 
 ## Lessons from existing tools
 

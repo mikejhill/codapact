@@ -98,7 +98,11 @@ def test_auth_action_options() -> None:
     parser, _ = build()
     actions = subparsers(subparsers(parser).choices["auth"]).choices
     login = actions["login"]
-    assert login.description == "Save a credential for later commands."
+    assert login.description == (
+        "Save a credential for later commands. It first connects to the server and asks about "
+        "a private address or a certificate the system does not trust, then checks the saved "
+        "login with one read-only call."
+    )
     assert login.epilog == (
         "examples:\n  acme auth login                     (asks for each choice)\n"
         "  echo $TOKEN | acme auth login --with-token\n"

@@ -34,12 +34,13 @@ import time
 import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from urllib.parse import SplitResult, urlsplit
 
 from codapact.core.certificates import UntrustedCertificateError, fingerprint, origin
 from codapact.core.errors import (
     ConfigError,
+    PlaintextError,
     PrivateAddressError,
     ResponseTooLargeError,
     TransportError,
@@ -126,6 +127,18 @@ class ServerTrust(Protocol):
         """
 
 
+@runtime_checkable
+class ReplacingTrust(ServerTrust, Protocol):
+    """A ``ServerTrust`` that can also ask about a changed certificate.
+
+    A separate method, so one that records whatever it is offered never replaces a
+    certificate silently.
+    """
+
+    def offer_replacement(self, problem: UntrustedCertificateError) -> bool:
+        """Ask whether the new certificate may replace ``problem.accepted``, and record it."""
+
+
 def server_url(parts: SplitResult) -> str:
     """Return ``scheme://host:port`` of a validated URL, the port always included."""
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -196,12 +209,40 @@ class SafeHttpClient:
     def send(self, request: HttpRequest) -> HttpResponse:
         """Send a request and return the bounded, buffered response."""
         parts = validate_url(request.url)
+        proxy = self.proxy_for(request.url)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        if proxy is not None and parts.scheme == "http":
+            # Plain HTTP through a proxy uses the absolute URI as the request target.
+            target = request.url
+        connection = self._connection(parts, proxy)
+        try:
+            connection.request(request.method, target, request.body, request.headers)
+            response = connection.getresponse()
+            body = response.read(self.max_bytes + 1)
+        except ValueError:  # never quoted: it can be a credential
+            raise TransportError("a request header has characters HTTP cannot carry") from None
+        except (OSError, http.client.HTTPException) as error:
+            raise TransportError(f"HTTP request failed: {type(error).__name__}") from None
+        finally:
+            connection.close()
+        if len(body) > self.max_bytes:
+            raise ResponseTooLargeError(self.max_bytes)
+        return HttpResponse(response.status, merge_headers(response.getheaders()), body)
+
+    def reach(self, url: str) -> None:
+        """Connect to the server of ``url`` as ``send`` does, and send it no request.
+
+        Raises what ``send`` would, and offers to accept the server as ``send`` does. Plain
+        HTTP through a proxy reaches only the proxy.
+        """
+        self._connection(validate_url(url), self.proxy_for(url)).close()
+
+    def _connection(self, parts: SplitResult, proxy: str | None) -> http.client.HTTPConnection:
+        """Open a connection to a server that may be reached and whose certificate passes."""
         host = parts.hostname or ""
         port = parts.port or (443 if parts.scheme == "https" else 80)
         if parts.scheme == "http" and not self.allow_private and self.private is None:
-            raise TransportError(_PLAINTEXT_MESSAGE)
-        proxy = self.proxy_for(request.url)
-        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+            raise PlaintextError(_PLAINTEXT_MESSAGE)
         if proxy is not None:
             self._permit(parts, _literal_addresses(host))
             proxy_parts = urlsplit(proxy)
@@ -212,9 +253,6 @@ class SafeHttpClient:
             connect_host, connect_port = host, port
             addresses = self._resolve(host, port)
             self._permit(parts, addresses)
-        if proxy is not None and parts.scheme == "http":
-            # Plain HTTP through a proxy uses the absolute URI as the request target.
-            target = request.url
 
         def dial() -> socket.socket:
             sock = _connect(addresses, connect_port, self.timeout)
@@ -233,31 +271,9 @@ class SafeHttpClient:
                 connection.sock = self._secure(dial, host, port, public=public)
             else:
                 connection.sock = dial()
-            connection.request(request.method, target, request.body, request.headers)
-            response = connection.getresponse()
-            body = response.read(self.max_bytes + 1)
-        except TransportError:
-            raise
-        except (OSError, http.client.HTTPException) as error:
+        except (OSError, UnicodeError) as error:  # UnicodeError: a host name a proxy cannot take
             raise TransportError(f"HTTP request failed: {type(error).__name__}") from None
-        finally:
-            connection.close()
-        if len(body) > self.max_bytes:
-            raise ResponseTooLargeError(self.max_bytes)
-        return HttpResponse(response.status, merge_headers(response.getheaders()), body)
-
-    def permit(self, url: str) -> None:
-        """Apply the private-network policy to ``url`` without connecting to it.
-
-        Raises what ``send`` would, and offers to allow a private server as ``send`` does.
-        """
-        parts = validate_url(url)
-        host = parts.hostname or ""
-        if self.proxy_for(url) is not None:
-            addresses = _literal_addresses(host)
-        else:
-            addresses = self._resolve(host, parts.port or (443 if parts.scheme == "https" else 80))
-        self._permit(parts, addresses)
+        return connection
 
     def permission_applies(self, url: str) -> bool:
         """Whether allowing just this server could let ``url`` through, without a lookup.
@@ -282,7 +298,7 @@ class SafeHttpClient:
         private = tuple(a for a in addresses if not _is_global(a))
         plaintext = parts.scheme == "http"
         if plaintext and (not private or len(private) < len(addresses)):
-            raise TransportError(_PLAINTEXT_MESSAGE)
+            raise PlaintextError(_PLAINTEXT_MESSAGE)
         if not private:
             return
         server = server_url(parts)
@@ -329,11 +345,14 @@ class SafeHttpClient:
             problem = UntrustedCertificateError(
                 name, presented, reason=reason, accepted=accepted, public=public
             )
-            if accepted is not None or offered or self.trust is None:
-                raise problem
-            if not self.trust.offer(problem):
+            if offered or not self._offer(problem):
                 raise problem
             offered = True  # an answer can take minutes: dial and check again
+
+    def _offer(self, problem: UntrustedCertificateError) -> bool:
+        if problem.accepted is None:
+            return self.trust is not None and self.trust.offer(problem)
+        return isinstance(self.trust, ReplacingTrust) and self.trust.offer_replacement(problem)
 
     @staticmethod
     def _resolve(host: str, port: int) -> list[str]:

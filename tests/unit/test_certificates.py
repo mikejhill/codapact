@@ -144,9 +144,9 @@ def test_the_named_fingerprint_is_trusted_for_that_server_only(site: Site, other
     assert len(site.requests) == 1 and other.requests == []
 
 
-def test_a_changed_certificate_is_refused_without_an_offer(site: Site) -> None:
+def test_a_changed_certificate_is_refused_unless_a_person_accepts_it(site: Site) -> None:
     before = site.sha256
-    known = KnownServers(None, ask=lambda _: pytest.fail("offered a changed certificate"))
+    known = KnownServers(None)
     known.add(site.origin, before)
     assert client(trust=known).send(get(site.url)).status == 200
     site.renew()
@@ -154,7 +154,47 @@ def test_a_changed_certificate_is_refused_without_an_offer(site: Site) -> None:
         client(trust=known).send(get(site.url))
     assert (caught.value.accepted, caught.value.fingerprint) == (before, site.sha256)
     assert site.shown in str(caught.value) and show_fingerprint(before) in str(caught.value)
+    asked: list[str | None] = []
+    known.ask = lambda problem: bool(asked.append(problem.accepted))
+    for _ in range(2):  # declined once, it is not asked again in this run
+        with pytest.raises(UntrustedCertificateError, match="has changed"):
+            client(trust=known).send(get(site.url))
+    assert asked == [before] and known.accepted(site.origin) == before
     assert len(site.requests) == 1
+    accepting = KnownServers(None, ask=lambda _: True)
+    accepting.add(site.origin, before)
+    assert client(trust=accepting).send(get(site.url)).status == 200
+    assert accepting.accepted(site.origin) == site.sha256
+
+
+def test_a_trust_that_records_every_offer_never_replaces_a_certificate(site: Site) -> None:
+    class Recording:
+        def accepted(self, origin: str) -> str | None:
+            return "3" * 64
+
+        def offer(self, problem: UntrustedCertificateError) -> bool:
+            raise AssertionError("offered a changed certificate")
+
+    with pytest.raises(UntrustedCertificateError, match="has changed"):
+        client(trust=Recording()).send(get(site.url))
+
+
+@pytest.mark.parametrize("meanwhile", ["1" * 64, None])
+def test_a_yes_replaces_only_the_certificate_it_was_asked_about(
+    site: Site, meanwhile: str | None
+) -> None:
+    def ask(_: UntrustedCertificateError) -> bool:
+        if meanwhile:
+            known.add(site.origin, meanwhile)
+        else:
+            known.remove(site.origin)
+        return True
+
+    known = KnownServers(None, ask=ask)
+    known.add(site.origin, "2" * 64)
+    with pytest.raises(UntrustedCertificateError):
+        client(trust=known).send(get(site.url))
+    assert known.accepted(site.origin) == meanwhile and site.requests == []
 
 
 def test_a_certificate_swapped_during_the_question_is_refused(site: Site) -> None:
@@ -229,6 +269,17 @@ def test_a_damaged_list_stops_the_request(site: Site, tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="is damaged"):
         client(trust=KnownServers(path, ask=lambda _: True)).send(get(site.url))
     assert site.requests == []
+
+
+def test_a_server_that_hangs_up_is_an_ordinary_failure() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def hang_up() -> None:
+            server.accept()[0].close()
+
+        threading.Thread(target=hang_up, daemon=True).start()
+        with pytest.raises(TransportError, match="HTTP request failed"):
+            client().send(get(f"http://127.0.0.1:{server.getsockname()[1]}"))
 
 
 def test_a_server_that_speaks_no_tls_is_an_ordinary_failure() -> None:
@@ -478,6 +529,7 @@ class Cli:
             "ACME_ALLOW_PRIVATE": "1",
             "ACME_CREDENTIAL_STORE": "file",
         }
+        self.auth_config: dict[str, Any] | None = None
         self.prompts = ""
         self.console = True
 
@@ -491,7 +543,11 @@ class Cli:
     ) -> tuple[int, str, str]:
         """Run ``argv``; ``answers`` is what a person types, ``None`` means no terminal."""
         runtime = CliRuntime(
-            self.program, "ACME", {**self.env, **(env or {})}, model=lambda: self.api
+            self.program,
+            "ACME",
+            {**self.env, **(env or {})},
+            model=lambda: self.api,
+            auth_config=self.auth_config,
         )
 
         def parser() -> argparse.ArgumentParser:
@@ -556,9 +612,10 @@ def test_anything_but_yes_declines(cli: Cli, site: Site, answers: str) -> None:
 def test_without_a_terminal_the_error_names_the_command(cli: Cli, site: Site) -> None:
     code, _, err = cli("me")
     assert code == 4 and cli.prompts == ""
-    command = f"acme trust add {site.origin} {site.shown}"
-    assert command in err and "only if a person confirms" in err
-    assert cli(*command.split()[1:])[0] == 0
+    command = f"acme trust add {site.origin}"
+    assert f"a person can accept it on a terminal: run {command}," in err
+    assert site.shown in err and site.shown not in err[err.index(command) :]
+    assert cli(*command.split()[1:], answers="y\n")[0] == 0
     assert cli("me")[0] == 0
 
 
@@ -576,18 +633,60 @@ def test_json_errors_and_read_only_mode_do_not_ask(cli: Cli, site: Site) -> None
     assert cli("--read-only", "trust", "list")[0] == 0
 
 
-def test_a_changed_certificate_needs_the_command(cli: Cli, site: Site) -> None:
+def test_a_changed_certificate_takes_more_than_a_yes(cli: Cli, site: Site) -> None:
     assert cli("me", answers="y\n")[0] == 0
     before = site.shown
     site.renew()
     code, _, err = cli("me", "--error-format", "json", answers="y\n")
     error = json.loads(err)["error"]
     assert code == 4 and error["details"]["accepted"] == before
-    code, _, err = cli("me", answers="y\n")
-    assert code == 4 and cli.prompts == "" and "has changed" in err
+    assert cli.prompts == ""
+    code, _, err = cli("me")  # as an agent runs it
+    assert code == 4 and f"acme trust add {site.origin}, which" in err
+    for typed in ("y\n", "yes\n", "\n", ""):
+        code, _, err = cli("me", answers=typed)
+        assert code == 4 and "has changed" in err
+    assert "WARNING: the certificate" in cli.prompts and "intercepting" in cli.prompts
+    assert before in cli.prompts and site.shown in cli.prompts
+    assert cli("me", answers="Replace\n")[0] == 0
+    assert "in place of the old one" in " ".join(cli.prompts.split())
+    assert cli("me")[0] == 0
+    before = site.shown
+    site.renew()
     code, out, _ = cli("trust", "add", site.origin, site.shown)
     assert code == 0 and json.loads(out)["replaced"] == before
     assert cli("me")[0] == 0
+
+
+def test_trust_add_shows_the_certificate_and_asks(cli: Cli, site: Site) -> None:
+    add = ("trust", "add", site.origin)
+    assert cli(*add)[0] == 4
+    assert cli(*add, "--dry-run", answers="y\n")[0] == 4 and cli.prompts == ""
+    assert cli(*add, answers="n\n")[0] == 4 and not cli.known.exists()
+    code, out, _ = cli(*add, "--insecure", "--timeout", "5", answers="y\n")
+    assert code == 0
+    assert json.loads(out) == {"server": site.origin, "fingerprint": site.shown}
+    code, out, _ = cli(*add)
+    assert code == 0 and "already trusted" in json.loads(out)["unchanged"]
+    before = site.shown
+    site.renew()
+    code, out, _ = cli(*add, answers="replace\n")
+    expected = {"server": site.origin, "fingerprint": site.shown, "replaced": before}
+    assert (code, json.loads(out)) == (0, expected)
+    assert site.requests == []  # it only connects
+
+
+def test_trust_add_asks_about_a_private_address_too(cli: Cli, site: Site) -> None:
+    del cli.env["ACME_ALLOW_PRIVATE"]
+    code, _, err = cli("trust", "add", site.origin)
+    assert code == 4 and f"trust allow-private https://{site.origin}" in err
+    assert cli("trust", "add", site.origin, answers="y\ny\n")[0] == 0
+    assert cli("me")[0] == 0
+
+
+def test_trust_add_reports_an_unreachable_server(cli: Cli) -> None:
+    code, _, err = cli("trust", "add", "127.0.0.1:1")
+    assert code == 4 and "HTTP request failed" in err
 
 
 def test_memory_store_keeps_nothing(cli: Cli, site: Site) -> None:
@@ -634,7 +733,7 @@ def test_signing_in_reports_an_untrusted_token_server(
     login = ("auth", "login", "--flow", "client_credentials")
     code, _, err = cli(*login, env=secrets)
     assert code == 4 and f"acme trust add {other.origin}" in err
-    assert cli(*login, answers="y\n", env=secrets)[0] == 0
+    assert cli(*login, answers="y\ny\n", env=secrets)[0] == 0
 
 
 def test_a_refresh_reports_the_certificate_not_the_login(
@@ -735,7 +834,7 @@ def test_doctor_reports_certificates(cli: Cli, site: Site) -> None:
     code, out, _ = cli("doctor")
     rows = {row["check"]: row for row in json.loads(out)}
     assert code == 4 and "is not trusted" in rows["connectivity"]["detail"]
-    assert f"acme trust add {site.origin}" in rows["connectivity"]["fix"]
+    assert f"acme trust add {site.origin}, which" in rows["connectivity"]["fix"]
     code, out, err = cli("doctor", "--insecure")
     rows = {row["check"]: row for row in json.loads(out)}
     assert code == 0 and rows["certificates"]["status"] == "warn"

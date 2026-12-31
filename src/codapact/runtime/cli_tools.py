@@ -58,7 +58,7 @@ from codapact.model.types import (
 from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth
 from codapact.runtime.credentials import describe_source
-from codapact.runtime.errors import ApiError, AuthError
+from codapact.runtime.errors import ApiError, AuthError, GraphQLResponseError
 from codapact.runtime.trust import RefusedServer
 
 SHELLS = ("bash", "zsh", "fish", "powershell")
@@ -1034,6 +1034,17 @@ class Doctor:
                 checks.append(self._login(api, scheme, self.call, reason, where))
         return checks
 
+    def check_login(
+        self, api: Api, scheme: str, source: str, profile: str, skipped: str | None
+    ) -> Check:
+        """Check one login alone, unless ``skipped`` says why not; ``source`` names its origin.
+
+        A failure without a ``code`` means that the server refused the credential.
+        """
+        if self.call is None:
+            return Check(f"login: {scheme}", "skip", "not checked")
+        return self._login(api, scheme, self.call, skipped, _Where(source, profile))
+
     def _login(
         self,
         api: Api,
@@ -1096,6 +1107,9 @@ class Doctor:
         except TransportError as error:
             detail = f"not verified: {where}: {error}"
             return Check(label, "fail", detail, code=4, fix=self._trust_fix(error))
+        except GraphQLResponseError:
+            # Like the HTTP status alone above: the server's text could repeat the credential.
+            return Check(label, "fail", f"not verified: {where} returned an error", code=1)
         except CodapactError as error:
             return Check(label, "fail", f"not verified: {where}: {error}", code=1)
         # Name the caller only when the call is about the caller (GET /user, /myself).
