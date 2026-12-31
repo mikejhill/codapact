@@ -352,6 +352,46 @@ def test_signing_in_to_a_relative_server_still_works(tmp_path: Path) -> None:
     assert code == 0 and "note" not in json.loads(out)
 
 
+@pytest.mark.parametrize("server", ["https://your-domain.example", "https://{site}.example"])
+def test_signing_in_looks_up_no_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str
+) -> None:
+    looked_up: list[str] = []
+
+    def getaddrinfo(host: str, *_: object, **__: object) -> list[Any]:
+        looked_up.append(host)
+        return []
+
+    monkeypatch.setattr("codapact.core.net.socket.getaddrinfo", getaddrinfo)
+    assert acme(token_api(server), tmp_path)(*LOGIN, piped="token")[0] == 0
+    assert looked_up == []
+
+
+def test_signing_in_survives_an_unusable_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("https_proxy", "https://proxy.example:443")
+    monkeypatch.setenv("no_proxy", "")
+    code, out, _ = acme(token_api(NAS), tmp_path)(*LOGIN, piped="token")
+    assert code == 0 and "note" not in json.loads(out)
+
+
+def test_signing_in_covers_the_token_server(url: str, tmp_path: Path) -> None:
+    secrets = {"ACME_SSO_CLIENT_ID": "id", "ACME_SSO_CLIENT_SECRET": "s3cret"}
+    login = ("auth", "login", "--flow", "client_credentials", "--allow-private")
+    with serve(answer) as other:
+        cli = acme(me_api(url, other + "/token"), tmp_path / "two")
+        note = json.loads(cli(*login, env=secrets)[1])["note"]
+        for server in (url, other):
+            assert note.count(f"trust allow-private {server}") == 1
+        assert cli(*login, answers="\ny\ny\n", env=secrets)[0] == 0
+        assert saved(cli) == {url, other} and cli("me", env=secrets)[0] == 0
+    cli = acme(me_api(url, url + "/token"), tmp_path / "one")
+    code, out, _ = cli(*login, answers="n\n", env=secrets)
+    assert code == 0 and cli.prompts.count("Connect to this server?") == 1
+    assert json.loads(out)["note"].count("trust allow-private") == 1
+
+
 def test_signing_in_needs_no_lookup(tmp_path: Path, names: Resolver) -> None:
     names()  # offline
     code, out, _ = acme(token_api(NAS), tmp_path)(*LOGIN, piped="token")
@@ -371,6 +411,20 @@ def test_doctor_offers_no_permission_a_public_address_cannot_get(cli: Cli) -> No
     out = cli("doctor", "--offline", "--base-url", "http://1.1.1.1")[1]
     row = next(r for r in json.loads(out) if r["check"] == "base url")
     assert row["status"] == "fail" and "trust allow-private" not in json.dumps(row)
+
+
+def test_doctor_knows_what_a_proxy_rules_out(cli: Cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    def row() -> dict[str, str]:
+        out = cli("doctor", "--offline", "--base-url", "http://nas.lan")[1]
+        return next(r for r in json.loads(out) if r["check"] == "base url")
+
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("http_proxy", "https://unusable.example")
+    assert "trust allow-private http://nas.lan:80" in row()["fix"]
+    cli("trust", "allow-private", "http://nas.lan")
+    assert row()["status"] == "ok"
+    monkeypatch.setenv("http_proxy", "http://proxy.example:3128")
+    assert row()["status"] == "fail" and "trust allow-private" not in json.dumps(row())
 
 
 def test_a_damaged_list_keeps_the_certificate(cli: Cli) -> None:

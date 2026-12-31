@@ -52,7 +52,6 @@ from codapact.core.net import (
     HttpResponse,
     SafeHttpClient,
     is_public_literal,
-    validate_url,
 )
 from codapact.model.api import (
     Api,
@@ -990,15 +989,16 @@ class CliRuntime:
         urls = [text] if "://" in text else [f"https://{text}", f"http://{text}"]
         servers = [parse_server(url) for url in urls]
         private = self.private_servers()
-        private.all()  # a damaged list stops the command before the certificate is gone
+        known.all()  # a damaged list stops the command before anything is gone
+        private.all()
         dry_run = getattr(args, "dry_run", False)
         name = servers[0].partition("://")[2]
         result: dict[str, Any] = {"server": name if len(servers) > 1 else servers[0]}
+        gone = [s for s in servers if (private.allows(s) if dry_run else private.remove(s))]
         if servers[0].startswith("https:"):
             before = known.accepted(name) if dry_run else known.remove(name)
             if before is not None:
                 result["removed"] = show_fingerprint(before)
-        gone = [s for s in servers if (private.allows(s) if dry_run else private.remove(s))]
         if gone:
             result["private_address"] = "no longer allowed"
         elif "removed" not in result:
@@ -1266,26 +1266,27 @@ class CliRuntime:
         return self._setting(argparse.Namespace(), settings, "allow_private")
 
     def _settle_private(
-        self, args: argparse.Namespace, options: Mapping[str, Any], site: str
+        self, args: argparse.Namespace, options: Mapping[str, Any], url: str
     ) -> str:
-        """Ask at sign-in whether later commands may reach a private ``site``.
+        """Ask at sign-in whether later commands may reach ``url`` if it is private.
 
         A sign-in may send nothing itself, and ``--allow-private`` covers it alone, so the
         next command would be the first to be refused. Returns how to prevent that when
         nobody allowed the server, else "".
         """
-        try:
-            validate_url(site)
-        except ConfigError:  # the contract's relative or placeholder URL: no server yet
-            return ""
         lasting, _ = self._lasting_allow_private(args)
         if lasting in ALLOWING:
             return ""
         servers = options["private_access"]
         if options.get("allow_private") and lasting is None:  # by the flag
             servers = self.private_servers(self._ask_private if self._can_ask() else None)
+        client = SafeHttpClient(private=servers)
         try:
-            SafeHttpClient(private=servers).permit(site)
+            client.proxy_for(url)
+        except ConfigError:  # an unusable proxy: only a request needs to report it
+            return ""
+        try:
+            client.permit(url)
         except PrivateAddressError as error:
             hint = self._private_hint(args, error)
             return f"{error.server} has a private address, which later commands refuse; {hint}"

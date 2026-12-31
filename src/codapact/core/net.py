@@ -259,6 +259,17 @@ class SafeHttpClient:
             addresses = self._resolve(host, parts.port or (443 if parts.scheme == "https" else 80))
         self._permit(parts, addresses)
 
+    def permission_applies(self, url: str) -> bool:
+        """Whether allowing just this server could let ``url`` through, without a lookup.
+
+        It never does for a public address, nor for plain HTTP to a name a proxy resolves.
+        """
+        parts = validate_url(url)
+        if is_public_literal(url):
+            return False
+        known = bool(_literal_addresses(parts.hostname or ""))
+        return known or parts.scheme == "https" or self.proxy_for(url) is None
+
     def _permit(self, parts: SplitResult, addresses: list[str]) -> None:
         """Refuse a private or plaintext destination that nobody allowed.
 

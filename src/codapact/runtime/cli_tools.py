@@ -19,6 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 from codapact import __version__
 from codapact.core.errors import (
     CodapactError,
+    ConfigError,
     PrivateAddressError,
     ResponseTooLargeError,
     TransportError,
@@ -27,7 +28,6 @@ from codapact.core.net import (
     HttpRequest,
     PrivateAccess,
     SafeHttpClient,
-    is_public_literal,
     server_url,
     validate_url,
 )
@@ -1135,11 +1135,15 @@ class Doctor:
         if parts.scheme == "http" and not options.get("allow_private"):
             private: PrivateAccess | None = options.get("private_access")
             server = server_url(parts)
-            if private is None or not private.allows(server):
+            try:
+                applies = SafeHttpClient().permission_applies(url)
+            except ConfigError:  # an unusable proxy, which the connection reports
+                applies = True
+            if private is None or not applies or not private.allows(server):
                 hint = f"--allow-private or {self.env_prefix}_ALLOW_PRIVATE=1"
                 detail = f"{url} is plain HTTP; needs {hint}"
                 fix = ""
-                if not is_public_literal(server):  # a name is not looked up here
+                if applies:
                     fix = self._trust_fix(PrivateAddressError(detail, server, (), plaintext=True))
                 checks.append(Check("base url", "fail", detail, fix=fix))
                 return False
