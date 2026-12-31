@@ -249,7 +249,8 @@ class AuthCommands:
         self._check_options(scheme, args)
         site = destination or self.contract_url  # where requests will really go
         stale = self._guard_site_change(saved, destination, site)
-        self._settle(destination)
+        absolute = urlsplit(site).netloc and not _placeholder(site)
+        self._settle(site if absolute else "")
         if isinstance(self.store, ProfileStore):
             self.store.site = site  # each record names its site
         remember: dict[str, str] = {}
@@ -1031,11 +1032,8 @@ class AuthCommands:
 
 
 def _fits_header(secret: str) -> bool:
-    try:
-        secret.encode("latin-1")
-    except UnicodeEncodeError:
-        return False
-    return True
+    """Whether ``secret`` is Latin-1 without control characters, such as a line break."""
+    return all(31 < ord(c) < 127 or 159 < ord(c) < 256 for c in secret)
 
 
 def _status(source: str | None) -> str:

@@ -42,6 +42,7 @@ from codapact.core.certificates import (
 from codapact.core.errors import (
     CodapactError,
     ConfigError,
+    PlaintextError,
     PrivateAddressError,
     ResponseTooLargeError,
     TransportError,
@@ -63,10 +64,16 @@ from codapact.runtime import cli_auth, cli_tools, mcp_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
 from codapact.runtime.arguments import NULL
-from codapact.runtime.auth import AuthProvider, ChainAuth, EnvAuth, FunctionAuthenticator
+from codapact.runtime.auth import (
+    AuthProvider,
+    ChainAuth,
+    EnvAuth,
+    FunctionAuthenticator,
+    StaticAuth,
+)
 from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES, RuntimeClient
 from codapact.runtime.credentials import cli_auth as build_cli_auth
-from codapact.runtime.credentials import field_specs, field_variable
+from codapact.runtime.credentials import field_specs, field_variable, scheme_settings
 from codapact.runtime.errors import (
     ApiError,
     AuthError,
@@ -1347,9 +1354,7 @@ class CliRuntime:
         try:
             try:
                 client.reach(url)
-            except UntrustedCertificateError:
-                raise
-            except TransportError as error:
+            except (PlaintextError, PrivateAddressError) as error:
                 private = isinstance(error, PrivateAddressError)
                 if isinstance(error, PrivateAddressError):
                     todo.append(
@@ -2152,10 +2157,12 @@ class CliRuntime:
                 out.write(commands.secret(args) + "\n")
                 return 0
             result = commands.run(args)
+            found = None
+            if args.auth_action == "login":
+                found = self._check_login(args, api, commands, result, err)
         except AuthError as error:
             return emit_error(self.program, "auth", str(error), EXIT_AUTH, err)
         if args.auth_action == "login":
-            found = self._check_login(args, api, commands, result, err)
             if found is not None and found.status == "fail" and found.code is None:
                 message = f"the login is saved, but it does not work: {found.detail}"
                 return emit_error(
@@ -2166,7 +2173,7 @@ class CliRuntime:
                 result["check"] = found.detail
             notes = [
                 str(result.get("note", "")),
-                self._overriding(commands.scheme(result["scheme"]), result),
+                self._overriding(commands.scheme(result["scheme"]), result, file_settings),
                 found.fix if found is not None else "",
             ]
             if any(notes):
@@ -2205,7 +2212,7 @@ class CliRuntime:
         given = [field_variable(self.env_prefix, name, field) for field in fields]
         reason = commands.unreachable(str(options.get("base_url") or commands.contract_url))
         if getattr(args, "dry_run", False):
-            reason = "--dry-run sends no credentials"
+            reason = "--dry-run"
         elif self.profiles().path is None:
             reason = f"{self.env_prefix}_CREDENTIAL_STORE=memory keeps no login"
         elif "password" in saved:
@@ -2214,29 +2221,41 @@ class CliRuntime:
             reason = f"no auth plugin uses these fields; set {self.env_prefix}_AUTH_PLUGIN"
         elif overriding := [variable for variable in given if self.env.get(variable)]:
             reason = f"{', '.join(overriding)} in the environment overrides it"
+        elif fields and providers[0].credential(scheme) is None:
+            reason = f"the auth plugin does not sign in to {name}"
         # Declared fields are for the plugin, which comes first; any other login is itself one.
         options["auth"] = ChainAuth(providers[:1] if fields else providers[-1:])
+        record = commands.store.load(name) or {}
+        if record.get("type") == "oauth2":  # just issued: used as it is, never refreshed
+            options["auth"] = StaticAuth({name: str(record.get("access_token"))})
         doctor = self._doctor(args, lambda: api, lambda: (options, sources))
         skipped = f"not checked: {reason}" if reason else None
         return doctor.check_login(api, name, "saved login", commands.profile_name, skipped)
 
-    def _overriding(self, scheme: AuthScheme, saved: Mapping[str, Any]) -> str:
-        """Say which variables commands take the credential from instead of a saved login.
+    def _overriding(
+        self, scheme: AuthScheme, saved: Mapping[str, Any], file_settings: Mapping[str, Any]
+    ) -> str:
+        """Say which setting commands take the credential from instead of a saved login.
 
-        They are only looked at: a command in one is not run.
+        It follows the order of the credential chain, and only looks: a command is not run.
         """
         base = env_variable(self.env_prefix, scheme.name)
-        alone = [f"{base}_COMMAND"]
-        if scheme.kind is AuthKind.BASIC:
-            pair = [f"{base}_USERNAME", f"{base}_PASSWORD"]
-        else:
-            alone.append(base)
-            pair = [f"{base}_CLIENT_ID", f"{base}_CLIENT_SECRET"]
-        custom = scheme.kind is AuthKind.CUSTOM  # no variable is read for it
-        found = [name for name in alone if self.env.get(name) and not custom]
-        if not found and "flow" not in saved and all(self.env.get(name) for name in pair):
-            found = pair
-        return f"commands use {' and '.join(found)} instead of this login" if found else ""
+        source = ""
+        if EnvAuth(self.env_prefix, self.env).credential(scheme) is not None:
+            basic = scheme.kind is AuthKind.BASIC
+            source = f"{base}_USERNAME and {base}_PASSWORD" if basic else base
+        elif scheme.kind is not AuthKind.CUSTOM and self.env.get(f"{base}_COMMAND", "").strip():
+            source = f"{base}_COMMAND"
+        elif scheme.kind is AuthKind.OAUTH2 and saved.get("flow") != "ClientCredentials":
+            configured = {
+                **((self.auth_config or {}).get(scheme.name) or {}),
+                **((file_settings.get("auth") or {}).get(scheme.name) or {}),
+            }
+            client = scheme_settings(scheme, self.env_prefix, self.env, configured)
+            interactive = client.flow in ("device_code", "authorization_code")
+            if client.client_id and client.client_secret and not interactive:
+                source = "the configured OAuth client credentials"
+        return f"commands use {source} instead of this login" if source else ""
 
     def _start_steps(self, api: Api, *, grouped: bool = False) -> list[str]:
         """Return the steps an agent or script follows to start using this CLI."""

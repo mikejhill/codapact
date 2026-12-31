@@ -18,6 +18,7 @@ from codapact.model.api import Api, AuthKind
 from codapact.runtime import Retry, RuntimeClient
 from codapact.runtime.cli_tools import Check, Doctor
 from codapact.runtime.credentials import AuthContext
+from codapact.runtime.errors import AuthError, GraphQLResponseError
 from codapact.runtime.trust import PrivateServers, parse_server
 from tests.support import json_response, openapi, serve
 from tests.unit.test_certificates import Cli, Site, me_api
@@ -409,11 +410,13 @@ def test_signing_in_with_a_wrong_token_fails(tmp_path: Path) -> None:
             result = json.loads(out)
             assert code == 0 and result["verified"] is True
             assert f"commands use {next(iter(other))} instead of this login" in result["note"]
-        code, _, err = cli(*LOGIN, piped="to\u2014ken", env=allowed)
-        assert code == 3 and "not saved: the credential for key" in err
-        assert cli("me", env=allowed | {"ACME_KEY": "to\u2014ken"})[0] == 4
+        for bad in ("to\u2014ken", "to\rken"):
+            code, _, err = cli(*LOGIN, piped=bad, env=allowed)
+            assert code == 3 and "not saved: the credential for key" in err
+            code, _, err = cli("me", env=allowed | {"ACME_KEY": bad})
+            assert code == 4 and "characters HTTP cannot carry" in err and "ken" not in err
         code, out, _ = cli(*LOGIN, "--dry-run", piped="good", env=allowed)
-        assert code == 0 and "sends no credentials" in json.loads(out)["check"]
+        assert code == 0 and "not checked: --dry-run" in json.loads(out)["check"]
         code, out, _ = cli(*LOGIN, piped="good", env=allowed)
         assert code == 0 and json.loads(out)["verified"] is True
 
@@ -441,9 +444,12 @@ def test_signing_in_says_why_a_login_was_not_checked(
     memory = check(cli, *LOGIN, ACME_CREDENTIAL_STORE="memory")
     assert memory == "not checked: ACME_CREDENTIAL_STORE=memory keeps no login"
     # A command is not run: it could fail with a secret in its message, or ask a person.
-    marker = tmp_path / "ran"
-    code, _, _ = cli(*LOGIN, piped="t", env=allowed | {"ACME_KEY_COMMAND": f"touch {marker}"})
-    assert code == 0 and not marker.exists()
+    ran = "codapact.runtime.credentials._run"
+    monkeypatch.setattr(ran, lambda _: pytest.fail("ran the command"))
+    for command in ("print-token", 'unclosed "quote'):
+        env = allowed | {"ACME_KEY_COMMAND": command}
+        code, out, _ = cli(*LOGIN, piped="t", env=env)
+        assert code == 0 and json.loads(out)["verified"] is True
     pair = {"ACME_KEY_USERNAME": "other", "ACME_KEY_PASSWORD": "pw"}
     login = ("auth", "login", "--username", "me", "--with-token")
     basic = acme(basic_api(url), tmp_path / "pair")
@@ -459,6 +465,13 @@ def test_signing_in_says_why_a_login_was_not_checked(
     assert "ACME_KEY_PIN in the environment" in check(cli, *fields, ACME_KEY_PIN="2", **plugin)
     code, out, _ = cli(*fields, env=allowed | plugin)
     assert code == 0 and json.loads(out)["verified"] is True
+    plugin = {"ACME_AUTH_PLUGIN": "tests.unit.test_private_servers:other_plugin"}
+    assert "does not sign in to key" in check(cli, *fields, **plugin)
+    plugin = {"ACME_AUTH_PLUGIN": "tests.unit.test_private_servers:strict_plugin"}
+    strict = acme(token_api(url), tmp_path / "strict")
+    strict.auth_config = cli.auth_config
+    code, _, err = strict(*fields, env=allowed | plugin)
+    assert code == 3 and "that pin is wrong" in err
     cli.auth_config = {"key": {"browser": {"login_url": url, "cookies": ["sid"]}}}
     with monkeypatch.context() as patch:
         login = "codapact.runtime.cli_auth.AuthCommands.login"
@@ -479,6 +492,57 @@ def test_signing_in_says_why_a_login_was_not_checked(
 def pin_plugin(context: AuthContext) -> dict[str, str]:
     """Send the declared field as the token."""
     return {"key": context.fields("key", required=False).get("pin", "")}
+
+
+def other_plugin(_: AuthContext) -> dict[str, str]:
+    """Serve another scheme only."""
+    return {"other": "token"}
+
+
+def strict_plugin(context: AuthContext) -> dict[str, str]:
+    """Refuse the declared field once it is saved."""
+    if context.fields("key", required=False):
+        raise AuthError("that pin is wrong")
+    return {}
+
+
+def test_signing_in_with_oauth_uses_the_token_just_issued(tmp_path: Path) -> None:
+    issued: list[str] = []
+
+    def api_server(request: HttpRequest) -> HttpResponse:
+        if request.url.endswith("/token"):
+            issued.append(request.url)
+            token = {"access_token": "issued", "token_type": "Bearer", "expires_in": 20}
+            return json_response(200, token)
+        return json_response(200, {"name": "me"})
+
+    with serve(api_server) as url:
+        cli = acme(me_api(url, url + "/token"), tmp_path)
+        env = {"ACME_ALLOW_PRIVATE": "1"}
+        env |= {"ACME_SSO_CLIENT_ID": "id", "ACME_SSO_CLIENT_SECRET": "s3cret"}
+        login = ("auth", "login", "--flow", "client_credentials")
+        result = json.loads(cli(*login, env=env)[1])
+        assert result["verified"] is True and "note" not in result and len(issued) == 1
+        result = json.loads(cli(*LOGIN, piped="token", env=env)[1])
+        assert "commands use the configured OAuth client credentials" in result["note"]
+        assert result["verified"] is True and len(issued) == 1
+
+
+def test_signing_in_to_an_endpoint_with_a_query(url: str, tmp_path: Path) -> None:
+    cli = acme(token_api(url + "/api?tenant=1"), tmp_path)
+    code, out, _ = cli(*LOGIN, piped="token")
+    assert code == 0 and f"trust allow-private {url}" in json.loads(out)["note"]
+
+
+def test_a_login_check_never_repeats_what_a_graphql_server_says(tmp_path: Path) -> None:
+    api = token_api(NAS)
+
+    def call(*_: str) -> None:
+        raise GraphQLResponseError("get_me", [{"message": "bad token s3cret"}], None)
+
+    doctor = Doctor("acme", "1", "ACME", {}, lambda: api, lambda: ({}, {}), lambda: ROW, call=call)
+    found = doctor.check_login(api, "key", "saved login", "default", None)
+    assert (found.status, found.code) == ("fail", 1) and "s3cret" not in found.detail
 
 
 def test_signing_in_over_plain_http_uses_the_flag(

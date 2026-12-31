@@ -40,6 +40,7 @@ from urllib.parse import SplitResult, urlsplit
 from codapact.core.certificates import UntrustedCertificateError, fingerprint, origin
 from codapact.core.errors import (
     ConfigError,
+    PlaintextError,
     PrivateAddressError,
     ResponseTooLargeError,
     TransportError,
@@ -218,7 +219,7 @@ class SafeHttpClient:
             connection.request(request.method, target, request.body, request.headers)
             response = connection.getresponse()
             body = response.read(self.max_bytes + 1)
-        except UnicodeEncodeError:  # never quoted: it can be a credential
+        except ValueError:  # never quoted: it can be a credential
             raise TransportError("a request header has characters HTTP cannot carry") from None
         except (OSError, http.client.HTTPException) as error:
             raise TransportError(f"HTTP request failed: {type(error).__name__}") from None
@@ -241,7 +242,7 @@ class SafeHttpClient:
         host = parts.hostname or ""
         port = parts.port or (443 if parts.scheme == "https" else 80)
         if parts.scheme == "http" and not self.allow_private and self.private is None:
-            raise TransportError(_PLAINTEXT_MESSAGE)
+            raise PlaintextError(_PLAINTEXT_MESSAGE)
         if proxy is not None:
             self._permit(parts, _literal_addresses(host))
             proxy_parts = urlsplit(proxy)
@@ -270,7 +271,7 @@ class SafeHttpClient:
                 connection.sock = self._secure(dial, host, port, public=public)
             else:
                 connection.sock = dial()
-        except OSError as error:
+        except (OSError, UnicodeError) as error:  # UnicodeError: a host name a proxy cannot take
             raise TransportError(f"HTTP request failed: {type(error).__name__}") from None
         return connection
 
@@ -297,7 +298,7 @@ class SafeHttpClient:
         private = tuple(a for a in addresses if not _is_global(a))
         plaintext = parts.scheme == "http"
         if plaintext and (not private or len(private) < len(addresses)):
-            raise TransportError(_PLAINTEXT_MESSAGE)
+            raise PlaintextError(_PLAINTEXT_MESSAGE)
         if not private:
             return
         server = server_url(parts)

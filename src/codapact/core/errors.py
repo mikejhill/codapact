@@ -41,6 +41,10 @@ class TransportError(CodapactError):
     """A request could not be sent or the response was rejected before decoding."""
 
 
+class PlaintextError(TransportError):
+    """Plain HTTP was refused: the server is not known to be on a private network."""
+
+
 class PrivateAddressError(TransportError):
     """The server has a private address, which nobody has allowed for it. Nothing was sent.
 
