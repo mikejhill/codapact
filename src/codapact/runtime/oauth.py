@@ -39,7 +39,7 @@ from typing import Any, Protocol, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from codapact.core.certificates import UntrustedCertificateError
-from codapact.core.errors import CodapactError, ConfigError
+from codapact.core.errors import CodapactError, ConfigError, PrivateAddressError
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient
 from codapact.model.api import AuthScheme, OAuthFlowKind
 from codapact.runtime.abstractions import Transport
@@ -1037,8 +1037,8 @@ class OAuth2:
             fresh = self._endpoint.token(
                 self.refresh_url or self.grant.token_url, form, self.grant.client
             )
-        except (UntrustedCertificateError, ConfigError):
-            # An untrusted certificate or a damaged list of accepted ones says nothing about
+        except (UntrustedCertificateError, PrivateAddressError, ConfigError):
+            # A refused server or a damaged list of accepted ones says nothing about
             # the saved login, and signing in again would not help.
             raise
         except CodapactError as error:

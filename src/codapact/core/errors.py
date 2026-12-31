@@ -41,6 +41,23 @@ class TransportError(CodapactError):
     """A request could not be sent or the response was rejected before decoding."""
 
 
+class PrivateAddressError(TransportError):
+    """The server has a private address, which nobody has allowed for it. Nothing was sent.
+
+    ``server`` is ``scheme://host:port`` and ``addresses`` are the private addresses it
+    has. ``plaintext`` tells that the request would also have travelled unencrypted.
+    """
+
+    def __init__(
+        self, message: str, server: str, addresses: tuple[str, ...], *, plaintext: bool
+    ) -> None:
+        """Name the server, its addresses, and whether the connection is unencrypted."""
+        super().__init__(message)
+        self.server = server
+        self.addresses = addresses
+        self.plaintext = plaintext
+
+
 class ResponseTooLargeError(TransportError):
     """The response body is larger than the client's ``max_bytes`` limit."""
 

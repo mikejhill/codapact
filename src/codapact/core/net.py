@@ -2,7 +2,8 @@
 
 Guarantees: DNS is resolved once and only the checked addresses are connected
 to, in resolver order until one accepts; private and reserved destinations and
-plaintext HTTP require explicit opt-in; redirects are never followed (3xx
+plaintext HTTP require explicit opt-in, for every server (``allow_private``) or for
+one (``PrivateAccess``); redirects are never followed (3xx
 responses are returned as they are); response bodies are size-bounded; TLS
 verifies the original hostname.
 
@@ -37,7 +38,12 @@ from typing import Protocol
 from urllib.parse import SplitResult, urlsplit
 
 from codapact.core.certificates import UntrustedCertificateError, fingerprint, origin
-from codapact.core.errors import ConfigError, ResponseTooLargeError, TransportError
+from codapact.core.errors import (
+    ConfigError,
+    PrivateAddressError,
+    ResponseTooLargeError,
+    TransportError,
+)
 
 DEFAULT_MAX_BYTES = 10_000_000
 
@@ -120,6 +126,28 @@ class ServerTrust(Protocol):
         """
 
 
+def server_url(parts: SplitResult) -> str:
+    """Return ``scheme://host:port`` of a validated URL, the port always included."""
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return f"{parts.scheme}://{origin(parts.hostname or '', port)}"
+
+
+def is_public_literal(url: str) -> bool:
+    """Whether the host of ``url`` is itself a public IP address."""
+    addresses = _literal_addresses(validate_url(url).hostname or "")
+    return any(_is_global(a) for a in addresses)
+
+
+class PrivateAccess(Protocol):
+    """Which servers may be reached although their address is private."""
+
+    def allows(self, server: str) -> bool:
+        """Whether ``server`` (``scheme://host:port``) may have a private address."""
+
+    def offer(self, problem: PrivateAddressError) -> bool:
+        """Ask whether to allow a server, and record it if so. No connection is open."""
+
+
 @dataclass(frozen=True, slots=True)
 class SafeHttpClient:
     """Single-request HTTP client enforcing the module guarantees."""
@@ -133,6 +161,8 @@ class SafeHttpClient:
     """Skip certificate validation: anyone on the network path can pose as the server."""
     trust: ServerTrust | None = None
     """Certificates to accept when normal validation fails."""
+    private: PrivateAccess | None = None
+    """Servers allowed to have a private address while ``allow_private`` is off."""
 
     def __post_init__(self) -> None:
         """Validate limits."""
@@ -168,22 +198,20 @@ class SafeHttpClient:
         parts = validate_url(request.url)
         host = parts.hostname or ""
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        if parts.scheme == "http" and not self.allow_private:
-            raise TransportError(
-                "plaintext HTTP requires allow_private "
-                "(generated CLIs: --allow-private or <PREFIX>_ALLOW_PRIVATE=1)"
-            )
+        if parts.scheme == "http" and not self.allow_private and self.private is None:
+            raise TransportError(_PLAINTEXT_MESSAGE)
         proxy = self.proxy_for(request.url)
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         if proxy is not None:
-            self._check_literal(host)
+            self._permit(parts, _literal_addresses(host))
             proxy_parts = urlsplit(proxy)
             connect_host = proxy_parts.hostname or ""
             connect_port = proxy_parts.port or (443 if proxy_parts.scheme == "https" else 80)
-            addresses = self._resolve(connect_host, connect_port, check=False)
+            addresses = self._resolve(connect_host, connect_port)
         else:
             connect_host, connect_port = host, port
-            addresses = self._resolve(host, port, check=True)
+            addresses = self._resolve(host, port)
+            self._permit(parts, addresses)
         if proxy is not None and parts.scheme == "http":
             # Plain HTTP through a proxy uses the absolute URI as the request target.
             target = request.url
@@ -217,6 +245,46 @@ class SafeHttpClient:
         if len(body) > self.max_bytes:
             raise ResponseTooLargeError(self.max_bytes)
         return HttpResponse(response.status, merge_headers(response.getheaders()), body)
+
+    def permit(self, url: str) -> None:
+        """Apply the private-network policy to ``url`` without connecting to it.
+
+        Raises what ``send`` would, and offers to allow a private server as ``send`` does.
+        """
+        parts = validate_url(url)
+        host = parts.hostname or ""
+        if self.proxy_for(url) is not None:
+            addresses = _literal_addresses(host)
+        else:
+            addresses = self._resolve(host, parts.port or (443 if parts.scheme == "https" else 80))
+        self._permit(parts, addresses)
+
+    def _permit(self, parts: SplitResult, addresses: list[str]) -> None:
+        """Refuse a private or plaintext destination that nobody allowed.
+
+        ``addresses`` is empty when a proxy resolves the name. Allowing one server covers
+        plain HTTP only while all its addresses are known to be private: over HTTP nothing
+        else would notice that the name now leads to a server on the internet.
+        """
+        if self.allow_private:
+            return
+        private = tuple(a for a in addresses if not _is_global(a))
+        plaintext = parts.scheme == "http"
+        if plaintext and (not private or len(private) < len(addresses)):
+            raise TransportError(_PLAINTEXT_MESSAGE)
+        if not private:
+            return
+        server = server_url(parts)
+        if self.private is not None and self.private.allows(server):
+            return
+        problem = PrivateAddressError(
+            _PLAINTEXT_MESSAGE if plaintext else _PRIVATE_MESSAGE,
+            server,
+            tuple(dict.fromkeys(private)),
+            plaintext=plaintext,
+        )
+        if self.private is None or not self.private.offer(problem):
+            raise problem
 
     def _secure(
         self, dial: Callable[[], socket.socket], host: str, port: int, *, public: bool
@@ -256,7 +324,8 @@ class SafeHttpClient:
                 raise problem
             offered = True  # an answer can take minutes: dial and check again
 
-    def _resolve(self, host: str, port: int, *, check: bool) -> list[str]:
+    @staticmethod
+    def _resolve(host: str, port: int) -> list[str]:
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError:
@@ -264,22 +333,18 @@ class SafeHttpClient:
         addresses = [str(info[4][0]) for info in infos]
         if not addresses:
             raise TransportError(f"cannot resolve host {host!r}")
-        if check and not self.allow_private and any(not _is_global(a) for a in addresses):
-            raise TransportError(_PRIVATE_MESSAGE)
         return addresses
 
-    def _check_literal(self, host: str) -> None:
-        """Apply the private-network policy to hosts a proxy would resolve for us."""
-        if self.allow_private:
-            return
-        if host.lower() == "localhost" or host.lower().endswith(".localhost"):
-            raise TransportError(_PRIVATE_MESSAGE)
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            return
-        if not _is_global(host):
-            raise TransportError(_PRIVATE_MESSAGE)
+
+def _literal_addresses(host: str) -> list[str]:
+    """Return the address ``host`` is known to have without a lookup, which a proxy does."""
+    if host.lower() == "localhost" or host.lower().endswith(".localhost"):
+        return ["127.0.0.1"]
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return []
+    return [host]
 
 
 @functools.cache
@@ -319,6 +384,10 @@ def _handshake(sock: socket.socket, context: ssl.SSLContext, host: str) -> ssl.S
         raise
 
 
+_PLAINTEXT_MESSAGE = (
+    "plaintext HTTP requires allow_private "
+    "(generated CLIs: --allow-private or <PREFIX>_ALLOW_PRIVATE=1)"
+)
 _PRIVATE_MESSAGE = (
     "private or reserved destination requires allow_private "
     "(generated CLIs: --allow-private or <PREFIX>_ALLOW_PRIVATE=1)"

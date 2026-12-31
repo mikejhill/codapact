@@ -120,7 +120,8 @@ that reject unknown fields keep working.
 - `SafeHttpClient` (default transport): redirects returned, never followed; OS trust store
   (`truststore`), else a certificate accepted by fingerprint (`ServerTrust`: `KnownServers` in
   the CLI, `PinnedServers` in libraries); bounded bodies; DNS pinned against rebinding (every
-  checked address is tried in turn); private and plaintext addresses only with explicit opt-in.
+  checked address is tried in turn); private and plaintext addresses only with explicit opt-in,
+  for all servers (`allow_private`) or one (`PrivateAccess`: `PrivateServers` in the CLI).
 - `Retry` middleware: idempotent operations only, exponential backoff, honors
   `Retry-After`.
 - Auth: sources (`StaticAuth`, `EnvAuth`, `ChainAuth`, `CommandAuth`, `StoreAuth`) return a
@@ -135,6 +136,21 @@ that reject unknown fields keep working.
 - Errors: `ValidationError`, `AuthError`, `ApiError` (status, named error case, decoded
   payload), `GraphQLResponseError`, `TransportError` (`UntrustedCertificateError` for a refused
   certificate, which is never retried).
+
+### Decision: private servers are remembered one by one (2026-12-31)
+
+`allow_private` permits every private address and plain HTTP everywhere, and a login did not
+remember it, so a server at home needed a variable in every shell. A CLI now remembers a
+person's permission for one server.
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| What is remembered | One `scheme://host:port` | The smallest grant that serves the need. The scheme keeps plain HTTP a separate, explicit choice |
+| Where | `private_servers.json`, beside `known_servers.json` | Not in the profile: token servers need it too, and several profiles share a server. Not in `known_servers.json`: an older version of the CLI rewrites that file and would drop it |
+| Bound to the resolved address | No | Home networks hand out new addresses. Whoever controls the name can already point it at a public address, which is never asked about; HTTPS is what proves the server's identity. Plain HTTP proves nothing, so its permission holds only while every address is known to be private |
+| When it asks | At `auth login`, else on first contact; only on a terminal | A login may send no request, and the next command is often an agent's |
+| Scripts and agents | `trust allow-private URL`; errors name it | An explicit act, never a side effect of `--yes` or `--allow-private` |
+| Libraries | Unchanged | A library has no person to ask |
 
 ## Lessons from existing tools
 

@@ -151,7 +151,7 @@ GLOBALS = {
     ),
     ("--allow-private",): (
         "allow_private",
-        "allow plain HTTP and private hosts (env ACME_ALLOW_PRIVATE)",
+        "allow plain HTTP and private addresses, on any server (env ACME_ALLOW_PRIVATE)",
         None,
         None,
         SUPPRESS,
@@ -272,7 +272,7 @@ def test_builtin_commands_shape() -> None:
         "doctor": "check settings, credentials, connectivity, and that the login works",
         "completion": "print a shell completion script",
         "auth": "sign in, sign out, and inspect credentials",
-        "trust": "list, add or remove servers whose certificate you accepted",
+        "trust": "list, add or remove servers you accepted (certificate, private address)",
     }
     describe = commands.choices["describe"]
     assert describe.description == (

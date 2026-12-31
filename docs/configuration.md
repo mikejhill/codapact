@@ -348,7 +348,7 @@ Precedence: flag, then environment, then settings file.
 | --- | --- | --- | --- |
 | Base URL | `--base-url` | `<PREFIX>_BASE_URL` | `base_url` |
 | Timeout | `--timeout` | `<PREFIX>_TIMEOUT` | `timeout` |
-| Private network | `--allow-private` | `<PREFIX>_ALLOW_PRIVATE` | `allow_private` |
+| Private network, every server | `--allow-private` | `<PREFIX>_ALLOW_PRIVATE` | `allow_private`; for one server see [below](#servers-at-a-private-address) |
 | Skip certificate validation | `--insecure` | `<PREFIX>_INSECURE=1` | `insecure: true`; see [below](#servers-with-a-self-signed-certificate) |
 | Response validation | `--response-validation strict\|warn\|off` | `<PREFIX>_RESPONSE_VALIDATION` | `response_validation` |
 | Response size limit | none | `<PREFIX>_MAX_RESPONSE_BYTES` | `max_response_bytes` (default 100 MB) |
@@ -409,7 +409,7 @@ exists. Set `cli.env_prefix` too if the environment variables should keep their 
 | Credentials | `<program> auth login\|logout\|status\|token\|profiles\|use`; see [Authentication](#authentication) |
 | Agent skill | `<program> skill show\|install --dir DIR` when `cli.skill` is set; see [Agent skill](#agent-skill) |
 | MCP server | `<program> mcp serve\|config --client NAME` when `cli.mcp` is set; see [MCP server](#mcp-server) |
-| Certificates | `<program> trust list\|add\|remove`; see [Servers with a self-signed certificate](#servers-with-a-self-signed-certificate) |
+| Accepted servers | `<program> trust list\|add\|allow-private\|remove`; see [private addresses](#servers-at-a-private-address) and [self-signed certificates](#servers-with-a-self-signed-certificate) |
 
 `describe`, `doctor`, `completion`, `skill`, `mcp`, `trust`, and `auth` are skipped when the API has a top-level command
 of the same name.
@@ -441,8 +441,8 @@ command built from its own `describe` entry.
 Read-only mode refuses every command without the `read_only` trait (exit `2`, before any
 request); `--dry-run` still shows what it would send. Use it to keep an agent from changing
 data: personas only hide commands, they do not block them. It also refuses the local commands
-that change saved state (`auth login`, `logout`, `renew`, `use`, `trust add`, `trust remove`
-and `skill install`); `auth status`, `auth profiles`, `trust list` and `skill show` keep working. Values are `1`/`true`/`yes`/`on`
+that change saved state (`auth login`, `logout`, `renew`, `use`, `trust add`, `trust allow-private`,
+`trust remove` and `skill install`); `auth status`, `auth profiles`, `trust list` and `skill show` keep working. Values are `1`/`true`/`yes`/`on`
 or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "off". An auth
 scheme whose variable would be `<PREFIX>_READ_ONLY`, `<PREFIX>_INSECURE` or `<PREFIX>_SLIM` is a generation error.
 
@@ -481,6 +481,34 @@ Exit codes: `0` success, `1` API error or contract break, `2` usage or validatio
 (missing credentials or HTTP 401/403), `4` transport, `130` interrupted. Root help and
 `describe` list them.
 
+### Servers at a private address
+
+A generated CLI refuses private addresses (such as `192.168.1.5` or `localhost`) and plain
+HTTP until a person allows them. On a terminal it asks once per server, at `auth login` or
+at the first command that meets the server. The default answer is No. After a yes, that
+program reaches that server, and no other, without asking again, and so do scripts and agents.
+
+| Situation | What happens |
+| --- | --- |
+| No terminal, `--error-format json`, or read-only mode | Exit `4`; the hint names the command that allows the server. `--yes` does not allow it. `auth login` still saves the login and puts the command in its `note` |
+| `http://` URL | Its own permission: allowing `https://nas.lan` does not allow `http://nas.lan`. The question says that others on the network can read the traffic |
+| `http://` URL whose name has a public address, or is resolved by a proxy | Refused even when allowed before; only the settings for every server cover it |
+| The server gets another private address | It keeps working: the permission names the server, not the address |
+| Self-signed certificate | A [second question](#servers-with-a-self-signed-certificate): neither permission implies the other |
+
+| Command | Effect |
+| --- | --- |
+| `trust allow-private URL` | Allow a server without a question, for scripts. The scheme, host and port of the URL count; a path is ignored |
+| `trust remove SERVER` | Forget it, and its accepted certificate. Without a scheme, for both `https` and `http` |
+
+The list is `$XDG_CONFIG_HOME/<program>/private_servers.json`. With
+`<PREFIX>_CREDENTIAL_STORE=memory` a yes lasts for one run, so `trust allow-private` fails.
+
+`--allow-private`, `<PREFIX>_ALLOW_PRIVATE=1` and `allow_private: true` still allow every
+private address and plain HTTP to any server, and save nothing. Set to `0` or `false`, the
+variable and the file key also switch the saved servers off. Generated libraries never ask and never read
+the list; pass `Client(allow_private=True)`.
+
 ### Servers with a self-signed certificate
 
 When the operating system does not trust a server's certificate, a command on a terminal
@@ -503,9 +531,9 @@ openssl x509 -in cert.pem -noout -fingerprint -sha256
 
 | Command | Effect |
 | --- | --- |
-| `trust list` | Accepted servers, fingerprints and dates |
+| `trust list` | Accepted servers, fingerprints and dates, and the servers allowed at a [private address](#servers-at-a-private-address) |
 | `trust add HOST[:PORT] FINGERPRINT` | Accept a certificate without a question, for scripts; replaces the one accepted before. The port defaults to 443 |
-| `trust remove HOST[:PORT]` | Forget a server |
+| `trust remove HOST[:PORT]` | Forget a server: its certificate and its private-address permission |
 
 Accepted certificates are in `$XDG_CONFIG_HOME/<program>/known_servers.json`, never in the
 operating system's store, and no other program uses them. With
@@ -514,7 +542,7 @@ operating system's store, and no other program uses them. With
 `--insecure` skips validation altogether, for local and high-trust networks: anyone on the
 network path can then pose as the server and read the credentials sent to it. Every run
 prints a warning, `doctor` shows it, and nothing is saved. It does not replace
-`--allow-private`: a self-signed server on a private address needs that option in any case.
+the permission for a [private address](#servers-at-a-private-address), which is separate.
 
 Generated Python libraries never ask and never read `known_servers.json`. Name the
 certificate, or skip validation:

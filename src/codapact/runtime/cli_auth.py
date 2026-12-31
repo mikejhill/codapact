@@ -204,6 +204,8 @@ class AuthCommands:
     """The base URL without any profile: the settings file's, else the contract's."""
     base_url: str = ""
     """The base URL in effect for this command (used when the environment sets it)."""
+    settle_private: Callable[[str], str] | None = None
+    """Ask whether later commands may reach a private site; return what is left to do."""
     show_steps: bool = True
     """Whether browser sign-in and renewal print each step to ``err`` (not with JSON errors)."""
 
@@ -232,6 +234,7 @@ class AuthCommands:
         self._check_options(scheme, args)
         site = destination or self.contract_url  # where requests will really go
         stale = self._guard_site_change(saved, destination, site)
+        notes = [self.settle_private(site)] if self.settle_private is not None and site else []
         if isinstance(self.store, ProfileStore):
             self.store.site = site  # each record names its site
         remember: dict[str, str] = {}
@@ -249,10 +252,12 @@ class AuthCommands:
         if destination and not same_site(destination, saved.get("base_url", "")):
             result["base_url"] = destination
         if self.profile and self.profile != self.profiles.default:
-            result["note"] = (
+            notes.append(
                 f"{self.profile} is not the default profile: pass --profile {self.profile}, "
                 f"or run {self.program} auth use {self.profile}"
             )
+        if any(notes):
+            result["note"] = "; ".join(filter(None, notes))
         return result
 
     @property
