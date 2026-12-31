@@ -34,7 +34,7 @@ import time
 import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from urllib.parse import SplitResult, urlsplit
 
 from codapact.core.certificates import UntrustedCertificateError, fingerprint, origin
@@ -121,9 +121,21 @@ class ServerTrust(Protocol):
     def offer(self, problem: UntrustedCertificateError) -> bool:
         """Ask whether to accept an unknown certificate, and record it if so.
 
-        ``problem.accepted`` is set when another certificate was accepted before: a yes
-        then replaces it. Called while no connection is open.
+        Called while no connection is open, and never for a certificate that differs from
+        the accepted one.
         """
+
+
+@runtime_checkable
+class ReplacingTrust(ServerTrust, Protocol):
+    """A ``ServerTrust`` that can also ask about a changed certificate.
+
+    A separate method, so one that records whatever it is offered never replaces a
+    certificate silently.
+    """
+
+    def offer_replacement(self, problem: UntrustedCertificateError) -> bool:
+        """Ask whether the new certificate may replace ``problem.accepted``, and record it."""
 
 
 def server_url(parts: SplitResult) -> str:
@@ -206,6 +218,8 @@ class SafeHttpClient:
             connection.request(request.method, target, request.body, request.headers)
             response = connection.getresponse()
             body = response.read(self.max_bytes + 1)
+        except UnicodeEncodeError:  # never quoted: it can be a credential
+            raise TransportError("a request header has characters HTTP cannot carry") from None
         except (OSError, http.client.HTTPException) as error:
             raise TransportError(f"HTTP request failed: {type(error).__name__}") from None
         finally:
@@ -330,9 +344,14 @@ class SafeHttpClient:
             problem = UntrustedCertificateError(
                 name, presented, reason=reason, accepted=accepted, public=public
             )
-            if offered or self.trust is None or not self.trust.offer(problem):
+            if offered or not self._offer(problem):
                 raise problem
             offered = True  # an answer can take minutes: dial and check again
+
+    def _offer(self, problem: UntrustedCertificateError) -> bool:
+        if problem.accepted is None:
+            return self.trust is not None and self.trust.offer(problem)
+        return isinstance(self.trust, ReplacingTrust) and self.trust.offer_replacement(problem)
 
     @staticmethod
     def _resolve(host: str, port: int) -> list[str]:

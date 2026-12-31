@@ -63,10 +63,10 @@ from codapact.runtime import cli_auth, cli_tools, mcp_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
 from codapact.runtime.arguments import NULL
-from codapact.runtime.auth import ChainAuth, EnvAuth, FunctionAuthenticator
+from codapact.runtime.auth import AuthProvider, ChainAuth, EnvAuth, FunctionAuthenticator
 from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES, RuntimeClient
 from codapact.runtime.credentials import cli_auth as build_cli_auth
-from codapact.runtime.credentials import describe_source, field_specs
+from codapact.runtime.credentials import field_specs, field_variable
 from codapact.runtime.errors import (
     ApiError,
     AuthError,
@@ -1347,14 +1347,20 @@ class CliRuntime:
         try:
             try:
                 client.reach(url)
-            except PrivateAddressError as error:
-                todo.append(
-                    f"{error.server} has a private address, which later commands refuse; "
-                    + self._private_hint(args, error)
-                )
+            except UntrustedCertificateError:
+                raise
+            except TransportError as error:
+                private = isinstance(error, PrivateAddressError)
+                if isinstance(error, PrivateAddressError):
+                    todo.append(
+                        f"{error.server} has a private address, which later commands refuse; "
+                        + self._private_hint(args, error)
+                    )
                 if not flagged:
                     raise
                 dataclasses.replace(client, allow_private=True).reach(url)
+                if not private:  # plain HTTP to an address not known to be private
+                    todo.append(f"later commands refuse this server: {error}")
         except UntrustedCertificateError as error:
             todo.append(f"{error}; {self._certificate_hint(args, error)}")
             problem = "" if options.get("insecure") else str(error)
@@ -2158,6 +2164,13 @@ class CliRuntime:
             if found is not None:
                 result["verified"] = found.status == "ok"
                 result["check"] = found.detail
+            notes = [
+                str(result.get("note", "")),
+                self._overriding(commands.scheme(result["scheme"]), result),
+                found.fix if found is not None else "",
+            ]
+            if any(notes):
+                result["note"] = "; ".join(filter(None, notes))
         compact = self.compact_json(args, out)
         if args.auth_action == "status":
             fmt = self.output_format(args, "table" if out.isatty() else "json")
@@ -2174,11 +2187,11 @@ class CliRuntime:
         saved: Mapping[str, Any],
         err: TextIO,
     ) -> cli_tools.Check | None:
-        """Make one read-only call with the login just saved, as the next command would.
+        """Make one read-only call with the login just saved, and with no other credential.
 
-        ``saved`` is what ``login`` reported.
-
-        ``None`` for a browser sign-in: the site's own page has already accepted it.
+        ``saved`` is what ``login`` reported. Nothing else that could supply a credential
+        is consulted: it may be a command that asks a person, and it proves nothing about
+        this login. ``None`` for a browser sign-in: the site's own page has accepted it.
         """
         name = str(saved["scheme"])
         scheme = commands.scheme(name)
@@ -2187,31 +2200,43 @@ class CliRuntime:
         args = argparse.Namespace(**vars(args))
         args.profile = commands.profile or None  # --new has just named it
         options, sources = self.resolve(args, err)
-        url = str(options.get("base_url") or commands.contract_url)
-        reason = commands.unreachable(url)
-        source = "" if reason else describe_source(options["auth"], scheme)
+        providers: tuple[AuthProvider, ...] = options["auth"].providers
+        fields = field_specs((self.auth_config or {}).get(name))
+        given = [field_variable(self.env_prefix, name, field) for field in fields]
+        reason = commands.unreachable(str(options.get("base_url") or commands.contract_url))
         if getattr(args, "dry_run", False):
             reason = "--dry-run sends no credentials"
-        elif source is None:
-            reason = (
-                "the password is asked when a command needs it"
-                if "password" in saved
-                else "no later command finds this login"
-            )
-        elif source and source.startswith("error"):
-            reason = source
-        elif source and source.startswith(("environment (", "command (")):
-            reason = f"commands use the credential from {source} instead of this login"
-        elif source and source.endswith("(password asked when needed)"):
+        elif self.profiles().path is None:
+            reason = f"{self.env_prefix}_CREDENTIAL_STORE=memory keeps no login"
+        elif "password" in saved:
             reason = "the password is asked when a command needs it"
+        elif fields and isinstance(providers[0], EnvAuth):
+            reason = f"no auth plugin uses these fields; set {self.env_prefix}_AUTH_PLUGIN"
+        elif overriding := [variable for variable in given if self.env.get(variable)]:
+            reason = f"{', '.join(overriding)} in the environment overrides it"
+        # Declared fields are for the plugin, which comes first; any other login is itself one.
+        options["auth"] = ChainAuth(providers[:1] if fields else providers[-1:])
         doctor = self._doctor(args, lambda: api, lambda: (options, sources))
-        return doctor.check_login(
-            api,
-            name,
-            source or "",
-            commands.profile_name,
-            f"not checked: {reason}" if reason else None,
-        )
+        skipped = f"not checked: {reason}" if reason else None
+        return doctor.check_login(api, name, "saved login", commands.profile_name, skipped)
+
+    def _overriding(self, scheme: AuthScheme, saved: Mapping[str, Any]) -> str:
+        """Say which variables commands take the credential from instead of a saved login.
+
+        They are only looked at: a command in one is not run.
+        """
+        base = env_variable(self.env_prefix, scheme.name)
+        alone = [f"{base}_COMMAND"]
+        if scheme.kind is AuthKind.BASIC:
+            pair = [f"{base}_USERNAME", f"{base}_PASSWORD"]
+        else:
+            alone.append(base)
+            pair = [f"{base}_CLIENT_ID", f"{base}_CLIENT_SECRET"]
+        custom = scheme.kind is AuthKind.CUSTOM  # no variable is read for it
+        found = [name for name in alone if self.env.get(name) and not custom]
+        if not found and "flow" not in saved and all(self.env.get(name) for name in pair):
+            found = pair
+        return f"commands use {' and '.join(found)} instead of this login" if found else ""
 
     def _start_steps(self, api: Api, *, grouped: bool = False) -> list[str]:
         """Return the steps an agent or script follows to start using this CLI."""

@@ -51,7 +51,7 @@ from urllib.parse import urlsplit
 from codapact.core.errors import ConfigError
 from codapact.core.naming import env_variable
 from codapact.core.net import server_url, validate_url
-from codapact.model.api import Api, AuthKind, AuthScheme, OAuthFlowKind
+from codapact.model.api import Api, AuthKind, AuthScheme, OAuthFlowKind, ParamLocation
 from codapact.runtime.abstractions import Credential, Transport
 from codapact.runtime.auth import ChainAuth
 from codapact.runtime.browser import ASKED_AGAIN, RENEWAL_PASSWORD, BrowserAuth, shown_url
@@ -832,6 +832,11 @@ class AuthCommands:
             secret = self._read_secret(
                 args.with_token, f"{self._label(scheme, 'secret')} {_scheme(scheme.name)}: "
             )
+            if scheme.location is not ParamLocation.QUERY and not _fits_header(secret):
+                raise AuthError(
+                    f"not saved: the credential for {scheme.name} has characters that an HTTP "
+                    "header cannot carry; copy it again as plain text"
+                )
             self.store.save(scheme.name, {"type": "token", "secret": secret})
         return {"scheme": scheme.name, "saved": _location(self.store, scheme.name)}
 
@@ -1023,6 +1028,14 @@ class AuthCommands:
             result["expires_in"] = int(token.expires_at - time.time())
         result["refreshable"] = token.refresh_token is not None
         return result
+
+
+def _fits_header(secret: str) -> bool:
+    try:
+        secret.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _status(source: str | None) -> str:

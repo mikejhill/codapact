@@ -225,6 +225,10 @@ class KnownServers(_SavedServers[KnownServer, UntrustedCertificateError]):
                 servers[problem.origin] = KnownServer(problem.fingerprint, _today())
         return True
 
+    def offer_replacement(self, problem: UntrustedCertificateError) -> bool:
+        """Ask once per run about a changed certificate, as ``offer`` does."""
+        return self.offer(problem)
+
     def add(self, origin: str, sha256: str) -> str | None:
         """Trust ``sha256`` for ``origin``; return the fingerprint it replaces, if any."""
         with self._changing() as servers:

@@ -167,6 +167,18 @@ def test_a_changed_certificate_is_refused_unless_a_person_accepts_it(site: Site)
     assert accepting.accepted(site.origin) == site.sha256
 
 
+def test_a_trust_that_records_every_offer_never_replaces_a_certificate(site: Site) -> None:
+    class Recording:
+        def accepted(self, origin: str) -> str | None:
+            return "3" * 64
+
+        def offer(self, problem: UntrustedCertificateError) -> bool:
+            raise AssertionError("offered a changed certificate")
+
+    with pytest.raises(UntrustedCertificateError, match="has changed"):
+        client(trust=Recording()).send(get(site.url))
+
+
 @pytest.mark.parametrize("meanwhile", ["1" * 64, None])
 def test_a_yes_replaces_only_the_certificate_it_was_asked_about(
     site: Site, meanwhile: str | None
@@ -517,6 +529,7 @@ class Cli:
             "ACME_ALLOW_PRIVATE": "1",
             "ACME_CREDENTIAL_STORE": "file",
         }
+        self.auth_config: dict[str, Any] | None = None
         self.prompts = ""
         self.console = True
 
@@ -530,7 +543,11 @@ class Cli:
     ) -> tuple[int, str, str]:
         """Run ``argv``; ``answers`` is what a person types, ``None`` means no terminal."""
         runtime = CliRuntime(
-            self.program, "ACME", {**self.env, **(env or {})}, model=lambda: self.api
+            self.program,
+            "ACME",
+            {**self.env, **(env or {})},
+            model=lambda: self.api,
+            auth_config=self.auth_config,
         )
 
         def parser() -> argparse.ArgumentParser:

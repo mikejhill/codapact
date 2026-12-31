@@ -17,6 +17,7 @@ from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient, is_publ
 from codapact.model.api import Api, AuthKind
 from codapact.runtime import Retry, RuntimeClient
 from codapact.runtime.cli_tools import Check, Doctor
+from codapact.runtime.credentials import AuthContext
 from codapact.runtime.trust import PrivateServers, parse_server
 from tests.support import json_response, openapi, serve
 from tests.unit.test_certificates import Cli, Site, me_api
@@ -401,11 +402,16 @@ def test_signing_in_with_a_wrong_token_fails(tmp_path: Path) -> None:
         assert "acme auth login --profile default" in err
         code, _, err = cli(*LOGIN, "--error-format", "json", piped="wrong", env=allowed)
         assert code == 3 and json.loads(err)["error"]["type"] == "auth"
-        # A working variable must not hide that the login was never tried.
-        code, out, _ = cli(*LOGIN, piped="wrong", env=allowed | {"ACME_KEY": "good"})
-        result = json.loads(out)
-        assert code == 0 and result["verified"] is False
-        assert "environment (ACME_KEY) instead of this login" in result["check"]
+        # Another credential that works must not hide that this one does not.
+        for other in ({"ACME_KEY": "good"}, {"ACME_KEY_COMMAND": "echo good"}):
+            assert cli(*LOGIN, piped="wrong", env=allowed | other)[0] == 3
+            code, out, _ = cli(*LOGIN, piped="good", env=allowed | other)
+            result = json.loads(out)
+            assert code == 0 and result["verified"] is True
+            assert f"commands use {next(iter(other))} instead of this login" in result["note"]
+        code, _, err = cli(*LOGIN, piped="to\u2014ken", env=allowed)
+        assert code == 3 and "not saved: the credential for key" in err
+        assert cli("me", env=allowed | {"ACME_KEY": "to\u2014ken"})[0] == 4
         code, out, _ = cli(*LOGIN, "--dry-run", piped="good", env=allowed)
         assert code == 0 and "sends no credentials" in json.loads(out)["check"]
         code, out, _ = cli(*LOGIN, piped="good", env=allowed)
@@ -433,9 +439,32 @@ def test_signing_in_says_why_a_login_was_not_checked(
 
     cli = acme(token_api(url), tmp_path)
     memory = check(cli, *LOGIN, ACME_CREDENTIAL_STORE="memory")
-    assert memory == "not checked: no later command finds this login"
-    broken = check(cli, *LOGIN, ACME_KEY_COMMAND="false")
-    assert broken.startswith("not checked: error: ")
+    assert memory == "not checked: ACME_CREDENTIAL_STORE=memory keeps no login"
+    # A command is not run: it could fail with a secret in its message, or ask a person.
+    marker = tmp_path / "ran"
+    code, _, _ = cli(*LOGIN, piped="t", env=allowed | {"ACME_KEY_COMMAND": f"touch {marker}"})
+    assert code == 0 and not marker.exists()
+    pair = {"ACME_KEY_USERNAME": "other", "ACME_KEY_PASSWORD": "pw"}
+    login = ("auth", "login", "--username", "me", "--with-token")
+    basic = acme(basic_api(url), tmp_path / "pair")
+    for env, expected in ((pair, True), ({"ACME_KEY_PASSWORD": "pw"}, False)):
+        code, out, _ = basic(*login, piped="pw", env=allowed | env)
+        assert (
+            code == 0 and ("ACME_KEY_USERNAME and" in json.loads(out).get("note", "")) == expected
+        )
+    cli.auth_config = {"key": {"fields": {"pin": {}}}}
+    fields = ("auth", "login", "--field", "pin=1")
+    assert "set ACME_AUTH_PLUGIN" in check(cli, *fields)
+    plugin = {"ACME_AUTH_PLUGIN": "tests.unit.test_private_servers:pin_plugin"}
+    assert "ACME_KEY_PIN in the environment" in check(cli, *fields, ACME_KEY_PIN="2", **plugin)
+    code, out, _ = cli(*fields, env=allowed | plugin)
+    assert code == 0 and json.loads(out)["verified"] is True
+    cli.auth_config = {"key": {"browser": {"login_url": url, "cookies": ["sid"]}}}
+    with monkeypatch.context() as patch:
+        login = "codapact.runtime.cli_auth.AuthCommands.login"
+        patch.setattr(login, lambda *_: {"scheme": "key"})
+        code, out, _ = cli("auth", "login", env=allowed)
+    assert code == 0 and "verified" not in json.loads(out)  # the sign-in page accepted it
     cli = acme(basic_api(url), tmp_path / "basic")
     asked = check(cli, "auth", "login", "--username", "me", "--no-save-secret")
     assert asked == "not checked: the password is asked when a command needs it"
@@ -443,11 +472,25 @@ def test_signing_in_says_why_a_login_was_not_checked(
         *("auth", "login", "--username", "me", "--no-save-secret"), answers="\n", env=allowed
     )
     assert code == 0 and "the password is asked" in json.loads(out)["check"]
-    monkeypatch.setattr("codapact.runtime.cli_auth.AuthCommands.uses_browser", lambda *_: True)
-    code, out, _ = cli("auth", "login", "--username", "me", "--with-token", piped="pw", env=allowed)
-    assert code == 0 and "verified" not in json.loads(out)  # the sign-in page accepted it
     doctor = Doctor("acme", "1", "ACME", {}, lambda: cli.api, lambda: ({}, {}), lambda: ROW)
     assert doctor.check_login(cli.api, "key", "", "default", None).status == "skip"
+
+
+def pin_plugin(context: AuthContext) -> dict[str, str]:
+    """Send the declared field as the token."""
+    return {"key": context.fields("key", required=False).get("pin", "")}
+
+
+def test_signing_in_over_plain_http_uses_the_flag(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("http_proxy", url)  # which resolves the name, so nobody knows its address
+    cli = acme(token_api("http://api.example"), tmp_path)
+    code, out, _ = cli(*LOGIN, "--allow-private", piped="token")
+    result = json.loads(out)
+    assert code == 0 and result["verified"] is True
+    assert "later commands refuse this server: plaintext HTTP" in result["note"]
 
 
 ROW = Check("config", "ok", "")

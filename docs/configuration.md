@@ -910,13 +910,13 @@ settles it. It works the same for every scheme, with or without a terminal:
    [untrusted or changed certificate](#servers-with-a-self-signed-certificate). It asks even
    with `--allow-private` or `--insecure`, which cover this one command.
 2. After saving, it makes the read-only call that `doctor` makes (`cli.auth.<scheme>.check`),
-   with this login alone.
+   with this login alone. A variable that overrides the login is named in `note`.
 
 | Outcome | Exit | Output |
 | --- | --- | --- |
 | The server accepts the login | `0` | `verified: true`; `check` names the call and the account |
 | The server refuses it | `3` | An error that says how to sign in again. The login stays saved, as before |
-| It could not be checked | `0` | `verified: false`; `check` says why: the server is down or not accepted, an environment variable overrides the login, the password is not saved, no operation fits |
+| It could not be checked | `0` | `verified: false`; `check` says why: the server is down or not accepted, variables override its fields, the password is not saved, no operation fits |
 | Nobody accepted the server | `0` | Also a `note` with the command for a person to run |
 
 A browser sign-in is not called again, because the site's own page has just accepted it: its
