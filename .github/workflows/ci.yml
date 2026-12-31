@@ -35,6 +35,9 @@ jobs:
     env:
       # TypeScript runtime tests must run, not skip, in CI.
       CODAPACT_REQUIRE_NODE: '1'
+      # Pull requests run the larger property tests in `coverage`. A release relies on
+      # main's run, so one job runs them there too.
+      HYPOTHESIS_PROFILE: ${{ github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && matrix.python == '3.13' && 'ci' || 'dev' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
