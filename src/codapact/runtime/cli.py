@@ -1370,13 +1370,16 @@ class CliRuntime:
         """
         changed = problem.accepted is not None
         if problem.accepted is not None:
+            advice = (
+                "This is normal if the server's certificate was renewed or replaced, or the "
+                "server was set up again. If you know of no such change, someone may be "
+                "intercepting the connection: do not accept it."
+            )
             lines = [
                 f"WARNING: the certificate of {problem.origin} has changed since you accepted it.",
                 f"  Accepted SHA-256: {show_fingerprint(problem.accepted)}",
                 f"  Now SHA-256:      {show_fingerprint(problem.fingerprint)}",
-                "This is normal if the server's certificate was renewed or replaced, or the "
-                "server was set up again. If you know of no such change, someone may be "
-                "intercepting the connection: do not accept it.",
+                advice,
                 "To be sure, compare the new fingerprint with the server's own.",
             ]
         else:
