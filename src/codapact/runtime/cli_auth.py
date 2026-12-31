@@ -50,7 +50,7 @@ from urllib.parse import urlsplit
 
 from codapact.core.errors import ConfigError
 from codapact.core.naming import env_variable
-from codapact.core.net import validate_url
+from codapact.core.net import server_url, validate_url
 from codapact.model.api import Api, AuthKind, AuthScheme, OAuthFlowKind
 from codapact.runtime.abstractions import Credential, Transport
 from codapact.runtime.auth import ChainAuth
@@ -204,6 +204,10 @@ class AuthCommands:
     """The base URL without any profile: the settings file's, else the contract's."""
     base_url: str = ""
     """The base URL in effect for this command (used when the environment sets it)."""
+    settle_private: Callable[[str], str] | None = None
+    """Ask whether later commands may reach a private site; return what is left to do."""
+    _notes: dict[str, str] = field(default_factory=dict)
+    """What is left to do after ``login``, by the server or subject it concerns."""
     show_steps: bool = True
     """Whether browser sign-in and renewal print each step to ``err`` (not with JSON errors)."""
 
@@ -232,6 +236,7 @@ class AuthCommands:
         self._check_options(scheme, args)
         site = destination or self.contract_url  # where requests will really go
         stale = self._guard_site_change(saved, destination, site)
+        self._settle(destination)
         if isinstance(self.store, ProfileStore):
             self.store.site = site  # each record names its site
         remember: dict[str, str] = {}
@@ -249,11 +254,21 @@ class AuthCommands:
         if destination and not same_site(destination, saved.get("base_url", "")):
             result["base_url"] = destination
         if self.profile and self.profile != self.profiles.default:
-            result["note"] = (
+            self._notes["profile"] = (
                 f"{self.profile} is not the default profile: pass --profile {self.profile}, "
                 f"or run {self.program} auth use {self.profile}"
             )
+        if any(self._notes.values()):
+            result["note"] = "; ".join(filter(None, self._notes.values()))
         return result
+
+    def _settle(self, url: str) -> None:
+        """Settle once per server whether later commands may reach ``url`` ("": unknown)."""
+        if self.settle_private is None or not url:
+            return
+        server = server_url(validate_url(url))
+        if server not in self._notes:
+            self._notes[server] = self.settle_private(url)
 
     @property
     def profile(self) -> str:
@@ -970,6 +985,7 @@ class AuthCommands:
             metadata={"token_url": grant.token_url, "client_id": settings.client_id},
         )
         token = session.login()
+        self._settle(grant.token_url)  # a refresh goes there too
         result: dict[str, Any] = {
             "scheme": scheme.name,
             "saved": _location(self.store, scheme.name),

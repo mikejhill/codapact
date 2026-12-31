@@ -5,13 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 from codapact.core.certificates import UntrustedCertificateError
-from codapact.core.errors import CodapactError, ResponseTooLargeError, TransportError
+from codapact.core.errors import (
+    CodapactError,
+    PrivateAddressError,
+    ResponseTooLargeError,
+    TransportError,
+)
 
 __all__ = [
     "ApiError",
     "AuthError",
     "ClientError",
     "GraphQLResponseError",
+    "PrivateAddressError",
     "ResponseTooLargeError",
     "ResponseValidationError",
     "ResponseValidationWarning",

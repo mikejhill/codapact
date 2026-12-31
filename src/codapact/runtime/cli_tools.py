@@ -17,9 +17,20 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from codapact import __version__
-from codapact.core.certificates import UntrustedCertificateError
-from codapact.core.errors import CodapactError, ResponseTooLargeError, TransportError
-from codapact.core.net import HttpRequest, SafeHttpClient, validate_url
+from codapact.core.errors import (
+    CodapactError,
+    ConfigError,
+    PrivateAddressError,
+    ResponseTooLargeError,
+    TransportError,
+)
+from codapact.core.net import (
+    HttpRequest,
+    PrivateAccess,
+    SafeHttpClient,
+    server_url,
+    validate_url,
+)
 from codapact.model.api import (
     Api,
     AuthKind,
@@ -48,6 +59,7 @@ from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth
 from codapact.runtime.credentials import describe_source
 from codapact.runtime.errors import ApiError, AuthError
+from codapact.runtime.trust import RefusedServer
 
 SHELLS = ("bash", "zsh", "fish", "powershell")
 TYPE_NAMES = {
@@ -945,8 +957,8 @@ class Doctor:
     """
     call: Callable[[str, str], Any] | None = None
     """Call an operation by name, without arguments, sending only the named scheme."""
-    certificate_fix: Callable[[UntrustedCertificateError], str] | None = None
-    """Say how to accept a certificate that is not trusted."""
+    server_fix: Callable[[RefusedServer], str] | None = None
+    """Say how to accept a server whose certificate or private address was refused."""
 
     def run(self, *, offline: bool) -> list[Check]:
         """Run every check; network checks are skipped when ``offline``."""
@@ -965,8 +977,8 @@ class Doctor:
         try:
             options, sources = self.settings()
         except CodapactError as error:
-            # An auth plugin may already have met an untrusted certificate.
-            code = 4 if isinstance(error, UntrustedCertificateError) else None
+            # An auth plugin may already have met a server that was refused.
+            code = 4 if isinstance(error, RefusedServer) else None
             fix = self._trust_fix(error)
             checks.append(Check("settings", "fail", str(error), code=code, fix=fix))
             return checks
@@ -1121,9 +1133,20 @@ class Doctor:
             checks.append(Check("base url", "fail", f"{url}: {error}"))
             return False
         if parts.scheme == "http" and not options.get("allow_private"):
-            hint = f"--allow-private or {self.env_prefix}_ALLOW_PRIVATE=1"
-            checks.append(Check("base url", "fail", f"{url} is plain HTTP; needs {hint}"))
-            return False
+            private: PrivateAccess | None = options.get("private_access")
+            server = server_url(parts)
+            try:
+                applies = SafeHttpClient().permission_applies(url)
+            except ConfigError:  # an unusable proxy, which the connection reports
+                applies = True
+            if private is None or not applies or not private.allows(server):
+                hint = f"--allow-private or {self.env_prefix}_ALLOW_PRIVATE=1"
+                detail = f"{url} is plain HTTP; needs {hint}"
+                fix = ""
+                if applies:
+                    fix = self._trust_fix(PrivateAddressError(detail, server, (), plaintext=True))
+                checks.append(Check("base url", "fail", detail, fix=fix))
+                return False
         checks.append(Check("base url", "ok", f"{url} (from {source})"))
         return True
 
@@ -1152,8 +1175,8 @@ class Doctor:
         return found
 
     def _trust_fix(self, error: CodapactError) -> str:
-        if isinstance(error, UntrustedCertificateError) and self.certificate_fix is not None:
-            return self.certificate_fix(error)
+        if isinstance(error, RefusedServer) and self.server_fix is not None:
+            return self.server_fix(error)
         return ""
 
     def _connect(self, url: str, options: Mapping[str, Any]) -> Check:
@@ -1163,6 +1186,7 @@ class Doctor:
                 timeout=float(options.get("timeout") or 10.0),
                 insecure=bool(options.get("insecure")),
                 trust=options.get("trust"),
+                private=options.get("private_access"),
             )
             started = time.monotonic()
             send = self.send or (lambda c, r: c.send(r))

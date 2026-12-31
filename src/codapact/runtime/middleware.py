@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from codapact.core.certificates import UntrustedCertificateError
-from codapact.core.errors import TransportError
+from codapact.core.errors import PrivateAddressError, TransportError
 from codapact.runtime.abstractions import CallContext, HttpRequest, HttpResponse, Middleware, Next
 
 RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
@@ -34,8 +34,8 @@ class Retry:
         while True:
             try:
                 response = call_next(request)
-            except UntrustedCertificateError:
-                raise  # another attempt meets the same certificate
+            except (UntrustedCertificateError, PrivateAddressError):
+                raise  # another attempt meets the same certificate or address
             except TransportError:
                 if not self._may_retry(context, attempt):
                     raise

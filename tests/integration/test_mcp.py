@@ -752,10 +752,11 @@ def test_a_server_never_asks_on_the_terminal(
     monkeypatch.setattr(runtime_cli, "_interactive", lambda: True)
     monkeypatch.setattr(runtime_cli, "_console", lambda: True)
     runtime = replace(petstore[1].RUNTIME, unattended=True)
-    assert petstore[1].RUNTIME._certificate_prompt() is not None
-    assert runtime._certificate_prompt() is None
+    assert petstore[1].RUNTIME._can_ask()
+    assert not runtime._can_ask()
     options = runtime.resolve(petstore[1].build_parser().parse_args(["mcp", "serve"]))[0]
     assert options["auth"].providers[-1].ask is None
+    assert options["trust"].ask is None and options["private_access"].ask is None
 
 
 def test_serve_runs_until_the_client_leaves(
