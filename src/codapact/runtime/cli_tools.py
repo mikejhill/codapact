@@ -1034,6 +1034,17 @@ class Doctor:
                 checks.append(self._login(api, scheme, self.call, reason, where))
         return checks
 
+    def check_login(
+        self, api: Api, scheme: str, source: str, profile: str, skipped: str | None
+    ) -> Check:
+        """Check one login alone, unless ``skipped`` says why not; ``source`` names its origin.
+
+        A failure without a ``code`` means that the server refused the credential.
+        """
+        if self.call is None:
+            return Check(f"login: {scheme}", "skip", "not checked")
+        return self._login(api, scheme, self.call, skipped, _Where(source, profile))
+
     def _login(
         self,
         api: Api,

@@ -358,7 +358,7 @@ def test_failures_say_what_a_person_can_do(
     monkeypatch.setitem(tool.leaf.parser._defaults, "handler", untrusted)
     monkeypatch.delenv("PETSTORE_CREDENTIAL_STORE")
     outcome = server.call("pets_get", {"pet_id": 1})
-    assert "--base-url URL trust add nas.lan:443 AB:AB" in outcome.text
+    assert "--base-url URL trust add nas.lan:443, which" in outcome.text
     monkeypatch.undo()
     monkeypatch.setenv("PETSTORE_CREDENTIAL_STORE", "memory")
     monkeypatch.delenv("PETSTORE_TOKEN", raising=False)

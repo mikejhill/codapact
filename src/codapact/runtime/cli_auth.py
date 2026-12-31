@@ -105,7 +105,9 @@ def add_auth_commands(
     login = actions.add_parser(
         "login",
         help="save a credential (prompt, stdin, or an OAuth sign-in)",
-        description="Save a credential for later commands.",
+        description="Save a credential for later commands. It first connects to the server "
+        "and asks about a private address or a certificate the system does not trust, then "
+        "checks the saved login with one read-only call.",
         epilog=f"examples:\n  {program} auth login                     (asks for each choice)\n"
         f"  echo $TOKEN | {program} auth login --with-token\n"
         f"  {program} auth login --flow device_code\n"
@@ -177,6 +179,16 @@ def add_auth_commands(
         parser.set_defaults(builtin="auth")
 
 
+@dataclass(frozen=True, slots=True)
+class Settled:
+    """What connecting to a server at sign-in found."""
+
+    todo: str = ""
+    """What a person must still do before later commands reach the server."""
+    problem: str = ""
+    """Why this command did not reach it either."""
+
+
 @dataclass(slots=True)
 class AuthCommands:
     """Run one ``auth`` action against a model, a credential chain, and a store."""
@@ -204,8 +216,9 @@ class AuthCommands:
     """The base URL without any profile: the settings file's, else the contract's."""
     base_url: str = ""
     """The base URL in effect for this command (used when the environment sets it)."""
-    settle_private: Callable[[str], str] | None = None
-    """Ask whether later commands may reach a private site; return what is left to do."""
+    settle_server: Callable[[str], Settled] | None = None
+    """Connect to a server, asking for the permissions later commands need."""
+    _servers: dict[str, Settled] = field(default_factory=dict)
     _notes: dict[str, str] = field(default_factory=dict)
     """What is left to do after ``login``, by the server or subject it concerns."""
     show_steps: bool = True
@@ -264,11 +277,26 @@ class AuthCommands:
 
     def _settle(self, url: str) -> None:
         """Settle once per server whether later commands may reach ``url`` ("": unknown)."""
-        if self.settle_private is None or not url:
+        if self.settle_server is None or not url:
             return
         server = server_url(validate_url(url))
-        if server not in self._notes:
-            self._notes[server] = self.settle_private(url)
+        if server not in self._servers:
+            self._servers[server] = self.settle_server(url)
+            self._notes[server] = self._servers[server].todo
+
+    def unreachable(self, url: str) -> str:
+        """Say why ``login`` did not reach the server of ``url``; "" when it did."""
+        try:
+            settled = self._servers.get(server_url(validate_url(url)))
+        except ConfigError:
+            settled = None
+        return settled.problem if settled else "the API's base URL is not known yet"
+
+    def uses_browser(self, scheme: AuthScheme) -> bool:
+        """Whether ``login`` signs in to ``scheme`` in a browser window."""
+        provider = self._browser_auth()
+        fields = field_specs(self.configured.get(scheme.name))
+        return not fields and provider is not None and provider.uses_browser(scheme)
 
     @property
     def profile(self) -> str:
@@ -1062,4 +1090,4 @@ def _placeholder(url: str) -> bool:
     return bool(PLACEHOLDER_HOST.search(urlsplit(url).netloc)) if url else False
 
 
-__all__ = ["ACTIONS", "AuthCommands", "add_auth_commands", "contract_site"]
+__all__ = ["ACTIONS", "AuthCommands", "Settled", "add_auth_commands", "contract_site"]

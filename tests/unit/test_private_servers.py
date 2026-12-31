@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 from collections.abc import Callable, Generator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +14,12 @@ import pytest
 
 from codapact.core.errors import ConfigError, PrivateAddressError, TransportError
 from codapact.core.net import HttpRequest, HttpResponse, SafeHttpClient, is_public_literal
-from codapact.model.api import Api
+from codapact.model.api import Api, AuthKind
 from codapact.runtime import Retry, RuntimeClient
+from codapact.runtime.cli_tools import Check, Doctor
 from codapact.runtime.trust import PrivateServers, parse_server
 from tests.support import json_response, openapi, serve
-from tests.unit.test_certificates import Cli, me_api
+from tests.unit.test_certificates import Cli, Site, me_api
 
 NAS = "https://nas.lan:8443"
 Resolver = Callable[..., None]
@@ -41,8 +44,21 @@ def names(monkeypatch: pytest.MonkeyPatch) -> Resolver:
     return resolve
 
 
+class Reached(Exception):
+    """The policy let the connection through."""
+
+
 def permit(url: str, private: PrivateServers | None, **options: Any) -> None:
-    SafeHttpClient(private=private, trust_env=False, **options).permit(url)
+    """Apply the private-network policy to ``url`` without a connection."""
+
+    def connect(*_: object) -> None:
+        raise Reached
+
+    client = SafeHttpClient(private=private, trust_env=False, **options)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("codapact.core.net._connect", connect)
+        with contextlib.suppress(Reached):
+            client.reach(url)
 
 
 def allowing(*servers: str) -> PrivateServers:
@@ -134,7 +150,7 @@ def test_a_declined_server_is_asked_about_once_per_run(names: Resolver) -> None:
 
 
 def test_through_a_proxy_only_literal_addresses_are_known(names: Resolver) -> None:
-    names()
+    names(proxy="203.0.113.9")
     proxy = {"proxy": "http://proxy.lan:3128"}
     nobody = PrivateServers(None)
     permit(NAS, nobody, **proxy)  # the proxy resolves it
@@ -332,6 +348,116 @@ def test_signing_in_without_an_answer_says_what_is_left(url: str, tmp_path: Path
     assert saved(cli) == set()
     code, out, _ = cli(*LOGIN, piped="token", env={"ACME_ALLOW_PRIVATE": "1"})
     assert code == 0 and "note" not in json.loads(out)
+
+
+def test_signing_in_settles_everything_the_next_command_needs(tmp_path: Path) -> None:
+    site = Site()
+    with serve(site.answer, site.context) as url:
+        site.url = url
+        for switch in ((), ("--insecure",), ("--allow-private", "--insecure")):
+            cli = acme(token_api(url), tmp_path / str(len(switch)))
+            code, out, _ = cli(*LOGIN, *switch, answers="y\ny\ntoken\n")
+            result = json.loads(out)
+            assert code == 0 and "note" not in result
+            assert (
+                result["verified"] is True and result["check"] == "accepted by GET /me as name me"
+            )
+            assert "Connect to this server?" in cli.prompts
+            assert "Trust this certificate?" in cli.prompts
+            assert cli("me")[0] == 0  # as an agent runs it
+        site.renew()
+        code, out, _ = cli(*LOGIN, answers="\nreplace\ntoken\n")
+        assert code == 0 and json.loads(out)["verified"] is True and cli("me")[0] == 0
+
+
+def test_signing_in_without_a_terminal_names_every_step_left(tmp_path: Path) -> None:
+    site = Site()
+    with serve(site.answer, site.context) as url:
+        cli = acme(token_api(url), tmp_path)
+        code, out, _ = cli(*LOGIN, piped="token")
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is False and "trust allow-private" in result["note"]
+        code, out, _ = cli(*LOGIN, "--allow-private", piped="token")
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is False and "is not trusted" in result["check"]
+        assert "trust allow-private" in result["note"] and "trust add" in result["note"]
+        code, out, _ = cli(*LOGIN, "--allow-private", "--insecure", piped="token")
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is True and "trust add" in result["note"]
+        assert saved(cli) == set() and not cli.known.exists()
+
+
+def test_signing_in_with_a_wrong_token_fails(tmp_path: Path) -> None:
+    def refuse(request: HttpRequest) -> HttpResponse:
+        good = request.headers.get("Authorization") == "Bearer good"
+        return json_response(200 if good else 401, {"name": "me"})
+
+    with serve(refuse) as url:
+        cli = acme(token_api(url), tmp_path)
+        allowed = {"ACME_ALLOW_PRIVATE": "1"}
+        code, out, err = cli(*LOGIN, piped="wrong", env=allowed)
+        assert (code, out) == (3, "")
+        assert "the login is saved, but it does not work: rejected by GET /me (HTTP 401)" in err
+        assert "acme auth login --profile default" in err
+        code, _, err = cli(*LOGIN, "--error-format", "json", piped="wrong", env=allowed)
+        assert code == 3 and json.loads(err)["error"]["type"] == "auth"
+        # A working variable must not hide that the login was never tried.
+        code, out, _ = cli(*LOGIN, piped="wrong", env=allowed | {"ACME_KEY": "good"})
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is False
+        assert "environment (ACME_KEY) instead of this login" in result["check"]
+        code, out, _ = cli(*LOGIN, "--dry-run", piped="good", env=allowed)
+        assert code == 0 and "sends no credentials" in json.loads(out)["check"]
+        code, out, _ = cli(*LOGIN, piped="good", env=allowed)
+        assert code == 0 and json.loads(out)["verified"] is True
+
+
+def test_signing_in_while_the_server_is_down_is_saved(tmp_path: Path) -> None:
+    cli = acme(token_api("http://127.0.0.1:1"), tmp_path)
+    code, out, _ = cli(*LOGIN, piped="token", env={"ACME_ALLOW_PRIVATE": "1"})
+    result = json.loads(out)
+    assert code == 0 and result["verified"] is False and "note" not in result
+    assert "not checked: HTTP request failed" in result["check"]
+
+
+def test_signing_in_says_why_a_login_was_not_checked(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = {"ACME_ALLOW_PRIVATE": "1"}
+
+    def check(cli: Cli, *argv: str, **env: str) -> str:
+        code, out, _ = cli(*argv, piped="token", env=allowed | env)
+        result = json.loads(out)
+        assert code == 0 and result["verified"] is False
+        return str(result["check"])
+
+    cli = acme(token_api(url), tmp_path)
+    memory = check(cli, *LOGIN, ACME_CREDENTIAL_STORE="memory")
+    assert memory == "not checked: no later command finds this login"
+    broken = check(cli, *LOGIN, ACME_KEY_COMMAND="false")
+    assert broken.startswith("not checked: error: ")
+    cli = acme(basic_api(url), tmp_path / "basic")
+    asked = check(cli, "auth", "login", "--username", "me", "--no-save-secret")
+    assert asked == "not checked: the password is asked when a command needs it"
+    code, out, _ = cli(
+        *("auth", "login", "--username", "me", "--no-save-secret"), answers="\n", env=allowed
+    )
+    assert code == 0 and "the password is asked" in json.loads(out)["check"]
+    monkeypatch.setattr("codapact.runtime.cli_auth.AuthCommands.uses_browser", lambda *_: True)
+    code, out, _ = cli("auth", "login", "--username", "me", "--with-token", piped="pw", env=allowed)
+    assert code == 0 and "verified" not in json.loads(out)  # the sign-in page accepted it
+    doctor = Doctor("acme", "1", "ACME", {}, lambda: cli.api, lambda: ({}, {}), lambda: ROW)
+    assert doctor.check_login(cli.api, "key", "", "default", None).status == "skip"
+
+
+ROW = Check("config", "ok", "")
+
+
+def basic_api(url: str) -> Api:
+    """``GET /me`` with a username and password."""
+    api = token_api(url)
+    (scheme,) = api.auth_schemes
+    return replace(api, auth_schemes=(replace(scheme, kind=AuthKind.BASIC),))
 
 
 def test_signing_in_goes_by_what_later_commands_find(url: str, tmp_path: Path) -> None:

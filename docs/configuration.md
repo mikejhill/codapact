@@ -484,7 +484,8 @@ Exit codes: `0` success, `1` API error or contract break, `2` usage or validatio
 ### Servers at a private address
 
 A generated CLI refuses private addresses (such as `192.168.1.5` or `localhost`) and plain
-HTTP until a person allows them. On a terminal it asks once per server, at `auth login` or
+HTTP until a person allows them. On a terminal it asks once per server, at
+[`auth login`](#what-auth-login-checks) or
 at the first command that meets the server. The default answer is No. After a yes, that
 program reaches that server, and no other, without asking again, and so do scripts and agents.
 
@@ -512,8 +513,9 @@ the list; pass `Client(allow_private=True)`.
 ### Servers with a self-signed certificate
 
 When the operating system does not trust a server's certificate, a command on a terminal
-shows the certificate's SHA-256 fingerprint and asks whether to trust it. The default answer
-is No. After a yes, that program trusts exactly that certificate for that server (host and
+shows the certificate's SHA-256 fingerprint and asks whether to trust it. `auth login`
+[asks too](#what-auth-login-checks), so the next command, often an agent's, does not have to.
+The default answer is No. After a yes, that program trusts exactly that certificate for that server (host and
 port) and does not ask again. Each server is accepted separately, sign-in and token servers
 included. Nothing is sent to a server before its certificate passes.
 
@@ -525,14 +527,15 @@ openssl x509 -in cert.pem -noout -fingerprint -sha256
 
 | Situation | What happens |
 | --- | --- |
-| No terminal, `--error-format json`, or read-only mode | Exit `4`; the error shows the fingerprint and the command that accepts it. `--yes` does not accept a certificate |
-| The certificate differs from the accepted one | Exit `4` with both fingerprints; accept the new one with `trust add` |
+| No terminal, `--error-format json`, or read-only mode | Exit `4`; the error shows the fingerprint and the command with which a person accepts it. `--yes` does not accept a certificate |
+| The certificate differs from the accepted one | On a terminal, a warning shows both fingerprints; typing `replace` trusts the new one, and `y` does not. Otherwise exit `4`, as above |
 | The server gets a certificate the system trusts | It works without a question; normal validation always comes first |
 
 | Command | Effect |
 | --- | --- |
 | `trust list` | Accepted servers, fingerprints and dates, and the servers allowed at a [private address](#servers-at-a-private-address) |
-| `trust add HOST[:PORT] FINGERPRINT` | Accept a certificate without a question, for scripts; replaces the one accepted before. The port defaults to 443 |
+| `trust add HOST[:PORT]` | Connect, show the certificate, and ask the same question; needs a terminal. The port defaults to 443 |
+| `trust add HOST[:PORT] FINGERPRINT` | Accept a certificate without a question, for scripts; replaces the one accepted before |
 | `trust remove HOST[:PORT]` | Forget a server: its certificate and its private-address permission |
 
 Accepted certificates are in `$XDG_CONFIG_HOME/<program>/known_servers.json`, never in the
@@ -896,6 +899,28 @@ With stdin and stderr both terminals, `auth login` asks for what the command lin
 
 Saved values are the defaults next time (`[shown in brackets]`; press Enter to keep). Without
 a terminal, `auth login` behaves as before: `--scheme` is required when there are several.
+
+#### What `auth login` checks
+
+A login that saved but does not work would surface only at the next command, so `auth login`
+settles it. It works the same for every scheme, with or without a terminal:
+
+1. Before asking for the credential, it connects to the API's server and sends nothing. On a
+   terminal it asks about a [private address](#servers-at-a-private-address) and an
+   [untrusted or changed certificate](#servers-with-a-self-signed-certificate). It asks even
+   with `--allow-private` or `--insecure`, which cover this one command.
+2. After saving, it makes the read-only call that `doctor` makes (`cli.auth.<scheme>.check`),
+   with this login alone.
+
+| Outcome | Exit | Output |
+| --- | --- | --- |
+| The server accepts the login | `0` | `verified: true`; `check` names the call and the account |
+| The server refuses it | `3` | An error that says how to sign in again. The login stays saved, as before |
+| It could not be checked | `0` | `verified: false`; `check` says why: the server is down or not accepted, an environment variable overrides the login, the password is not saved, no operation fits |
+| Nobody accepted the server | `0` | Also a `note` with the command for a person to run |
+
+A browser sign-in is not called again, because the site's own page has just accepted it: its
+result has no `verified`.
 
 #### Prompt labels
 
