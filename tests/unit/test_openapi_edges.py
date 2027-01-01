@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import pytest
 
 from codapact.model import types as t
 from codapact.model.api import HttpBinding, ParamLocation
+from codapact.model.rewrite import returns_bytes
 from tests.unit.test_sources import get, openapi, spec
 
 
@@ -191,6 +193,30 @@ def test_any_other_media_type_is_a_file(media: str) -> None:
     assert binding is not None
     assert [(r.status, r.media_type) for r in binding.responses] == [("200", media), ("404", None)]
     assert operation.errors[0].type is None
+
+
+@pytest.mark.parametrize(
+    ("media", "scalar"),
+    [
+        ("application/json ; charset=utf-8", t.ScalarKind.STRING),
+        ("Text/Plain", t.ScalarKind.STRING),
+        ("Application/Octet-Stream", t.ScalarKind.BYTES),
+    ],
+)
+def test_media_types_ignore_case_and_spaces(media: str, scalar: t.ScalarKind) -> None:
+    content = {"content": {media: {"schema": {"type": "string"}}}}
+    api, _ = ok(spec(get(responses={"200": content})))
+    result = api.operations[0].result
+    assert isinstance(result, t.Primitive) and result.scalar is scalar
+
+
+def test_a_binary_string_inside_json_is_not_a_file() -> None:
+    binary = {"schema": {"type": "string", "format": "binary"}}
+    for media, file in (("application/json", False), ("image/png", True)):
+        api, _ = ok(spec(get(responses={"200": {"content": {media: binary}}})))
+        assert returns_bytes(api, api.operations[0]) is file
+        custom = dataclasses.replace(api.operations[0], bindings=())
+        assert returns_bytes(api, custom)
 
 
 def test_declared_json_and_text_win_over_a_file() -> None:

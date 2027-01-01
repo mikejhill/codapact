@@ -323,7 +323,7 @@ export class Runtime {
   ): Promise<unknown> {
     let path = op.path;
     const query = new URLSearchParams();
-    const headers: Record<string, string> = { Accept: "application/json", ...this.options.headers, ...auth.headers };
+    const headers: Record<string, string> = { Accept: "application/json, text/plain;q=0.9, */*;q=0.8", ...this.options.headers, ...auth.headers };
     const cookies = [...auth.cookies];
     let body: string | undefined;
     for (const [param, location, wire, explode] of op.params) {

@@ -543,13 +543,15 @@ class _Translator:
     def pick_content(self, content: Any, where: str) -> tuple[str | None, Any]:
         if not isinstance(content, dict) or not content:
             return None, None
+        # Compared without parameters, spaces, or case, as the runtimes do.
+        plain = {media: str(media).split(";")[0].strip().lower() for media in content}
         for media, entry in content.items():
-            if JSON_MEDIA.match(media):
+            if JSON_MEDIA.match(plain[media]):
                 return media, (entry or {}).get("schema", {})
         for media in content:
-            if media.startswith("text/"):
+            if plain[media].startswith("text/"):
                 return media, {"type": "string"}
-            if media == "application/octet-stream":
+            if plain[media] == "application/octet-stream":
                 return media, {"type": "string", "format": "binary"}
         if "*/*" in content:
             # Any media type: a schema with structure is JSON, anything else raw bytes.

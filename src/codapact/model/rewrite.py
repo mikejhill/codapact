@@ -35,7 +35,19 @@ def returns_bytes(api: Api, operation: Operation | None) -> bool:
     if operation is None or operation.result is None:
         return False
     found = unwrap(api, operation.result)
-    return isinstance(found, Primitive) and found.scalar is ScalarKind.BYTES
+    if not (isinstance(found, Primitive) and found.scalar is ScalarKind.BYTES):
+        return False
+    binding = operation.binding(HttpBinding)
+    if binding is None:
+        return True
+    # Inside JSON or text, a "binary" string is still a string.
+    return any(
+        response.outcome == "result"
+        and response.media_type is not None
+        and not is_json_media(response.media_type)
+        and not response.media_type.lower().startswith("text/")
+        for response in binding.responses
+    )
 
 
 def unwrap(api: Api, expr: TypeExpr) -> TypeExpr:

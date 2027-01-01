@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from codapact.core.net import HttpResponse
+from codapact.core.net import HttpRequest, HttpResponse
 from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.defaults import default_registry
 from codapact.pipeline.pipeline import Pipeline
@@ -245,7 +245,12 @@ def test_typescript_returns_a_file_byte_for_byte(tmp_path: Path) -> None:
         typecheck_typescript(source.parents[1])
     assert "Promise<Uint8Array>" in source.with_name("client.ts").read_text(encoding="utf-8")
     body = b"\x89PNG\x00\xff"
-    with serve(lambda _: HttpResponse(200, {"Content-Type": "image/png"}, body)) as url:
+
+    def answer(request: HttpRequest) -> HttpResponse:
+        accepted = "*/*" in request.headers["Accept"]  # a strict server answers 406
+        return HttpResponse(200 if accepted else 406, {"Content-Type": "image/png"}, body)
+
+    with serve(answer) as url:
         result = run_node("files_smoke.ts", source, url)
     assert result["photo"] == list(body) and isinstance(result["note"], str)
 
