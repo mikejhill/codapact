@@ -88,6 +88,7 @@ from codapact.runtime.oauth import TokenStore, default_store
 from codapact.runtime.picking import STEP, Picker, PickError, drop_keys, picker
 from codapact.runtime.picking import parse as parse_picks
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
+from codapact.runtime.terminal import wrap
 from codapact.runtime.trust import KnownServers, PrivateServers, parse_origin, parse_server
 
 EXIT_OK = 0
@@ -1423,13 +1424,8 @@ class CliRuntime:
         lines: Sequence[str], question: str, accepting: frozenset[str] = frozenset({"y", "yes"})
     ) -> bool:
         """Show ``lines`` and ask ``question`` on the terminal; only ``accepting`` counts."""
-        text = "\n".join(
-            textwrap.fill(line, width=100, break_long_words=False, break_on_hyphens=False)
-            if not line.startswith(" ")
-            else line
-            for line in lines
-        )
-        sys.stderr.write(f"{text}\n{question} ")
+        text = wrap("\n".join([*lines, question]), sys.stderr)
+        sys.stderr.write(f"{text} ")
         sys.stderr.flush()
         # End of input is No.
         return sys.stdin.readline().strip().lower() in accepting

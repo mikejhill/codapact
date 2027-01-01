@@ -52,6 +52,12 @@ BROWSER = {
 REQUEST = HttpRequest("GET", "https://site.test/x", {})
 
 
+@pytest.fixture(autouse=True)
+def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every message on one line; tests/unit/test_terminal.py covers wrapping."""
+    monkeypatch.setenv("COLUMNS", "300")
+
+
 def http() -> FakeTransport:
     return FakeTransport(lambda r: json_response(200, {}))
 
@@ -608,7 +614,7 @@ def test_changing_site_needs_consent_to_drop_saved_logins() -> None:
         refused.run(login())
     assert labels[2] == (
         "Profile default signs in to https://a.test; its saved logins (token) would be sent "
-        "to https://b.test. Forget them and switch? [y/N]: "
+        "to https://b.test.\nForget them and switch? [y/N]: "
     )
     with pytest.raises(AuthError, match="auth login --new"):
         wizard([], index=index, inner=inner, interactive=False)[0].run(

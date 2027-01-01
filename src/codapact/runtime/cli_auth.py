@@ -41,7 +41,6 @@ import getpass
 import re
 import shutil
 import sys
-import textwrap
 import time
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, field, replace
@@ -81,6 +80,7 @@ from codapact.runtime.profiles import (
     same_site,
     username_key,
 )
+from codapact.runtime.terminal import wrap
 
 ACTIONS = ("login", "logout", "status", "token", "renew", "profiles", "use")
 PLACEHOLDER_HOST = re.compile(r"\{|(^|[.-])your[-_.]")
@@ -398,7 +398,7 @@ class AuthCommands:
         where = self._saved_sites(signed_in, site) or previous or "an unknown site"
         question = (
             f"Profile {self.profile_name} signs in to {where}; its saved logins "
-            f"({', '.join(signed_in)}) would be sent to {url or 'a new site'}. "
+            f"({', '.join(signed_in)}) would be sent to {url or 'a new site'}.\n"
             "Forget them and switch?"
         )
         if self.interactive and self._confirm(question, False):
@@ -459,7 +459,6 @@ class AuthCommands:
         default = names.index(saved["scheme"]) + 1 if saved.get("scheme") in names else 1
         err = self.err or sys.stderr
         print("Sign-in methods:", file=err)
-        width = max(40, shutil.get_terminal_size((100, 24)).columns - 1)
         for number, scheme in enumerate(schemes, start=1):
             docs = " ".join(str((self.configured.get(scheme.name) or {}).get("docs", "")).split())
             lead = f"  {number}. {scheme.name}"
@@ -467,14 +466,7 @@ class AuthCommands:
                 print(lead, file=err)
                 continue
             print(
-                textwrap.fill(
-                    docs,
-                    width=width,
-                    initial_indent=lead + ": ",
-                    subsequent_indent=" " * (len(f"  {number}. ") + 2),
-                    break_on_hyphens=False,
-                    break_long_words=False,
-                ),
+                wrap(f"{lead}: {docs}", err, hanging=" " * (len(f"  {number}. ") + 2)),
                 file=err,
             )
         answer = self.prompt(f"Choose 1-{len(schemes)} [{default}]: ").strip()
@@ -486,7 +478,8 @@ class AuthCommands:
 
     def _confirm(self, question: str, default: bool) -> bool:
         """Ask a yes/no question; an empty answer takes ``default``."""
-        answer = self.prompt(f"{question} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+        text = wrap(f"{question} [{'Y/n' if default else 'y/N'}]:", self.err or sys.stderr)
+        answer = self.prompt(f"{text} ").strip().lower()
         if not answer:
             return default
         if answer in {"y", "yes"}:
@@ -765,13 +758,13 @@ class AuthCommands:
 
             if self.err is not None:
                 typed = " and password" if password else ""
-                print(
+                text = (
                     f"Sign in to {browser.login.domain} in the browser window that opens. "
                     + (f"It types the username{typed} for you; " if username else "")
                     + "you finish anything else, such as a 2FA code. "
-                    "It closes by itself once you are signed in.",
-                    file=self.err,
+                    "It closes by itself once you are signed in."
                 )
+                print(wrap(text, self.err), file=self.err)
             # another account: a clean browser profile, so the old account's cookies are not
             # taken for the new one's session (the old profile comes back if this fails)
             with self._fresh_browser(scheme, bool(previous) and username != previous):
