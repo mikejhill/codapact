@@ -180,6 +180,17 @@ GLOBALS = {
         None,
         "_StoreAction",
     ),
+    ("--save",): (
+        "codapact_save_file",
+        "write the result to this new file instead of printing it; the way to "
+        "download a file (an existing file is never replaced)",
+        "FILE",
+        None,
+        SUPPRESS,
+        None,
+        None,
+        "_StoreAction",
+    ),
 }
 
 
@@ -400,7 +411,7 @@ GLOBAL_HELP = (
     "  -o/--output {json,jsonl,yaml,table,raw}, --extract PATH, --pick KEYS,\n"
     "  --dry-run, -v/--verbose, --error-format {text,json}, --base-url URL,\n"
     "  --timeout SECONDS, --profile NAME, --config FILE, --allow-private,\n"
-    "  --insecure, --response-validation {strict,warn,off}"
+    "  --insecure, --response-validation {strict,warn,off}, --save FILE"
 )
 
 

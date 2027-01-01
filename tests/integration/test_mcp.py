@@ -32,6 +32,7 @@ from codapact.pipeline.pipeline import Pipeline
 from codapact.runtime import mcp_server, mcp_tools
 from codapact.runtime.errors import ApiError, GraphQLResponseError, UntrustedCertificateError
 from codapact.runtime.mcp_server import Catalog
+from codapact.runtime.protocols.http import decode_text
 from tests.integration.test_cli_conformance import EXAMPLES, Example, sample
 from tests.support import Petstore, generate_contract, import_generated, json_response, serve
 
@@ -328,6 +329,7 @@ def test_a_bug_or_a_file_result_does_not_end_the_server(
     server = catalog(petstore[1], err=err)
     tool = server.tools["pets_get"]
     results: list[Any] = [RuntimeError("secret detail"), b"text", b"\xff\x00", "plain"]
+    results.append(decode_text(b"caf\xe9", "text/csv"))
 
     def handler(_client: Any, _args: Any) -> Any:
         result = results.pop(0)
@@ -340,8 +342,13 @@ def test_a_bug_or_a_file_result_does_not_end_the_server(
     assert failed.failed and "RuntimeError" in failed.text and "secret" not in failed.text
     assert "secret detail" in err.getvalue()
     assert server.call("pets_get", {"pet_id": 1}).text == "text"
-    assert "uvx petstore pets get" in server.call("pets_get", {"pet_id": 1}).text
+    assert "uvx petstore --save FILE pets get" in server.call("pets_get", {"pet_id": 1}).text
     assert server.call("pets_get", {"pet_id": 1}).text == "plain"
+    assert "a file of 4 bytes" in server.call("pets_get", {"pet_id": 1}).text
+    monkeypatch.setattr(type(server.session.runtime), "saves_files", lambda _: False)
+    results.append(bytearray(b"\xff\x00"))
+    shown = server.call("pets_get", {"pet_id": 1}).text
+    assert shown.endswith("uvx petstore -o raw pets get ... > FILE")
 
 
 def test_failures_say_what_a_person_can_do(
@@ -817,7 +824,7 @@ def test_config_keeps_the_safety_options(petstore: tuple[Path, Any]) -> None:
     words = json.loads(out)["mcpServers"]["petstore"]["args"]
     given = ["--dry-run", "--timeout", "5.0", "--read-only"]
     assert words[-8:] == [*given, "mcp", "serve", "--tools", "auto"]
-    for flags in (("--pick", "id"), ("--extract", "items"), ("-o", "table")):
+    for flags in (("--pick", "id"), ("--extract", "items"), ("-o", "table"), ("--save", "x")):
         assert "does not apply to mcp" in run_cli(cli, "mcp", "serve", *flags)[2]
 
 

@@ -31,6 +31,7 @@ from codapact.model.api import (
     HttpBinding,
     Operation,
 )
+from codapact.model.rewrite import returns_bytes
 from codapact.model.types import (
     Enum,
     ListOf,
@@ -156,7 +157,8 @@ def render_suite(
                 if operation.auth.anonymous_allowed
                 else [list(alternative) for alternative in operation.auth.alternatives]
             )
-            smoke.append({"name": label, "run": words, "auth": needs})
+            returns = {"file": True} if returns_bytes(api, operation) else {}
+            smoke.append({"name": label, "run": words, "auth": needs, **returns})
     suite = {
         "suite_version": SUITE_VERSION,
         "program": tree.program.kebab,

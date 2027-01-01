@@ -105,8 +105,11 @@ class HttpAdapter:
         if "json" in media:
             return self._exchange.decode(parse_json(response, operation.name), expr, path)
         if media.startswith("text/"):
-            text = response.body.decode("utf-8", errors="replace")
-            sent = (response.header("content-type") or "").split(";")[0].strip().lower()
+            header = response.header("content-type") or ""
+            text = decode_text(response.body, header)
+            if isinstance(text, WireText) and text.lossy:
+                return text
+            sent = header.split(";")[0].strip().lower()
             if sent == "application/json" or sent.endswith("+json"):
                 # A string the server sent as JSON ("ready"): the value, not its quotes.
                 try:
@@ -116,6 +119,41 @@ class HttpAdapter:
                 return value if isinstance(value, str) else text
             return text
         return response.body
+
+
+class WireText(str):
+    """Text whose bytes were not UTF-8: a plain ``str`` that still has what the server sent."""
+
+    raw: bytes
+    lossy: bool
+    """Whether characters were replaced because no encoding fits."""
+
+    __slots__ = ("lossy", "raw")
+
+
+def decode_text(body: bytes, content_type: str) -> str:
+    """Decode a text body: UTF-8, else the ``charset`` it was sent with.
+
+    UTF-8 comes first because servers often name a wrong charset. UTF-16 and UTF-32 are
+    believed: their bytes can pass for UTF-8. Anything but UTF-8 comes back as ``WireText``.
+    """
+    found = re.search(r"""(?i);\s*charset\s*=\s*["']?([\w.:-]+)""", content_type)
+    charset = found.group(1).lower() if found else ""
+    wide = charset.replace("_", "-").startswith(("utf-16", "utf-32"))
+    for encoding in (charset, "utf-8") if wide else ("utf-8", charset):
+        try:
+            text = body.decode(encoding) if encoding else None
+        except (LookupError, UnicodeError):
+            continue
+        if text is not None:
+            return text if encoding == "utf-8" else _wire_text(text, body, lossy=False)
+    return _wire_text(body.decode("utf-8", errors="replace"), body, lossy=True)
+
+
+def _wire_text(text: str, raw: bytes, *, lossy: bool) -> WireText:
+    found = WireText(text)
+    found.raw, found.lossy = raw, lossy
+    return found
 
 
 def _match(responses: tuple[BoundResponse, ...], status: int) -> BoundResponse | None:

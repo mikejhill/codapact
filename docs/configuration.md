@@ -374,8 +374,32 @@ result is the item list, so `[].name`; a path that matches nothing fails with ex
 `table` renders a list of objects, unwrapping single-list envelopes such as `{"data": {"items": [...]}}`.
 JSON is indented on a terminal and compact (no whitespace) when stdout is a pipe or file,
 where an agent or script reads it; `<PREFIX>_JSON_STYLE=pretty` or `compact` fixes one style.
+`raw` prints text and bytes as they are.
 `jsonl` prints one JSON value per line, unwrapping the same envelopes as `table`, and streams
 `--all` results page by page. Output to a pipe or file is UTF-8 on every platform.
+
+#### Saving files
+
+`--save FILE` writes the result to a new file and prints `{"saved": PATH, "bytes": N}`:
+
+```sh
+codapact-acme attachments get 42 --save photo.png
+```
+
+- Bytes and text are saved as they are; any other result is saved in the `--output` format,
+  after `--extract` and `--pick`.
+- An existing file is never replaced, and a missing folder is not created. Both are errors
+  before the request is sent.
+- Built-in commands (`describe`, `auth`, ...) refuse it.
+- It works in read-only mode, which protects the API's data, not local files.
+- Use it instead of `-o raw > FILE`: Windows PowerShell 5.1 re-encodes redirected output.
+
+Without `--save` or `-o raw`, a result that is not valid UTF-8 text is an error (exit `2`),
+because printing it would ruin it. Text in the charset its `Content-Type` names is printed
+as UTF-8 and saved as it was sent. `describe` marks commands that return bytes
+`"returns_file": true`, and their `--help` names `--save`.
+
+An extension in `cli.extensions` that defines its own `--save` replaces this one.
 
 ### Program name
 
@@ -629,7 +653,8 @@ refuse when `args.builtin == "mcp"`.
 
 **Results** are compact JSON, without the `cli.slim` keys unless `pick` names them
 (`<PREFIX>_SLIM=0`, or `slim: false` in the settings file, keeps them). One longer than `--max-result-chars` (60,000) is cut, with a
-note that says so, and paging stops there. Failures come back as tool errors that name the tool's arguments; a
+note that says so, and paging stops there. A file that is not text is not shown; the result
+names the command that saves it. Failures come back as tool errors that name the tool's arguments; a
 missing login says which command a person runs. Responses that break the contract are logged
 on stderr. What a failing credential command printed goes to stderr only, and
 credential-looking values in an API's error body are masked.

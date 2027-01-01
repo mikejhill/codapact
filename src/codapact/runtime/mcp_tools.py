@@ -25,6 +25,7 @@ from codapact.model.api import Api
 from codapact.model.types import Nullable
 from codapact.runtime import cli_tools
 from codapact.runtime.arguments import NULL
+from codapact.runtime.saving import SAVE_DEST
 
 ACCESS = ("read", "write", "all")
 """What a server may do: only read, also create and change, or also delete."""
@@ -401,6 +402,8 @@ def refuse_output_options(args: argparse.Namespace) -> None:
     for name in ("output", "extract", "pick"):
         if getattr(args, name, None) is not None:
             raise CodapactError(f"--{name} does not apply to mcp; a tool call takes pick instead")
+    if getattr(args, SAVE_DEST, None) is not None:
+        raise CodapactError("--save does not apply to mcp; a tool call returns its result")
 
 
 def passed_on(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[str]:
