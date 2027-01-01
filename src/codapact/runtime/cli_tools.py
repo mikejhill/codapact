@@ -386,9 +386,11 @@ def describe_command(
         entry["requires_one_of"] = [list(group) for group in meta["requires_one_of"]]
     operation = meta.get("operation")
     if pick and api is not None and operation:
-        keys = pick_keys(api, str(operation), items=entry["paginated"])
+        keys = pick_keys(api, str(operation))
         if keys:
-            entry["pick_keys"] = keys
+            entry["pick_keys"] = keys[:MAX_PICK_KEYS]
+        if len(keys) > MAX_PICK_KEYS:
+            entry["pick_keys_left_out"] = len(keys) - MAX_PICK_KEYS
     if schema and api is not None and operation:
         sources = {
             flag: source for source, flag in (leaf.parser.get_default("flags") or {}).items()
@@ -453,24 +455,41 @@ def brief_groups(parser: argparse.ArgumentParser, found: Sequence[Leaf]) -> list
 def command_paths(
     parser: argparse.ArgumentParser, shown: Sequence[Leaf], words: Sequence[str]
 ) -> list[tuple[str, ...]]:
-    """Split ``words`` into the commands and groups they name, each the longest that exists.
+    """Split ``words`` into the commands and groups they name, each as long as possible.
 
-    ``tasks add projects list`` names two commands, so one call describes both; quoting
-    each (``"tasks add" "projects list"``) means the same.
+    ``tasks add projects list`` names two commands, so one call describes both. A word
+    with spaces (``"tasks add"``) is a path of its own, which settles any doubt.
     """
     known = {leaf.words[:size] for leaf in shown for size in range(1, len(leaf.words) + 1)}
     known |= {leaf.words for leaf in leaves(parser, hidden=True)}
-    rest = tuple(part for word in words for part in word.split())
-    paths: list[tuple[str, ...]] = []
-    while rest:
-        size = next((n for n in range(len(rest), 0, -1) if rest[:n] in known), 0)
-        if not size:
-            # The word may belong to the group before it (``tasks lst``), so name both.
-            before = paths[-1] if paths else ()
-            raise CodapactError(f"no command matches {' '.join((*before, *rest))!r}")
-        paths.append(rest[:size])
-        rest = rest[size:]
-    return list(dict.fromkeys(paths))
+    longest = max(map(len, known), default=0)
+    dead: set[int] = set()
+    furthest: tuple[int, tuple[str, ...]] = (0, ())
+
+    def split(at: int, before: tuple[str, ...]) -> list[tuple[str, ...]] | None:
+        nonlocal furthest
+        if at == len(words):
+            return []
+        furthest = max(furthest, (at, before))
+        if at in dead:
+            return None
+        for size in range(min(longest, len(words) - at), 0, -1):
+            part = words[at : at + size]
+            if size > 1 and any(" " in word for word in part):
+                continue
+            path = tuple(" ".join(part).split())
+            rest = split(at + size, path) if path in known else None
+            if rest is not None:
+                return [path, *rest]
+        dead.add(at)
+        return None
+
+    found = split(0, ())
+    if found is None:
+        # The word may belong to the group before it (``tasks lst``), so name both.
+        at, before = furthest
+        raise CodapactError(f"no command matches {' '.join((*before, *words[at:]))!r}")
+    return list(dict.fromkeys(found))
 
 
 def describe(
@@ -533,29 +552,45 @@ MAX_PICK_KEYS = 30
 _ENVELOPE_KEYS = frozenset({"data", "items", "results", "values"})
 
 
-def pick_keys(api: Api, operation: str, *, items: bool = False) -> list[str]:
-    """Return the keys of the record a caller asked for, which ``--pick`` takes by name.
+def pick_keys(api: Api, operation: str) -> list[str]:
+    """Return the keys of the record a caller asked for, as ``--pick`` takes them.
 
-    Envelopes (``{"data": {"accounts": [...], "server_knowledge": 1}}``) are opened while
-    they hold one record or list of records and little else, or hold it as ``data`` or
-    the like. Keys an envelope also has are
-    left out, because ``--pick`` would take the envelope's. Long lists end in ``...``.
+    Goes through envelopes as ``picking.levels`` goes through a response. Keys an envelope
+    also has are left out, because ``--pick`` would take the envelope's. Where ``--pick``
+    stays at an envelope (``{"status": ..., "data": {...}}``), the keys inside are paths.
     """
-    shape = Shape.of_result(api, operation, items=items)
+    shape = Shape.of_result(api, operation)
     outer: set[str] = set()
-    for _ in range(3):
+    wrappers = 0
+    while not shape.lists:
         names = shape.names()
-        inner = [name for name in names if shape.key(name).holds_records()]
-        if shape.lists or "id" in names or len(inner) != 1:
+        only = len(names) == 1
+        if "id" in names or wrappers > 3 or (wrappers > 1 and not only):
             break
-        if len(names) > 3 and inner[0] not in _ENVELOPE_KEYS:
+        lists = [name for name in names if shape.key(name).lists]
+        objects = [name for name in names if shape.key(name).holds_object()]
+        if len(lists) == 1:
+            key = lists[0]
+        elif not lists and len(objects) == 1 and (only or wrappers):
+            key = objects[0]
+        else:
+            break
+        inner = shape.key(key)
+        if not inner.holds_records():
             break
         outer.update(names)
-        shape = shape.key(inner[0])
-    if shape.lists:
-        shape = shape.item()
+        shape, wrappers = inner, wrappers + 1 if only else 4
+    shape = shape.item() if shape.lists else shape
     names = [name for name in shape.names() if name not in outer]
-    return [*names[:MAX_PICK_KEYS], "..."] if len(names) > MAX_PICK_KEYS else names
+    held = [name for name in names if shape.key(name).holds_records()]
+    inside = [name for name in held if name in _ENVELOPE_KEYS] or held
+    if "id" in names or len(inside) != 1 or (len(names) > 3 and inside[0] not in _ENVELOPE_KEYS):
+        return names
+    (key,) = inside
+    step = f"{key}[]" if shape.key(key).lists else key
+    inner = shape.key(key)
+    inner = inner.item() if inner.lists else inner
+    return [f"{step}.{name}" for name in inner.names()] + [name for name in names if name != key]
 
 
 # ---------------------------------------------------------------- output schema

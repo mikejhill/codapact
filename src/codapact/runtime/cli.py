@@ -350,6 +350,8 @@ class CliParser(argparse.ArgumentParser):
             for found in super()._get_option_tuples(option_string)
             if not (isinstance(found[0], argparse._StoreConstAction) and found[0].const is NULL)
         ]
+        if option_string.split("=", 1)[0] == "--query":
+            return []  # the old name of --extract must not pass for --query-NAME
         guarded = [m for m in matches if set(GUARDED_SWITCHES) & set(m[0].option_strings)]
         return [] if guarded == matches else matches
 
@@ -404,7 +406,7 @@ def _renamed_option(message: str) -> str | None:
     state = _parse_state.get()
     words = state[1] if state is not None else []
     choice = _CHOICE.search(message)
-    if choice is not None:
+    if message.startswith("argument COMMAND: ") and choice is not None:
         old = ("--query", choice.group("value")) in itertools.pairwise(words)
     else:
         unknown = message.removeprefix("unrecognized arguments: ")

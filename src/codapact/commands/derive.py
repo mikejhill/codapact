@@ -286,12 +286,16 @@ def _one_of(api: Api, method: Method, args: list[Arg]) -> tuple[tuple[str, ...],
         members = [a for a in args if len(a.source) > 1 and a.source[0] == param.name]
         if not param.required or not members:
             continue
+        # The members are fields of one record: the parameter, or the one it wraps.
         record = _record(api, param.type)
+        for part in members[0].source[1:-1]:
+            held = [f.type for f in record.fields if f.name == part] if record is not None else []
+            record = _record(api, held[0]) if held else None
         declared = record.requires_one_of if record is not None else ()
-        for names in declared:
-            group = tuple("--" + a.flag.kebab for a in members if a.source[1] in names)
-            if group:
-                groups.append(group)
+        groups += [
+            tuple("--" + a.flag.kebab for a in members if a.source[-1] in names)
+            for names in declared
+        ]
         if not declared and not any(a.required for a in members):
             groups.append(tuple("--" + a.flag.kebab for a in members))
     return tuple(groups)

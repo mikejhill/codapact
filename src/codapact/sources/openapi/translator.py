@@ -1088,19 +1088,9 @@ class _Translator:
         sets = [part["required"] for part in alternatives]
         if not isinstance(record, t.Record) or math.prod(map(len, sets)) > MAX_GROUPS:
             return expr
-        names = {f.wire: f.name for f in record.fields}
-        required = {f.wire for f in record.fields if f.required}
-        groups = {frozenset(group) for group in itertools.product(*sets)}
-        groups = {g for g in groups if g <= set(names) and not g & required}
-        smallest = [g for g in groups if not any(other < g for other in groups)]
-        order = list(names)
-        found = sorted(tuple(sorted(g, key=order.index)) for g in smallest)
+        groups = {*_wire_groups(record), *map(frozenset, itertools.product(*sets))}
         self.definitions[record.name] = dataclasses.replace(
-            record,
-            requires_one_of=(
-                *record.requires_one_of,
-                *(tuple(names[wire] for wire in group) for group in found),
-            ),
+            record, requires_one_of=_open_groups(groups, record.fields)
         )
         return expr
 
@@ -1208,6 +1198,7 @@ class _Translator:
             return self.structural(parts[0], hint, where, named=named)
         fields: dict[str, t.Field] = {}
         overlay_required: set[str] = set()
+        groups: set[frozenset[str]] = set()
         name = hint if named else self.unique_name(hint)
         self.pending.add(name)
         for index, part in enumerate([*parts, rest] if rest else parts):
@@ -1226,6 +1217,7 @@ class _Translator:
             if record is None:
                 self.unsupported("allOf members must all be objects", where)
                 raise AssertionError  # pragma: no cover - unsupported always raises
+            groups |= _wire_groups(record)
             for f in record.fields:
                 # Members are merged by wire name; a later member overrides an earlier one.
                 fields[f.wire] = f
@@ -1241,7 +1233,10 @@ class _Translator:
                 raise AssertionError  # pragma: no cover - unsupported always raises
             key = by_wire[wire]
             fields[key] = dataclasses.replace(fields[key], required=True)
-        return self.add(t.Record(name, tuple(fields.values()), _docs(schema)))
+        merged = tuple(fields.values())
+        return self.add(
+            t.Record(name, merged, _docs(schema), requires_one_of=_open_groups(groups, merged))
+        )
 
     def resolve_record(self, expr: t.TypeExpr) -> t.Record | None:
         if isinstance(expr, t.Nullable):
@@ -1337,6 +1332,23 @@ def _is_required_overlay(part: Any) -> bool:
 def _only_requires(members: Any) -> bool:
     """Whether every alternative only says which fields must be there."""
     return isinstance(members, list) and bool(members) and all(map(_is_required_overlay, members))
+
+
+def _wire_groups(record: t.Record) -> set[frozenset[str]]:
+    """Return the ``requires_one_of`` groups of ``record`` by wire name."""
+    wire = {f.name: f.wire for f in record.fields}
+    return {frozenset(wire[name] for name in group) for group in record.requires_one_of}
+
+
+def _open_groups(
+    groups: set[frozenset[str]], fields: tuple[t.Field, ...]
+) -> tuple[tuple[str, ...], ...]:
+    """Return the groups that ``fields`` leave open, by field name, without implied ones."""
+    required = {f.wire for f in fields if f.required}
+    declared = {f.wire for f in fields}
+    left = {g for g in groups if g <= declared and not g & required}
+    smallest = [g for g in left if not any(other < g for other in left)]
+    return tuple(sorted(tuple(f.name for f in fields if f.wire in g) for g in smallest))
 
 
 MAX_GROUPS = 64

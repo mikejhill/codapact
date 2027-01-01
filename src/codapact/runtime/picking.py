@@ -139,6 +139,10 @@ class Shape:
         """Whether this is a record or a list of records."""
         return bool(self.records or self.item().records)
 
+    def holds_object(self) -> bool:
+        """Whether this is an object: a record or a map."""
+        return bool(self.records or self.values)
+
     def key(self, name: str) -> Shape:
         """Return what is declared under ``name``."""
         known = find_key(self.names(), name)

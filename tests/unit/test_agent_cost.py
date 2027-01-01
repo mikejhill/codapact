@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import dataclasses
 import io
@@ -13,15 +14,28 @@ from typing import Any
 import pytest
 
 from codapact.core.diagnostics import Diagnostics
+from codapact.core.errors import CodapactError
 from codapact.model.api import Api
 from codapact.model.migrations import migrate
 from codapact.model.serialize import dumps, loads
 from codapact.model.types import Record, Ref
 from codapact.model.validate import validate
-from codapact.runtime.cli_tools import json_schema, pick_keys
+from codapact.runtime.cli import CliParser, CliRuntime
+from codapact.runtime.cli_tools import (
+    Leaf,
+    command_paths,
+    describe_command,
+    json_schema,
+    leaves,
+    pick_keys,
+)
 from codapact.runtime.codec import Codec
 from codapact.runtime.errors import ValidationError
+from codapact.runtime.picking import Shape, picker
 from codapact.shaping.transforms import Rename
+from codapact.sources.base import SourceInput
+from codapact.sources.loader import SourceDocument
+from codapact.sources.openapi import OpenApiSource
 from codapact.targets.python.e2e import _NONE, sample
 from tests.support import generate_contract, import_generated, openapi
 
@@ -129,15 +143,16 @@ def _names(cli: Any, *words: str) -> list[str]:
     return [entry["command"] for entry in json.loads(out)]
 
 
-def _add(schema: dict[str, Any]) -> Api:
+def _add(schema: dict[str, Any], **schemas: Any) -> Api:
     doc = copy.deepcopy(DOC)
+    doc["components"]["schemas"].update(schemas)
     doc["paths"]["/tasks"]["post"]["requestBody"] = _body(schema)
     found: Any = openapi(doc)
     return found.api
 
 
-def _groups(schema: dict[str, Any]) -> tuple[tuple[str, ...], ...]:
-    return _record(_add(schema)).requires_one_of
+def _groups(schema: dict[str, Any], **schemas: Any) -> tuple[tuple[str, ...], ...]:
+    return _record(_add(schema, **schemas)).requires_one_of
 
 
 def _record(api: Api) -> Record:
@@ -188,18 +203,78 @@ def test_describe_lists_the_keys_pick_takes(cli: Any) -> None:
     assert "pick_keys" not in json.loads(everything)["commands"][0]
 
 
-def test_pick_keys_opens_named_envelopes_only_and_cuts_long_lists() -> None:
-    def keys(schema: dict[str, Any]) -> list[str]:
-        doc = copy.deepcopy(DOC)
-        doc["paths"]["/tasks"]["get"]["responses"] = _ok(schema)
-        found: Any = openapi(doc)
-        return pick_keys(found.api, "list_tasks")
+def _whole(api: Api, expr: Any, depth: int = 0) -> Any:
+    """A result with every declared key, as the library returns it."""
+    shape = Shape(api, [expr])
+    if depth > 5:
+        return None
+    if shape.lists:
+        return [_whole(api, shape.lists[0].item, depth + 1)]
+    if shape.records:
+        return {f.name: _whole(api, f.type, depth + 1) for f in shape.records[0].fields}
+    return {} if shape.values else "x"
 
-    flags = dict.fromkeys(("a", "b", "c"), TEXT)
-    assert keys(_object(**flags, data=TASK)) == ["id", "title", "owner"]
-    assert keys(_object(**flags, other=TASK)) == ["a", "b", "c", "other"]
-    long = keys(_object(**{f"k{n}": TEXT for n in range(40)}))
-    assert len(long) == 31 and long[-1] == "..."
+
+def _listing(schema: dict[str, Any]) -> Api:
+    doc = copy.deepcopy(DOC)
+    doc["paths"]["/tasks"]["get"]["responses"] = _ok(schema)
+    found: Any = openapi(doc)
+    return found.api
+
+
+def _picks(api: Api, operation: str) -> list[str]:
+    """The keys ``pick_keys`` lists, after --pick took them all from a whole result."""
+    keys = pick_keys(api, operation)
+    chosen = picker(",".join(keys), lambda: api, operation)
+    if chosen is not None:
+        picked = chosen.result(_whole(api, api.operation(operation).result))  # else PickError
+        first = picked[0] if isinstance(picked, list) else picked
+        assert list(first) == keys
+    return keys
+
+
+FLAGS = dict.fromkeys(("a", "b", "c"), TEXT)
+ROWS = {"type": "array", "items": TASK}
+
+
+@pytest.mark.parametrize(
+    ("schema", "keys"),
+    [
+        (TASK, ["id", "title", "owner"]),
+        (ROWS, ["id", "title", "owner"]),
+        (_object(data=TASK), ["id", "title", "owner"]),
+        (_object(**FLAGS, rows=ROWS), ["id", "title", "owner"]),
+        (_object(data=_object(task=TASK, n=TEXT)), ["id", "title", "owner"]),
+        (_object(data=TASK, n=TEXT), ["data.id", "data.title", "data.owner", "n"]),
+        (
+            _object(data=ROWS, notes={"type": "array", "items": TEXT}),
+            ["data[].id", "data[].title", "data[].owner", "notes"],
+        ),
+        (_object(**FLAGS, other=TASK), ["a", "b", "c", "other"]),
+        (_object(x=TASK, y=TASK), ["x", "y"]),
+        (_object(tags={"type": "array", "items": TEXT}), ["tags"]),
+    ],
+)
+def test_pick_keys_are_keys_pick_takes(schema: dict[str, Any], keys: list[str]) -> None:
+    assert _picks(_listing(schema), "list_tasks") == keys
+
+
+@pytest.mark.parametrize("name", ["ynab/openapi.yaml", "pokeapi/openapi.yml"])
+def test_every_listed_key_of_real_contracts_works(name: str) -> None:
+    path = Path(__file__).parents[1] / "fixtures/corpus" / name
+    document = SourceDocument(path.name, path.read_bytes())
+    found: Any = OpenApiSource().parse(SourceInput(document, options={"strict": False}))
+    for operation in found.api.operations:
+        _picks(found.api, operation.name)
+
+
+def test_describe_counts_the_keys_it_leaves_out() -> None:
+    api = _listing(_object(**{f"k{n}": TEXT for n in range(33)}))
+    parser = argparse.ArgumentParser()
+    parser.set_defaults(meta={"operation": "list_tasks"})
+    entry = describe_command("x", Leaf(("list",), parser, ""), api=api, pick=True)
+    assert len(entry["pick_keys"]) == 30 and "..." not in entry["pick_keys"]
+    assert entry["pick_keys_left_out"] == 3
 
 
 # ---------------------------------------------------------------- flags by name
@@ -325,6 +400,40 @@ def test_a_sample_skips_a_field_it_cannot_fill() -> None:
         assert found is _NONE if expected is None else list(found) == expected
 
 
+def test_all_of_keeps_the_groups_of_its_members() -> None:
+    part = {**_object(a=TEXT, bC=TEXT), "anyOf": [{"required": ["a"]}, {"required": ["bC"]}]}
+    more = _object(other=TEXT)
+    assert _groups({"allOf": [part, more]}) == (("a", "b_c"),)
+    assert _groups({"allOf": [more, {"$ref": "#/components/schemas/Part"}]}, Part=part) == (
+        ("a", "b_c"),
+    )
+    assert _groups({"allOf": [part, more, {"required": ["a"]}]}) == ()
+
+
+def test_groups_of_a_wrapped_record_and_examples(tmp_path: Path) -> None:
+    doc = copy.deepcopy(DOC)
+    inner = {
+        **_object(other=TEXT, enabled={"type": "boolean"}, name=TEXT),
+        "anyOf": [{"required": ["enabled"]}, {"required": ["name"]}],
+    }
+    wrapper = {**_object(data=inner), "required": ["data"]}
+    doc["paths"]["/tasks"]["post"]["requestBody"] = _body(wrapper)
+    contract = tmp_path / "openapi.json"
+    contract.write_text(json.dumps(doc), encoding="utf-8")
+    shape = [{"group": {"by": "tag"}}]
+    targets = ("python", "python-cli")
+    generate_contract(contract, tmp_path, package="wrapped", shape=shape, targets=targets)
+    cli = import_generated(tmp_path / "python/src", "wrapped")[1]
+    _, out, _ = _run(cli, "describe", "tasks", "add")
+    assert json.loads(out)["requires_one_of"] == [["--enabled", "--name"]]
+    code, _, err = _run(cli, "tasks", "add", "--other", "x", "--dry-run")
+    assert code == 2 and "requires --enabled or --name" in err
+    _, out, _ = _run(cli, "tasks", "add", "--help")
+    assert "tasks add --enabled\n" in out  # a switch takes no value
+    _, out, _ = _run(cli, "marks", "add", "--help")
+    assert "marks add --all ALL\n" in out  # one option meets both groups
+
+
 # ---------------------------------------------------------------- --query is now --extract
 
 
@@ -349,3 +458,57 @@ def test_an_api_parameter_named_query_is_only_that(cli: Any) -> None:
     assert code == 0 and json.loads(out)["url"].endswith("/tasks?query=x")
     code, _, err = _run(cli, "tasks", "lst", "--query", "x")
     assert code == 2 and "did you mean 'list'" in err
+
+
+def _parser(*paths: str, **options: dict[str, Any]) -> CliParser:
+    """A CLI with a command per path, whose arguments ``options`` lists."""
+    root = CliParser("x")
+    groups: dict[str, Any] = {"": root.add_subparsers(dest="command", metavar="COMMAND")}
+    for path in paths:
+        *group, name = path.split()
+        key = " ".join(group)
+        if key not in groups:
+            parent = groups[""].add_parser(key, help=key)
+            groups[key] = parent.add_subparsers(dest=key, metavar="COMMAND")
+        command = groups[key].add_parser(name, help=name)
+        command.set_defaults(handler=print)
+        for option, settings in options.get(name, {}).items():
+            command.add_argument(option, **settings)
+    return root
+
+
+def _refusal(parser: CliParser, *argv: str) -> str:
+    runtime = CliRuntime("x", "X", {})
+    err = io.StringIO()
+    with redirect_stderr(err), pytest.raises(SystemExit):
+        runtime.parse(parser, list(argv))
+    return err.getvalue()
+
+
+@pytest.mark.parametrize("old", [["--query", "id"], ["--query=id"]])
+def test_the_old_name_is_no_abbreviation_of_an_api_option(old: list[str]) -> None:
+    parser = _parser("things search", search={"--query-string": {}})
+    assert "--query is now --extract" in _refusal(parser, "things", "search", *old)
+    args = CliRuntime("x", "X", {}).parse(parser, ["things", "search", "--query-s", "id"])
+    assert args.query_string == "id"
+
+
+def test_a_bad_value_of_the_apis_own_query_gets_no_rename_hint() -> None:
+    parser = _parser("things search", search={"--query": {"choices": ["yes", "no"]}})
+    err = _refusal(parser, "things", "search", "--query", "foo")
+    assert "invalid choice" in err and "--extract" not in err
+
+
+def test_command_paths_survive_a_command_named_like_a_group() -> None:
+    parser = _parser("projects things", "projects list", "things search")
+    shown = list(leaves(parser))
+
+    def split(*words: str) -> list[str]:
+        return [" ".join(path) for path in command_paths(parser, shown, words)]
+
+    assert split("projects", "things search") == ["projects", "things search"]
+    assert split("projects", "things", "search") == ["projects", "things search"]
+    assert split("projects", "things") == ["projects things"]
+    assert split("projects things", "things") == ["projects things", "things"]
+    with pytest.raises(CodapactError, match="'things nope'"):
+        split("projects", "things", "nope")

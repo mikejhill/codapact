@@ -534,7 +534,8 @@ def command_examples(program: str, words: tuple[str, ...], command: Command) -> 
     by_flag = {"--" + a.flag.kebab: a for a in command.args}
     for group in command.requires_one_of:  # at least one member is needed; show the first
         if group and group[0] in by_flag:
-            parts.append(f"{group[0]} {_example_value(by_flag[group[0]])}")
+            option = _required_option(by_flag[group[0]])
+            parts += [option] if option not in parts else []
     minimal = " ".join((base, *parts))
     # Where an API parameter takes --dry-run, the global goes before the command.
     if "dry-run" in command.shadows:
