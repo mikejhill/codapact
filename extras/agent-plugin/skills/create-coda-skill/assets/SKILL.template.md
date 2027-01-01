@@ -26,10 +26,12 @@ Do not repeat these steps for every command in the same session.
 
 ## For each task
 
-- Find the command with `describe --brief` (on large CLIs it lists groups; then
-  `describe GROUP --brief`), then run `uvx {{TOOL}} describe COMMAND` for its arguments
-  before you first use it. Add `--schemas` when you need the output schema.
-- Ask only for what you need: select fields with `--pick` or `--query`, and use the
+- Find the commands with `describe --brief` (on large CLIs it lists groups; then
+  `describe GROUP --brief`), then read the arguments of all of them in one call:
+  `uvx {{TOOL}} describe COMMAND [COMMAND ...]`. Add `--schemas` when you need the output
+  schema.
+- Ask only for what you need, from the first call: an unfiltered list can be very large.
+  Select fields with `--pick` (`describe COMMAND` lists them under `pick_keys`), and use the
   command's own filters (fields, limits) so the API returns less. `start` lists more.
 - On a non-zero exit, read the error and its hint, and look the code up in `exit_codes`.
 

@@ -153,7 +153,7 @@ def test_output_formats_and_streaming(cli, monkeypatch, server) -> None:
     code, out, _ = run_cli(cli, ["pets", "list", "--all", "-o", "jsonl"], monkeypatch, **server)
     assert code == 0 and [json.loads(line)["id"] for line in out.splitlines()] == [1, 2, 3, 4, 5]
     code, out, _ = run_cli(
-        cli, ["pets", "list", "--all", "-o", "jsonl", "--query", "[].name"], monkeypatch, **server
+        cli, ["pets", "list", "--all", "-o", "jsonl", "--extract", "[].name"], monkeypatch, **server
     )
     assert out.splitlines()[0] == '"Miso"'
     code, out, _ = run_cli(

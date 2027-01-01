@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +25,7 @@ from codapact.model.types import (
     Record,
     Ref,
     ScalarKind,
+    TypeDef,
     TypeExpr,
     Union,
 )
@@ -83,11 +84,21 @@ def parse(fields: str) -> dict[str, Path]:
 class Shape:
     """What the contract declares at one place in a result; empty when it says nothing."""
 
-    def __init__(self, api: Api | None, nodes: Sequence[TypeExpr] = ()) -> None:
-        """Resolve ``nodes`` to records and lists; a union stands for all its variants."""
+    def __init__(
+        self,
+        api: Api | None,
+        nodes: Sequence[TypeExpr] = (),
+        types: Mapping[str, TypeDef] | None = None,
+    ) -> None:
+        """Resolve ``nodes`` to records and lists; a union stands for all its variants.
+
+        ``types`` is the index of the API's types, when the caller has one.
+        """
         self.api = api
         self.nodes = tuple(nodes)
-        types = {definition.name: definition for definition in api.types} if api else {}
+        if types is None:
+            types = {definition.name: definition for definition in api.types} if api else {}
+        self.types = types
         self.records: list[Record] = []
         self.lists: list[ListOf] = []
         self.values: list[TypeExpr] = []
@@ -135,18 +146,28 @@ class Shape:
         """Return the keys declared here."""
         return list(dict.fromkeys(f.name for record in self.records for f in record.fields))
 
+    def holds_records(self) -> bool:
+        """Whether this is a record or a list of records."""
+        return bool(self.records or self.item().records)
+
+    def holds_object(self) -> bool:
+        """Whether this is an object: a record or a map."""
+        return bool(self.records or self.values)
+
     def key(self, name: str) -> Shape:
         """Return what is declared under ``name``."""
         known = find_key(self.names(), name)
         if known is None:
-            return Shape(self.api, self.values)
+            return Shape(self.api, self.values, self.types)
         return Shape(
-            self.api, [f.type for record in self.records for f in record.fields if f.name == known]
+            self.api,
+            [f.type for record in self.records for f in record.fields if f.name == known],
+            self.types,
         )
 
     def item(self) -> Shape:
         """Return what is declared for the elements of a list."""
-        return Shape(self.api, [node.item for node in self.lists])
+        return Shape(self.api, [node.item for node in self.lists], self.types)
 
     def items_of(self, rows: Any) -> Shape:
         """Return what is declared for the objects in ``rows``, a list or lists of lists."""
@@ -444,12 +465,12 @@ def picker(
     operation: str,
     *,
     items: bool = False,
-    query: str | None = None,
+    extract: str | None = None,
 ) -> Picker | None:
     """Return what picks ``fields`` from the results of ``operation``, or nothing to pick.
 
-    ``items`` picks from the items across pages, ``query`` from the part of the result
-    that ``--query`` selected.
+    ``items`` picks from the items across pages, ``extract`` from the part of the result
+    that ``--extract`` selected.
     """
     paths = parse(fields or "")
     if not paths:
@@ -458,11 +479,11 @@ def picker(
     shape = Shape(None)
     if api is not None and any(op.name == operation for op in api.operations):
         shape = Shape.of_result(api, operation, items=items)
-        if query:
+        if extract:
             shape = _listed(shape) if items else shape
             items = False
-            shape = shape.at(next(iter(parse(query).values()), ()))
-            if "[]" in query:  # the matches come as a list of their own
+            shape = shape.at(next(iter(parse(extract).values()), ()))
+            if "[]" in extract:  # the matches come as a list of their own
                 return Picker(paths, _listed(shape))
     return Picker(paths, shape, items)
 

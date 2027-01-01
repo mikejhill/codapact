@@ -160,7 +160,9 @@ class Tool:
                     raise CodapactError(f"{name} cannot be null; leave it out instead")
                 value = NULL
             setattr(args, "p_" + name, value)
-        args.meta = self.meta
+        names = {a["flag"]: name for name, a in known.items()}
+        groups = [[names[f] for f in group] for group in self.meta.get("requires_one_of") or ()]
+        args.meta = {**self.meta, "requires_one_of": groups}
         # Errors then name the tool's arguments, and settings-file defaults find them.
         args.flags = {source: name for name, source in self.sources().items()}
         args.command_words = self.name
@@ -168,7 +170,7 @@ class Tool:
         args.max_items = _count(arguments.get("max_items")) if "max_items" in extras else None
         args.all = args.max_items is not None
         args.pick = _keys(arguments.get("pick")) if "pick" in extras else None
-        args.query = None
+        args.extract = None
         return args
 
 
@@ -399,7 +401,7 @@ def add_mcp_commands(
 
 def refuse_output_options(args: argparse.Namespace) -> None:
     """Refuse options that shape a command's printed output: a tool call has its own."""
-    for name in ("output", "query", "pick"):
+    for name in ("output", "extract", "pick"):
         if getattr(args, name, None) is not None:
             raise CodapactError(f"--{name} does not apply to mcp; a tool call takes pick instead")
     if getattr(args, SAVE_DEST, None) is not None:

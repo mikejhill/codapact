@@ -273,7 +273,7 @@ def test_slim_help_escapes_percent_and_empty_config_is_checked(tmp_path: Path) -
 
 def test_review_two_runtime_fixes(cli: Any) -> None:
     # an option value that names a command is not that command
-    code, _, err = _run(cli, "--dry-run", "--query", "describe", "tickets", "tickets", "get", "1")
+    code, _, err = _run(cli, "--dry-run", "--extract", "describe", "tickets", "tickets", "get", "1")
     assert "after a paginated command" not in err
     code, _, err = _run(cli, "-o", "json", "--all", "tickets", "tickets", "list")
     assert code == 2 and "after a paginated command" in err
@@ -348,7 +348,12 @@ def test_start_steps_steer_agents_to_small_outputs(slim: tuple[str, ...], mentio
     from codapact.runtime.cli import CliRuntime
 
     steps = " ".join(CliRuntime("acme", "ACME", {}, slim=slim)._start_steps(Api("A", "1", ())))
-    assert "--pick KEYS" in steps and "--query PATH" in steps and "--read-only" in steps
+    assert (
+        "--pick KEYS" in steps
+        and "pick_keys" in steps
+        and "--query" not in steps
+        and "--read-only" in steps
+    )
     assert ("--slim" in steps) is mentioned
 
 

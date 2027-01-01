@@ -15,6 +15,7 @@ import difflib
 import getpass
 import importlib.metadata
 import io
+import itertools
 import json
 import os
 import re
@@ -352,6 +353,8 @@ class CliParser(argparse.ArgumentParser):
             for found in super()._get_option_tuples(option_string)
             if not (isinstance(found[0], argparse._StoreConstAction) and found[0].const is NULL)
         ]
+        if option_string.split("=", 1)[0] == "--query":
+            return []  # the old name of --extract must not pass for --query-NAME
         guarded = [m for m in matches if set(GUARDED_SWITCHES) & set(m[0].option_strings)]
         return [] if guarded == matches else matches
 
@@ -364,7 +367,9 @@ class CliParser(argparse.ArgumentParser):
                 self.print_help(sys.stdout)
                 self.exit(EXIT_OK)
             message = f"unrecognized arguments: {' '.join(unknown)}"
+        renamed = _renamed_option(message)
         message, hint = _improve(self, message)
+        hint = renamed or hint
         program = self.prog.split(" ", 1)[0]
         if _error_format.get() != "json":
             self.print_usage(sys.stderr)
@@ -394,6 +399,22 @@ def _unknown_options() -> list[str]:
         if word.startswith("-") and word != "-" and word.split("=", 1)[0] not in known:
             found.append(word)
     return found
+
+
+def _renamed_option(message: str) -> str | None:
+    """Return the hint for the global ``--query`` of older CLIs, now ``--extract``.
+
+    Before the command name, its value is read as the command: ``invalid choice``.
+    """
+    state = _parse_state.get()
+    words = state[1] if state is not None else []
+    choice = _CHOICE.search(message)
+    if message.startswith("argument COMMAND: ") and choice is not None:
+        old = ("--query", choice.group("value")) in itertools.pairwise(words)
+    else:
+        unknown = message.removeprefix("unrecognized arguments: ")
+        old = unknown != message and any(w.split("=", 1)[0] == "--query" for w in unknown.split())
+    return "the global option --query is now --extract" if old else None
 
 
 def selected(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argparse.ArgumentParser:
@@ -634,7 +655,7 @@ class CliRuntime:
             help=text(f"output format (default: json; env {e}_OUTPUT)"),
         )
         option(
-            "--query",
+            "--extract",
             default=keep,
             metavar="PATH",
             help=text("print only this part of the result, e.g. items[].name ([].name with --all)"),
@@ -759,7 +780,7 @@ class CliRuntime:
     def global_help(self) -> str:
         """Return the reminder of global options shown on every command's help."""
         options = (
-            f"-o/--output {{{','.join(OUTPUT_FORMATS)}}}, --query PATH, --pick KEYS, "
+            f"-o/--output {{{','.join(OUTPUT_FORMATS)}}}, --extract PATH, --pick KEYS, "
             "--dry-run, -v/--verbose, "
             "--error-format {text,json}, --base-url URL, --timeout SECONDS, --profile NAME, "
             "--config FILE, "
@@ -811,10 +832,13 @@ class CliRuntime:
                 "describe",
                 help="describe commands as JSON: arguments, types, flags (for agents and scripts)",
                 description="Print a machine-readable description of every command, or of "
-                "the commands under COMMAND.",
+                "the commands and groups named: tasks add projects list describes both.",
             )
             sub.add_argument(
-                "words", nargs="*", metavar="COMMAND", help="command path, e.g. pets list"
+                "words",
+                nargs="*",
+                metavar="COMMAND",
+                help="commands or groups, e.g. pets list, or several: pets list pets get",
             )
             sub.add_argument(
                 "--brief",
@@ -825,7 +849,7 @@ class CliRuntime:
                 "--schemas",
                 action="store_true",
                 help="include JSON argument and output JSON Schemas for every command "
-                "(COMMAND naming one command always has its argument schemas)",
+                "(a command named in full always has its argument schemas)",
             )
             self.add_global_options(sub, hidden=True)
             sub.set_defaults(builtin="describe")
@@ -1983,8 +2007,9 @@ class CliRuntime:
                     "start": self._start_steps(api, grouped=grouped),
                     "notes": [
                         (
-                            f"{self.program} describe COMMAND adds JSON argument schemas; "
-                            "--schemas adds the output JSON Schema."
+                            f"{self.program} describe COMMAND [COMMAND ...] adds JSON argument "
+                            "schemas and pick_keys, the keys --pick takes; --schemas adds the "
+                            "output JSON Schema."
                         ),
                         "Commands with the read_only trait only read; others change data.",
                         (
@@ -2332,11 +2357,13 @@ class CliRuntime:
                 if grouped
                 else f"Find a command with {p} describe --brief"
             )
-            + f", then read its arguments with {p} describe COMMAND (add --schemas for its "
-            f"output JSON Schema). {p} COMMAND --help shows the arguments with examples.",
-            "Ask only for what the task needs: --pick KEYS keeps those keys, --query PATH "
-            "selects one value, and the API's own filter arguments (fields, limits) shrink the "
-            "response at the source."
+            + ", then read the arguments of every command the task needs in one call: "
+            f"{p} describe COMMAND [COMMAND ...] (a group names all its commands; add --schemas "
+            f"for output JSON Schemas). {p} COMMAND --help shows the arguments with examples.",
+            "Ask only for what the task needs, from the first call: a whole list can be very "
+            "large. --pick KEYS keeps those keys (describe COMMAND lists them under pick_keys), "
+            "and the API's own filter arguments (fields, limits) shrink the response at the "
+            "source."
             + (" --slim drops boilerplate fields." if self.slim else "")
             + " JSON piped to a program is compact by default; on commands with the paginated "
             "trait, --all with -o jsonl streams every page one item per line.",
@@ -2602,11 +2629,11 @@ class CliRuntime:
             self.compact_json(args, out)  # a bad setting fails before the request
             slim = self.slim if self.slim and self._switch(args, "slim") else ()
             client = make_client(self._client_options(args, err))
-            query = getattr(args, "query", None)
+            extract = getattr(args, "extract", None)
             fields = getattr(args, "pick", None)
             parse_picks(fields or "")  # a bad path fails before the request
-            if query:
-                select(None, query)
+            if extract:
+                select(None, extract)
             caught: list[warnings.WarningMessage] = []
             streamed = items = False
             try:
@@ -2619,7 +2646,7 @@ class CliRuntime:
                         if isinstance(result, Iterable) and not isinstance(
                             result, dict | list | str | bytes
                         ):
-                            if fmt == "jsonl" and not query and target is None:
+                            if fmt == "jsonl" and not extract and target is None:
                                 streamed = True
                                 keep = self._picker(args, items=True)
                                 for item in result:
@@ -2640,14 +2667,14 @@ class CliRuntime:
                 self._report_mismatches(caught, err)
             if streamed:
                 return EXIT_OK
-            keep = self._picker(args, items=items, query=query)
+            keep = self._picker(args, items=items, extract=extract)
             result = drop_keys(result, slim, keep)
-            if query:
+            if extract:
                 found = self._picked(
-                    args, partial(select, result, query, strict=True), err, _MISSING
+                    args, partial(select, result, extract, strict=True), err, _MISSING
                 )
                 if found is _MISSING:
-                    keep = None  # its keys belong to what the query would have found
+                    keep = None  # its keys belong to what the extract would have found
                 else:
                     result = found
             if keep:
@@ -2747,12 +2774,12 @@ class CliRuntime:
             return otherwise
 
     def _picker(
-        self, args: argparse.Namespace, *, items: bool = False, query: str | None = None
+        self, args: argparse.Namespace, *, items: bool = False, extract: str | None = None
     ) -> Picker | None:
         """Return what applies ``--pick`` to the command's results."""
         operation = str((getattr(args, "meta", None) or {}).get("operation"))
         fields = getattr(args, "pick", None)
-        return picker(fields, self.model, operation, items=items, query=query)
+        return picker(fields, self.model, operation, items=items, extract=extract)
 
     def failure(self, error: CodapactError, args: argparse.Namespace) -> Failure:
         """Say what went wrong with a command, in terms of what the caller typed."""
@@ -2765,7 +2792,8 @@ class CliRuntime:
             if error.path.startswith("$result"):
                 message = f"response does not match the contract: {error}"
                 return Failure("contract", message, EXIT_API)
-            message = describe_invalid(error, getattr(args, "flags", None) or {})
+            groups = (getattr(args, "meta", None) or {}).get("requires_one_of") or ()
+            message = describe_invalid(error, getattr(args, "flags", None) or {}, groups)
             return Failure("usage", f"invalid input: {message}", EXIT_USAGE)
         if isinstance(error, AuthError):
             return Failure("auth", str(error), EXIT_AUTH, hint=f"run {p} doctor")
@@ -3030,11 +3058,14 @@ def _mismatch_lines(program: str, caught: list[warnings.WarningMessage]) -> list
     return lines
 
 
-def describe_invalid(error: ValidationError, flags: dict[str, str]) -> str:
+def describe_invalid(
+    error: ValidationError, flags: dict[str, str], groups: Sequence[Sequence[str]] = ()
+) -> str:
     """Restate a validation error in terms of command-line options.
 
     ``flags`` maps argument source paths (``body.account.name``) to options
-    (``--name``). The operation name that leads every path is dropped.
+    (``--name``). The operation name that leads every path is dropped. ``groups`` are the
+    command's ``requires_one_of``: what a parameter that is missing altogether needs.
     """
     parts = error.path.split(".")
     path = parts[1:] if len(parts) > 1 else parts
@@ -3047,15 +3078,20 @@ def describe_invalid(error: ValidationError, flags: dict[str, str]) -> str:
     key = ".".join(path)
     options = sorted(flag for source, flag in flags.items() if source.startswith(key + "."))
     if options and detail == "is required":
-        return f"requires {' or '.join(options)}"
+        needed = [group for group in groups if set(group) <= set(options)] or [options]
+        return f"requires {', and '.join(' or '.join(group) for group in needed)}"
+    if error.needs_one_of:
+        found = [flags.get(f"{key}.{name}") for name in error.needs_one_of]
+        if all(found):
+            return f"requires {' or '.join(map(str, found))}"
     return str(error)
 
 
-_QUERY_SYNTAX = "--query takes a dotted path: a.b, a[0], a[-1], a[] (not JMESPath)"
+_EXTRACT_SYNTAX = "--extract takes a dotted path: a.b, a[0], a[-1], a[] (not JMESPath)"
 _MISSING = object()
 
 
-def select(value: Any, query: str, *, strict: bool = False) -> Any:
+def select(value: Any, extract: str, *, strict: bool = False) -> Any:
     """Return the part of ``value`` at a dotted path.
 
     ``a.b`` reads keys, ``a[0]`` / ``a[-1]`` index a list, and ``a[]`` maps the
@@ -3066,10 +3102,10 @@ def select(value: Any, query: str, *, strict: bool = False) -> Any:
     current: list[Any] = [value]
     spread = False
     miss: tuple[str, Any] | None = None  # first step that found nothing, and what it looked in
-    for number, raw in enumerate(query.split(".")):
+    for number, raw in enumerate(extract.split(".")):
         step = STEP.fullmatch(raw)
         if step is None:
-            raise CodapactError(f"invalid --query step {raw!r}; {_QUERY_SYNTAX}")
+            raise CodapactError(f"invalid --extract step {raw!r}; {_EXTRACT_SYNTAX}")
         key, index = step.group("key"), step.group("index")
         nxt: list[Any] = []
         for item in current:
@@ -3087,28 +3123,28 @@ def select(value: Any, query: str, *, strict: bool = False) -> Any:
                 ok = isinstance(item, list) and -len(item) <= position < len(item)
                 item = item[position] if ok else _MISSING
             if item is _MISSING and parent is not _MISSING and miss is None:
-                miss = (".".join(query.split(".")[: number + 1]), parent)
+                miss = (".".join(extract.split(".")[: number + 1]), parent)
             if item is not _MISSING or index != "[]":
                 nxt.append(item)
         current = nxt
         spread = spread or index == "[]"
     if strict and miss is not None and all(item is _MISSING for item in current):
-        raise PickError(_no_match(query, *miss))
+        raise PickError(_no_match(extract, *miss))
     found = [None if item is _MISSING else item for item in current]
     return found if spread else found[0]
 
 
-def _no_match(query: str, path: str, parent: Any) -> str:
-    """Explain a ``--query`` that matched nothing."""
-    message = f"--query {query!r} matched nothing at {path!r}"
+def _no_match(extract: str, path: str, parent: Any) -> str:
+    """Explain a ``--extract`` that matched nothing."""
+    message = f"--extract {extract!r} matched nothing at {path!r}"
     if isinstance(parent, dict) and parent:
         keys = list(parent)
         more = f", ... ({len(keys)} keys)" if len(keys) > 12 else ""
         message += f"; available keys: {', '.join(map(str, keys[:12]))}{more}"
     elif isinstance(parent, list):
         message += f"; that is a list of {len(parent)}, index it with [N] or []"
-    if re.search(r"[()@|*?=!&\s'\"`]", query):
-        message += f"; {_QUERY_SYNTAX}"
+    if re.search(r"[()@|*?=!&\s'\"`]", extract):
+        message += f"; {_EXTRACT_SYNTAX}"
     return message
 
 

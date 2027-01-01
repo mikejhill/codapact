@@ -60,6 +60,7 @@ from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth
 from codapact.runtime.credentials import describe_source
 from codapact.runtime.errors import ApiError, AuthError, GraphQLResponseError
+from codapact.runtime.picking import Shape, plain
 from codapact.runtime.trust import RefusedServer
 
 SHELLS = ("bash", "zsh", "fish", "powershell")
@@ -349,11 +350,13 @@ def describe_command(
     api: Api | None = None,
     schema: bool = False,
     output: bool | None = None,
+    pick: bool = False,
 ) -> dict[str, Any]:
     """Return the machine-readable description of one command.
 
     With ``schema`` and the API model, JSON arguments carry their JSON Schema, and
     so does the command's output unless ``output`` is false (it defaults to ``schema``).
+    ``pick`` adds the keys ``--pick`` takes, so a caller need not fetch a result to learn them.
     """
     meta: Mapping[str, Any] = leaf.parser.get_default("meta") or {}
     arguments = command_arguments(leaf)
@@ -385,6 +388,12 @@ def describe_command(
     if meta.get("requires_one_of"):
         entry["requires_one_of"] = [list(group) for group in meta["requires_one_of"]]
     operation = meta.get("operation")
+    if pick and api is not None and operation:
+        keys = pick_keys(api, str(operation))
+        if keys:
+            entry["pick_keys"] = keys[:MAX_PICK_KEYS]
+        if len(keys) > MAX_PICK_KEYS:
+            entry["pick_keys_left_out"] = len(keys) - MAX_PICK_KEYS
     if schema and api is not None and operation:
         sources = {
             flag: source for source, flag in (leaf.parser.get_default("flags") or {}).items()
@@ -446,6 +455,48 @@ def brief_groups(parser: argparse.ArgumentParser, found: Sequence[Leaf]) -> list
     ]
 
 
+def command_paths(
+    parser: argparse.ArgumentParser, shown: Sequence[Leaf], words: Sequence[str]
+) -> list[tuple[str, ...]]:
+    """Split ``words`` into the commands and groups they name, each as long as possible.
+
+    ``tasks add projects list`` names two commands, so one call describes both. A word
+    with spaces (``"tasks add"``) is a path of its own, which settles any doubt.
+    """
+    known = {leaf.words[:size] for leaf in shown for size in range(1, len(leaf.words) + 1)}
+    known |= {leaf.words for leaf in leaves(parser, hidden=True)}
+    longest = max(map(len, known), default=0)
+
+    def paths_at(at: int) -> Iterator[tuple[int, tuple[str, ...]]]:
+        """Yield each path that starts at ``at``, longest first, and where the next begins."""
+        for size in range(min(longest, len(words) - at), 0, -1):
+            part = words[at : at + size]
+            path = tuple(" ".join(part).split())
+            if path in known and (size == 1 or not any(" " in word for word in part)):
+                yield at + size, path
+
+    # From the end: the longest path at each word after which the rest can be split too.
+    best: dict[int, tuple[int, tuple[str, ...]] | None] = {len(words): None}
+    for at in range(len(words) - 1, -1, -1):
+        fits = next((step for step in paths_at(at) if step[0] in best), None)
+        if fits is not None:
+            best[at] = fits
+    if 0 not in best:
+        # The word may belong to the group before it (``tasks lst``), so name both.
+        reached: dict[int, tuple[str, ...]] = {0: ()}
+        for at in range(len(words)):
+            if at in reached:
+                reached |= {end: path for end, path in paths_at(at) if end not in reached}
+        at = max(reached)
+        raise CodapactError(f"no command matches {' '.join((*reached[at], *words[at:]))!r}")
+    found = []
+    step = best[0]
+    while step is not None:
+        found.append(step[1])
+        step = best[step[0]]
+    return list(dict.fromkeys(found))
+
+
 def describe(
     parser: argparse.ArgumentParser,
     words: Sequence[str],
@@ -455,37 +506,99 @@ def describe(
     brief: bool = False,
     schemas: bool = False,
 ) -> dict[str, Any] | list[dict[str, Any]]:
-    """Describe every command, or the commands under ``words``.
+    """Describe every command, or the commands that ``words`` name.
+
+    ``words`` holds one or more paths of commands or groups (see ``command_paths``).
 
     ``brief`` keeps only names, summaries, and usage lines; for the whole of a CLI
     with more than ``BRIEF_GROUP_LIMIT`` commands it lists groups and only the
-    commands outside any group. One named command carries its JSON arguments'
+    commands outside any group. A command named in full carries its JSON arguments'
     schemas. ``schemas`` adds those and the output JSON Schema to every command.
     """
-    prefix = tuple(words)
-    found = [leaf for leaf in leaves(parser) if leaf.words[: len(prefix)] == prefix]
-    if prefix and not found:
+    shown = list(leaves(parser))
+    paths = command_paths(parser, shown, words)
+    named = set(paths)
+    found = shown
+    if paths:
         # Naming one command describes it even when the active persona hides it (a hidden
         # group stays hidden: listing it would undo the persona).
-        found = [leaf for leaf in leaves(parser, hidden=True) if leaf.words == prefix]
-    if prefix and not found:
-        raise CodapactError(f"no command matches {' '.join(prefix)!r}")
-    single = bool(prefix) and len(found) == 1 and found[0].words == prefix
-    if brief and not prefix and len(found) > BRIEF_GROUP_LIMIT:
+        every = {leaf.words: leaf for leaf in leaves(parser, hidden=True)}
+        under = [
+            [leaf for leaf in shown if leaf.words[: len(path)] == path] or [every[path]]
+            for path in paths
+        ]
+        found = list({leaf.words: leaf for group in under for leaf in group}.values())
+    single = len(paths) == 1 and len(found) == 1 and found[0].words in named
+    if brief and not paths and len(found) > BRIEF_GROUP_LIMIT:
         top = [brief_command(leaf) for leaf in found if len(leaf.words) == 1]
         return {**header, "groups": brief_groups(parser, found), "commands": top}
     if brief:
         commands = [brief_command(leaf) for leaf in found]
     else:
         commands = [
-            describe_command(parser.prog, leaf, api=api, schema=schemas or single, output=schemas)
+            describe_command(
+                parser.prog,
+                leaf,
+                api=api,
+                schema=schemas or leaf.words in named,
+                output=schemas,
+                pick=bool(paths),
+            )
             for leaf in found
         ]
     if single:
         return commands[0]
-    if prefix:
+    if paths:
         return commands
     return {**header, "commands": commands}
+
+
+MAX_PICK_KEYS = 30
+_ENVELOPE_KEYS = frozenset({"data", "items", "results", "values"})
+
+
+def pick_keys(api: Api, operation: str) -> list[str]:
+    """Return the keys of the record a caller asked for, as ``--pick`` takes them.
+
+    Goes through envelopes as ``picking.levels`` goes through a response. Keys an envelope
+    also has are left out, because ``--pick`` would take the envelope's. Where ``--pick``
+    stays at an envelope (``{"status": ..., "data": {...}}``), the keys inside are paths.
+    """
+    shape = Shape.of_result(api, operation)
+    outer: set[str] = set()
+    wrappers = 0
+    while not shape.lists:
+        names = shape.names()
+        only = len(names) == 1
+        if "id" in names or wrappers > 3 or (wrappers > 1 and not only):
+            break
+        lists = [name for name in names if shape.key(name).lists]
+        objects = [name for name in names if shape.key(name).holds_object()]
+        if len(lists) == 1:
+            key = lists[0]
+        elif not lists and len(objects) == 1 and (only or wrappers):
+            key = objects[0]
+        else:
+            break
+        inner = shape.key(key)
+        if not inner.holds_records():
+            break
+        outer.update(names)
+        shape, wrappers = inner, wrappers + 1 if only else 4
+    shape = shape.item() if shape.lists else shape
+    taken = {plain(name) for name in outer}  # --pick ignores case and separators
+    names = [name for name in shape.names() if plain(name) not in taken]
+    if "id" in names:
+        return names
+    held = [name for name in names if shape.key(name).holds_records()]
+    inside = [name for name in held if name in _ENVELOPE_KEYS] or held
+    if len(inside) != 1 or (len(names) > 3 and inside[0] not in _ENVELOPE_KEYS):
+        return names
+    (key,) = inside
+    step = f"{key}[]" if shape.key(key).lists else key
+    inner = shape.key(key)
+    inner = inner.item() if inner.lists else inner
+    return [f"{step}.{name}" for name in inner.names()] + [name for name in names if name != key]
 
 
 # ---------------------------------------------------------------- output schema
@@ -574,6 +687,12 @@ def json_schema(
             required = [f.name for f in found.fields if f.required]
             if required:
                 body["required"] = required
+            groups = [
+                {"anyOf": [{"required": [name]} for name in group]}
+                for group in (found.requires_one_of if inputs else ())
+            ]
+            if groups:
+                body.update(groups[0] if len(groups) == 1 else {"allOf": groups})
             if found.additional is not None:
                 body["additionalProperties"] = convert(found.additional)
             elif inputs and found.closed:

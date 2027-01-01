@@ -197,6 +197,11 @@ class Codec:
             result[target_key] = self._convert(
                 value[source_key], f.type, f"{path}.{source_key}", encode=encode
             )
+        if encode:
+            for group in record.requires_one_of:
+                if not any(f.name in group and f.wire in result for f in record.fields):
+                    message = f"needs at least one of {', '.join(group)}"
+                    raise ValidationError(path, message, group)
         extra = {k: v for k, v in value.items() if k not in consumed}
         if extra:
             if record.additional is not None:

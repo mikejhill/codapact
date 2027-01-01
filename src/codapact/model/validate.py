@@ -57,7 +57,14 @@ def validate(model: Api) -> Diagnostics:
             if ref not in defined:
                 diagnostics.error("model.unresolved-ref", f"unknown type {ref!r}", where)
         match definition:
-            case Record(fields=fields):
+            case Record(fields=fields, requires_one_of=groups):
+                unknown = {name for group in groups for name in group} - {f.name for f in fields}
+                if unknown or not all(groups):
+                    diagnostics.error(
+                        "model.requires-one-of",
+                        f"requires_one_of must name fields, not {sorted(unknown)}",
+                        where,
+                    )
                 _unique([f.name for f in fields], f"field of {definition.name}", diagnostics)
                 _unique([f.wire for f in fields], f"wire field of {definition.name}", diagnostics)
                 for f in fields:

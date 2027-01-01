@@ -211,7 +211,7 @@ def test_bundle_suite_decodes_cli_output_as_utf8(tmp_path: Path) -> None:
     assert result.stdout.startswith('{"n": "café ”q”"}') and result.stdout.endswith("\ufffd")
 
 
-# ---------------------------------------------------------------- --query that matches nothing
+# ---------------------------------------------------------------- --extract that matches nothing
 
 _VALUE = {"data": {"items": [{"id": 1, "tags": ["a"]}, {"id": 2}], "plan": {"note": None}}}
 
@@ -261,11 +261,11 @@ def test_many_keys_are_truncated() -> None:
 def test_cli_query_that_matches_nothing_fails_with_a_usage_error(tmp_path: Path) -> None:
     runtime = CliRuntime("hub", "HUB", environ={"XDG_CONFIG_HOME": str(tmp_path)})
     out, err = io.StringIO(), io.StringIO()
-    args = _parse(runtime, "--query", "data.nonexistent")
+    args = _parse(runtime, "--extract", "data.nonexistent")
     code = runtime.run(args, lambda _o: None, lambda _c, _a: _VALUE, stdout=out, stderr=err)
     assert code == 2 and out.getvalue() == ""
     assert "matched nothing at 'data.nonexistent'" in err.getvalue()
     out = io.StringIO()
-    args = _parse(runtime, "--query", "data.items[].id", "-o", "json")
+    args = _parse(runtime, "--extract", "data.items[].id", "-o", "json")
     assert runtime.run(args, lambda _o: None, lambda _c, _a: _VALUE, stdout=out, stderr=err) == 0
     assert out.getvalue() == "[1,2]\n"  # compact: StringIO is not a terminal

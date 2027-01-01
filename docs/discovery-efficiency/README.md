@@ -116,7 +116,7 @@ ten commands fit in 4.9k.
 What tokens do not show: the CLI and MCP flows also give the agent an **execution layer**.
 A codapact CLI reads credentials from the keyring or environment, validates arguments
 before sending, offers `--dry-run`, maps failures to exit codes with hints, follows
-pagination, and trims responses with `--pick` and `--query`. With the OpenAPI or llms.txt
+pagination, and trims responses with `--pick` and `--extract`. With the OpenAPI or llms.txt
 approaches the agent writes that layer itself, on every call, and its first attempts are
 where errors happen.
 
@@ -137,7 +137,7 @@ repository, printed indented (as 0.9.1 did everywhere) and compact (as a pipe no
 Responses save less than `describe` did (11% overall against about a third), because their
 long string values outweigh the indentation. In absolute terms it is still the larger win:
 one list of 30 pull requests saves 26k tokens, more than the whole discovery flow costs.
-The bigger lever for responses remains `--pick` and `--query`, which drop fields the agent
+The bigger lever for responses remains `--pick` and `--extract`, which drop fields the agent
 does not need.
 
 **When output is compact.** JSON is compact exactly when stdout is not a terminal. That is

@@ -32,11 +32,15 @@ class ClientError(CodapactError):
 
 
 class ValidationError(ClientError):
-    """A value does not match its declared type. ``path`` locates the problem."""
+    """A value does not match its declared type. ``path`` locates the problem.
 
-    def __init__(self, path: str, message: str) -> None:
+    ``needs_one_of`` names the fields when a record lacks one of several.
+    """
+
+    def __init__(self, path: str, message: str, needs_one_of: tuple[str, ...] = ()) -> None:
         """Keep the location separately for programmatic handling."""
         self.path = path
+        self.needs_one_of = needs_one_of
         super().__init__(f"{path}: {message}")
 
 

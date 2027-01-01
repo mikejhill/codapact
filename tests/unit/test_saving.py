@@ -133,7 +133,7 @@ def test_save_keeps_every_byte_and_says_where(cli: Cli, tmp_path: Path) -> None:
         (("get-report",), b"a,b\r\n1,2\r\n"),
         (("list-items",), b'[{"id":1},{"id":2}]\n'),
         (("-o", "jsonl", "list-items"), b'{"id":1}\n{"id":2}\n'),
-        (("--query", "[0].id", "list-items"), b"1\n"),
+        (("--extract", "[0].id", "list-items"), b"1\n"),
     ],
 )
 def test_save_works_for_every_result(

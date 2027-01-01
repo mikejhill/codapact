@@ -18,19 +18,32 @@ Mapping rules:
 
 from __future__ import annotations
 
+import re
+from dataclasses import replace
+
 from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.naming import Name
 from codapact.model.api import Api, HttpBinding, Operation, ParamLocation
 from codapact.model.rewrite import sends_null, unwrap
-from codapact.model.types import Alias, Enum, ListOf, Nullable, Primitive, Ref, ScalarKind, TypeExpr
+from codapact.model.types import (
+    Alias,
+    Enum,
+    ListOf,
+    Nullable,
+    Primitive,
+    Record,
+    Ref,
+    ScalarKind,
+    TypeExpr,
+)
 from codapact.surface.derive import merged_names
 from codapact.surface.model import Method, Namespace, Surface
 
 GLOBAL_FLAGS = frozenset(
     {
         "output",
-        "query",
+        "extract",
         "pick",
         "dry-run",
         "verbose",
@@ -175,12 +188,14 @@ def _command(
                 nullable=nullable,
             )
         )
+    spellings = _wire_flags(api, operation, args)
+    args = [replace(a, docs=_name_flags(a.docs, spellings)) for a in args]
     return Command(
         method.name,
         path + (method.name,),
         tuple(args),
         summary=method.summary or method.docs.split("\n", 1)[0],
-        docs=method.docs,
+        docs=_name_flags(method.docs, spellings),
         read_only=method.read_only,
         paginated=method.paging is not None,
         deprecated=method.deprecated,
@@ -207,12 +222,86 @@ def _any(api: Api, expr: TypeExpr) -> bool:
     return isinstance(resolved, Primitive) and resolved.scalar is ScalarKind.ANY
 
 
+def _wire_flags(api: Api, operation: Operation, args: list[Arg]) -> dict[str, str]:
+    """Map the API's names to this command's flags, where the two are spelled differently."""
+    binding = operation.binding(HttpBinding)
+    wire = {p.param: p.wire_name for p in binding.params} if binding is not None else {}
+    found: dict[str, set[str]] = {}
+    for arg in args:
+        flag = "--" + arg.flag.kebab
+        if len(arg.source) == 1:
+            names = {arg.source[0], wire.get(arg.source[0], arg.source[0])}
+        else:
+            names = _field_names(api, operation, arg.source)
+        for name in names:
+            found.setdefault(name, set()).add(flag)
+    return {
+        name: flag
+        for name, flags in found.items()
+        for flag in flags
+        if len(flags) == 1 and flag != "--" + name
+    }
+
+
+def _field_names(api: Api, operation: Operation, source: tuple[str, ...]) -> set[str]:
+    """Return the names of the record field at ``source``: in the library and on the wire."""
+    expr = next((p.type for p in operation.params if p.name == source[0]), None)
+    names: set[str] = set()
+    for part in source[1:]:  # the surface made the source from these very fields
+        record = _record(api, expr) if expr is not None else None
+        fields = record.fields if record is not None else ()
+        found = [f for f in fields if f.name == part]
+        names = {name for f in found for name in (f.name, f.wire)}
+        expr = found[0].type if found else None
+    return names
+
+
+def _record(api: Api, expr: TypeExpr) -> Record | None:
+    """Return the record ``expr`` refers to, through aliases and nullables."""
+    resolved = unwrap(api, expr)
+    found = api.type(resolved.name) if isinstance(resolved, Ref) else None
+    return found if isinstance(found, Record) else None
+
+
+def _name_flags(docs: str, flags: dict[str, str]) -> str:
+    """Add the flag after the API name of an argument: `` `projectId` (--project-id)``.
+
+    The API's name stays, because the text may mean it as a value, such as a sort key.
+    """
+    named: set[str] = set()
+
+    def add(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in flags or name in named:
+            return match.group(0)
+        named.add(name)
+        return f"{match.group(0)} ({flags[name]})"
+
+    return re.sub(r"(?<!`)`([^`\s]+)`(?!`)", add, docs)
+
+
 def _one_of(api: Api, method: Method, args: list[Arg]) -> tuple[tuple[str, ...], ...]:
-    """Return option groups standing for a required parameter none of whose fields is required."""
-    groups = []
+    """Return option groups a required parameter needs at least one member of.
+
+    They are the groups its contract declares, or else, when none of its fields is
+    required, all of them: the parameter itself has to be sent.
+    """
+    groups: list[tuple[str, ...]] = []
     for param in api.operation(method.operation).params:
         members = [a for a in args if len(a.source) > 1 and a.source[0] == param.name]
-        if param.required and members and not any(a.required for a in members):
+        if not param.required or not members:
+            continue
+        # The members are fields of one record: the parameter, or the one it wraps.
+        record = _record(api, param.type)
+        for part in members[0].source[1:-1]:
+            held = [f.type for f in record.fields if f.name == part] if record is not None else []
+            record = _record(api, held[0]) if held else None
+        declared = record.requires_one_of if record is not None else ()
+        groups += [
+            tuple("--" + a.flag.kebab for a in members if a.source[-1] in names)
+            for names in declared
+        ]
+        if not declared and not any(a.required for a in members):
             groups.append(tuple("--" + a.flag.kebab for a in members))
     return tuple(groups)
 

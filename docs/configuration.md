@@ -367,7 +367,7 @@ name in upper snake case (`cli.program: my-tool` gives `MY_TOOL`). `<program> --
 the credential variables for the contract's auth schemes.
 
 Global options work before or after the command: `--base-url`, `--timeout`, `--profile`, `--config`,
-`-o/--output`, `--query PATH` (`data.items[].name`, `data.items[0]`; with `--all` the
+`-o/--output`, `--extract PATH` (`data.items[].name`, `data.items[0]`; with `--all` the
 result is the item list, so `[].name`; a path that matches nothing fails with exit 2 and lists the keys that exist), `--dry-run`, `-v/--verbose`, `--error-format`,
 `--allow-private`, `--insecure`, and `--response-validation`. Command help lists them in one line;
 `<program> --help` describes each.
@@ -387,7 +387,7 @@ codapact-acme attachments get 42 --save photo.png
 ```
 
 - Bytes and text are saved as they are; any other result is saved in the `--output` format,
-  after `--query` and `--pick`.
+  after `--extract` and `--pick`.
 - An existing file is never replaced, and a missing folder is not created. Both are errors
   before the request is sent.
 - Built-in commands (`describe`, `auth`, ...) refuse it.
@@ -421,7 +421,7 @@ exists. Set `cli.env_prefix` too if the environment variables should keep their 
 | --- | --- |
 | Help | `-h`/`--help` on every level; bare `<program>` or `<program> GROUP` prints help (exit `0`). Command help has a usage line with positionals and required options, examples, and a global-options reminder. |
 | Version | `-V`/`--version`: `poke 0.1.0 (PokéAPI 2.10.0; codapact 0.4.0)`; the installed distribution's version when it differs from the generated `version` option (so a release tool can bump packaging alone) |
-| Discovery for agents | `<program> describe [COMMAND…]`: JSON with every command's arguments (type, required, positional, choices, repeated), `read_only`/`destructive`/`paginated`, `requires_one_of` option groups, environment variables, exit codes, `start` (the steps an agent follows: doctor, credentials, describe, dry run) and `auth` (per scheme: environment variables, `auth login` commands, `docs` on how to get the credential, and whether every command or only some need it). `describe --brief` keeps those plus names, summaries, and usage lines, so one call is enough to start; past 150 commands it lists groups (name, summary, command count) instead, and `describe GROUP --brief` lists a group. Agent skills for a coda point here instead of repeating it (see [Agent skills for codas](../extras/agent-plugin/README.md)). Naming one command adds the JSON Schema of each JSON-valued argument; `--schemas` adds that and the output JSON Schema to every command. Printed to a pipe, `describe` is compact JSON. `--help` names the members of each JSON argument, and examples include one option of each `requires_one_of` group (see [Discovery efficiency](discovery-efficiency/README.md)) |
+| Discovery for agents | `<program> describe [COMMAND…]`: JSON with every command's arguments (type, required, positional, choices, repeated), `read_only`/`destructive`/`paginated`, `requires_one_of` option groups, environment variables, exit codes, `start` (the steps an agent follows: doctor, credentials, describe, dry run) and `auth` (per scheme: environment variables, `auth login` commands, `docs` on how to get the credential, and whether every command or only some need it). `describe --brief` keeps those plus names, summaries, and usage lines, so one call is enough to start; past 150 commands it lists groups (name, summary, command count) instead, and `describe GROUP --brief` lists a group. Agent skills for a coda point here instead of repeating it (see [Agent skills for codas](../extras/agent-plugin/README.md)). `describe` takes several commands or groups at once (`describe tasks list tasks add projects`, or each in quotes). Naming a command adds the JSON Schema of each JSON-valued argument; naming commands or groups adds `pick_keys`, the result keys `--pick` takes (30 at most; `pick_keys_left_out` counts the rest); `--schemas` adds that and the output JSON Schema to every command. Printed to a pipe, `describe` is compact JSON. `--help` names the members of each JSON argument, and examples include one option of each `requires_one_of` group. Where a description names another argument as the API spells it (`` `projectId` ``), help and `describe` add its flag (`--project-id`) (see [Discovery efficiency](discovery-efficiency/README.md)) |
 | Diagnosis | `<program> doctor [--offline]`: version, settings file, base URL and its source, credentials (set or missing, never printed), proxy, connectivity (any HTTP answer counts, a redirect included), and one signed-in call per configured scheme proving the server accepts the credential (`login: <scheme>`: `ok` names the call and, when the response says, who signed in; see [CLI credential chain](#cli-credential-chain)). Missing credentials fail only when every command needs them. Table on a terminal, JSON otherwise; exit `0` ready, `3` credentials missing or rejected, `4` API unreachable, `1` any other failed check |
 | Completion | `<program> completion bash\|zsh\|fish\|powershell` prints a script that asks the program for candidates |
 | Null values | a nullable option `--NAME` whose value travels in a JSON body, as a GraphQL variable, or to a custom protocol also has `--clear-NAME`, which sends JSON `null` (to clear a field in an update); the two exclude each other and either satisfies a required option. Query, header, cookie, path, and form values cannot carry null, so they get no `--clear-NAME`, and neither do positional arguments or the parameter `--all` pages through. `--NAME null` is the string `"null"`; a JSON option takes `null` only where it is sent (a usage error elsewhere). `describe` marks arguments that take null `"nullable": true`, with their `clear_flag` |
@@ -439,16 +439,22 @@ exists. Set `cli.env_prefix` too if the environment variables should keep their 
 of the same name.
 
 API parameters keep their own names even when a global option has the same name. On a
-command whose parameter is `query` (or `config`, `output`, `profile`, and so on), `--query`
+command whose parameter is `output` (or `config`, `extract`, `profile`, and so on), `--output`
 after the command name is that parameter; give the global option before the command name.
 The command's `--help` says which flags it takes over, and its `describe` entry lists them
-under `shadowed_globals` (for example `["--query"]`). Short forms (`-o`, `-v`) are never
+under `shadowed_globals` (for example `["--output"]`). Short forms (`-o`, `-v`) are never
 API parameters, so they work in either position.
 
 ```sh
-codapact-jira user-search find-users --query bob                         # API parameter
-codapact-jira --query '[].displayName' user-search find-users --query bob # global, then API
+acme reports create --output monthly                # API parameter
+acme --output table reports create --output monthly # global, then API
 ```
+
+`requires_one_of` comes from the contract: an object with `properties` whose `anyOf` or
+`oneOf` only lists `required` fields, such as `anyOf: [{required: [line]}, {required:
+[title]}]`, stays one record with a flag per field, and a request with none of them is
+refused before it is sent (`oneOf` is not checked for more than one). Without that, a
+required body with no required field lists all of its options, because any of them makes a body.
 
 Only flags that would otherwise break the command are renamed to `--arg-NAME`: `--help`
 everywhere, `--all` and `--max-items` on paginated commands, `--yes` on destructive ones,
@@ -471,7 +477,7 @@ or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "
 scheme whose variable would be `<PREFIX>_READ_ONLY`, `<PREFIX>_INSECURE` or `<PREFIX>_SLIM` is a generation error.
 
 `--slim` drops the keys listed in `cli.slim`, in the API's spelling or in snake_case, from
-objects at any depth of the result (before `--query`), for APIs whose responses repeat links,
+objects at any depth of the result (before `--extract`), for APIs whose responses repeat links,
 avatars, and icons. Keys named in `--pick` stay.
 
 `--pick KEYS` keeps the comma-separated keys of the result, or of each object in its list.
@@ -482,7 +488,7 @@ keys. Name keys inside others by path (`owner.name`, `items[].id`). `displayName
 neither has is an error (exit `2`) listing the keys there are. When there is no data to look
 in, only a key that looks like a misspelled one is refused. An object with an `id` is a record:
 its own list needs a path (`comments[].name`). After a command that changes data, a key that
-`--pick` or `--query` does not find is a warning, because the change is made.
+`--pick` or `--extract` does not find is a warning, because the change is made.
 
 `--allow-private` must be written in full: argparse would otherwise read `--all` before the
 command name, or on a command without paging, as `--allow-private`. Both are usage errors.
@@ -1182,7 +1188,7 @@ disposable test account.
 | `scenarios` | list of `{name, run, auth, expect, env, response_validation, stdin, destructive}`; `run` is the argument list after the program name |
 | `scenarios[].destructive` | `true` for a scenario that changes data: skipped unless `<PREFIX>_E2E_DESTRUCTIVE=1`; others run with `--read-only` |
 | `scenarios[].auth` | `any` (default), `required` (skip without credentials), `none` (run with every credential removed) |
-| `scenarios[].expect` | `exit` (default `0`), `contains: {PATH: value}` (subset match), `not_empty: [PATH]`, `at_least: {PATH: n}`, `length_at_least: {PATH: n}`, `stderr_contains`; `PATH` uses the `--query` syntax, `$` is the whole result |
+| `scenarios[].expect` | `exit` (default `0`), `contains: {PATH: value}` (subset match), `not_empty: [PATH]`, `at_least: {PATH: n}`, `length_at_least: {PATH: n}`, `stderr_contains`; `PATH` uses the `--extract` syntax, `$` is the whole result |
 | `smoke` | `true` (default), `false`, or `{limit: 25, exclude: [glob]}` over command paths |
 | `response_validation` | mode for every live case (default `strict`) |
 

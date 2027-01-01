@@ -172,7 +172,7 @@ def test_lists_and_indexes_inside_a_record() -> None:
 
 def test_the_contract_follows_paging_and_queries() -> None:
     def shown(value: Any, fields: str, query: str) -> Any:
-        return pick(value, fields, "many", query=query)
+        return pick(value, fields, "many", extract=query)
 
     assert shown([{"id": 1}], "note", "accounts") == [{"note": None}]
     assert shown([{"id": 1}], "note", "accounts[]") == [{"note": None}]
@@ -227,7 +227,7 @@ def test_the_contract_rules_out_keys_where_there_is_no_data() -> None:
     with pytest.raises(PickError):
         pick({"accounts": [], "total": 0}, "accounts[].nme", "many")
     with pytest.raises(PickError):
-        pick([], "nme", "many", query="accounts")
+        pick([], "nme", "many", extract="accounts")
     for wrong in ("name[0]", "name.x"):  # a text, not a list or an object
         with pytest.raises(PickError):
             pick({"accounts": [ACCOUNT]}, wrong, "many")
@@ -278,7 +278,7 @@ def test_slim_keeps_a_key_that_differs_by_its_underscore() -> None:
 
 def test_a_query_over_collected_items_keeps_the_contract() -> None:
     def shown(value: Any, fields: str, query: str) -> Any:
-        return pick(value, fields, "many", items=True, query=query)
+        return pick(value, fields, "many", items=True, extract=query)
 
     assert shown([{"id": 1}], "note", "[]") == [{"note": None}]
     assert shown({"id": 1}, "note", "[0]") == {"note": None}
