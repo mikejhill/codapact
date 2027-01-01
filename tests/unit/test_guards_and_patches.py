@@ -273,7 +273,7 @@ def test_slim_help_escapes_percent_and_empty_config_is_checked(tmp_path: Path) -
 
 def test_review_two_runtime_fixes(cli: Any) -> None:
     # an option value that names a command is not that command
-    code, _, err = _run(cli, "--dry-run", "--query", "describe", "tickets", "tickets", "get", "1")
+    code, _, err = _run(cli, "--dry-run", "--extract", "describe", "tickets", "tickets", "get", "1")
     assert "after a paginated command" not in err
     code, _, err = _run(cli, "-o", "json", "--all", "tickets", "tickets", "list")
     assert code == 2 and "after a paginated command" in err

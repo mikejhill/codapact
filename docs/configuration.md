@@ -367,7 +367,7 @@ name in upper snake case (`cli.program: my-tool` gives `MY_TOOL`). `<program> --
 the credential variables for the contract's auth schemes.
 
 Global options work before or after the command: `--base-url`, `--timeout`, `--profile`, `--config`,
-`-o/--output`, `--query PATH` (`data.items[].name`, `data.items[0]`; with `--all` the
+`-o/--output`, `--extract PATH` (`data.items[].name`, `data.items[0]`; with `--all` the
 result is the item list, so `[].name`; a path that matches nothing fails with exit 2 and lists the keys that exist), `--dry-run`, `-v/--verbose`, `--error-format`,
 `--allow-private`, `--insecure`, and `--response-validation`. Command help lists them in one line;
 `<program> --help` describes each.
@@ -415,15 +415,15 @@ exists. Set `cli.env_prefix` too if the environment variables should keep their 
 of the same name.
 
 API parameters keep their own names even when a global option has the same name. On a
-command whose parameter is `query` (or `config`, `output`, `profile`, and so on), `--query`
+command whose parameter is `output` (or `config`, `extract`, `profile`, and so on), `--output`
 after the command name is that parameter; give the global option before the command name.
 The command's `--help` says which flags it takes over, and its `describe` entry lists them
-under `shadowed_globals` (for example `["--query"]`). Short forms (`-o`, `-v`) are never
+under `shadowed_globals` (for example `["--output"]`). Short forms (`-o`, `-v`) are never
 API parameters, so they work in either position.
 
 ```sh
-codapact-jira user-search find-users --query bob                         # API parameter
-codapact-jira --query '[].displayName' user-search find-users --query bob # global, then API
+acme reports create --output monthly                # API parameter
+acme --output table reports create --output monthly # global, then API
 ```
 
 `requires_one_of` comes from the contract: an object with `properties` whose `anyOf` or
@@ -453,7 +453,7 @@ or `0`/`false`/`no`/`off`; anything else is a usage error rather than a silent "
 scheme whose variable would be `<PREFIX>_READ_ONLY`, `<PREFIX>_INSECURE` or `<PREFIX>_SLIM` is a generation error.
 
 `--slim` drops the keys listed in `cli.slim`, in the API's spelling or in snake_case, from
-objects at any depth of the result (before `--query`), for APIs whose responses repeat links,
+objects at any depth of the result (before `--extract`), for APIs whose responses repeat links,
 avatars, and icons. Keys named in `--pick` stay.
 
 `--pick KEYS` keeps the comma-separated keys of the result, or of each object in its list.
@@ -464,7 +464,7 @@ keys. Name keys inside others by path (`owner.name`, `items[].id`). `displayName
 neither has is an error (exit `2`) listing the keys there are. When there is no data to look
 in, only a key that looks like a misspelled one is refused. An object with an `id` is a record:
 its own list needs a path (`comments[].name`). After a command that changes data, a key that
-`--pick` or `--query` does not find is a warning, because the change is made.
+`--pick` or `--extract` does not find is a warning, because the change is made.
 
 `--allow-private` must be written in full: argparse would otherwise read `--all` before the
 command name, or on a command without paging, as `--allow-private`. Both are usage errors.
@@ -1163,7 +1163,7 @@ disposable test account.
 | `scenarios` | list of `{name, run, auth, expect, env, response_validation, stdin, destructive}`; `run` is the argument list after the program name |
 | `scenarios[].destructive` | `true` for a scenario that changes data: skipped unless `<PREFIX>_E2E_DESTRUCTIVE=1`; others run with `--read-only` |
 | `scenarios[].auth` | `any` (default), `required` (skip without credentials), `none` (run with every credential removed) |
-| `scenarios[].expect` | `exit` (default `0`), `contains: {PATH: value}` (subset match), `not_empty: [PATH]`, `at_least: {PATH: n}`, `length_at_least: {PATH: n}`, `stderr_contains`; `PATH` uses the `--query` syntax, `$` is the whole result |
+| `scenarios[].expect` | `exit` (default `0`), `contains: {PATH: value}` (subset match), `not_empty: [PATH]`, `at_least: {PATH: n}`, `length_at_least: {PATH: n}`, `stderr_contains`; `PATH` uses the `--extract` syntax, `$` is the whole result |
 | `smoke` | `true` (default), `false`, or `{limit: 25, exclude: [glob]}` over command paths |
 | `response_validation` | mode for every live case (default `strict`) |
 

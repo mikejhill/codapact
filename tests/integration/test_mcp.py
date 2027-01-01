@@ -233,18 +233,18 @@ def test_an_unknown_pick_fails_a_read_and_annotates_a_write(
     options = ("--base-url", api_url, "--allow-private")
     code, out, err = run_cli(petstore[1], *options, "pets", "create", "--name", "Z", "--pick", "x")
     assert code == 0 and json.loads(out)["name"] == "Z" and "warning: pick: no result" in err
-    words = ("pets", "create", "--name", "Q", "--query", "nope", "--pick", "x")
+    words = ("pets", "create", "--name", "Q", "--extract", "nope", "--pick", "x")
     code, out, err = run_cli(petstore[1], *options, *words)
     assert code == 0 and json.loads(out)["name"] == "Q" and err.count("warning") == 1
-    for more in ((), ("--all", "-o", "jsonl"), ("--all",), ("--query", "items[]")):
+    for more in ((), ("--all", "-o", "jsonl"), ("--all",), ("--extract", "items[]")):
         words = ("pets", "list", *more, "--pick", "nme")
         code, _, err = run_cli(petstore[1], *options, *words)
         assert code == 2 and "did you mean name?" in err, more
     for more in (("--all",), ("--all", "-o", "jsonl"), ()):  # declared, but no pet has one
         code, out, err = run_cli(petstore[1], *options, "pets", "list", *more, "--pick", "owner")
         assert code == 0 and '"owner"' in out, err
-    code, _, err = run_cli(petstore[1], "pets", "list", "--query", "a[*]", "--pick", "id")
-    assert code == 2 and "invalid --query step" in err
+    code, _, err = run_cli(petstore[1], "pets", "list", "--extract", "a[*]", "--pick", "id")
+    assert code == 2 and "invalid --extract step" in err
     code, _, err = run_cli(petstore[1], "pets", "list", "--pick", "a[*]")
     assert code == 2 and "pick cannot read" in err
 
@@ -817,7 +817,7 @@ def test_config_keeps_the_safety_options(petstore: tuple[Path, Any]) -> None:
     words = json.loads(out)["mcpServers"]["petstore"]["args"]
     given = ["--dry-run", "--timeout", "5.0", "--read-only"]
     assert words[-8:] == [*given, "mcp", "serve", "--tools", "auto"]
-    for flags in (("--pick", "id"), ("--query", "items"), ("-o", "table")):
+    for flags in (("--pick", "id"), ("--extract", "items"), ("-o", "table")):
         assert "does not apply to mcp" in run_cli(cli, "mcp", "serve", *flags)[2]
 
 

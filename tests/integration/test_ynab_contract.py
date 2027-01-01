@@ -181,7 +181,7 @@ def test_plan_id_defaults_and_settings_override(
 def test_wrapper_body_is_flattened(ynab, server: FakeYnab, monkeypatch: pytest.MonkeyPatch) -> None:
     _, _, cli = ynab
     argv = ["accounts", "create", "--name", "Cash", "--type", "cash", "--balance", "5000"]
-    code, out, err = run_cli(cli, [*argv, "--query", "data.account.name"], monkeypatch)
+    code, out, err = run_cli(cli, [*argv, "--extract", "data.account.name"], monkeypatch)
     assert (code, err, json.loads(out)) == (0, "", "Cash")
     sent = json.loads(server.requests[-1].body or b"{}")
     assert sent == {"account": {"name": "Cash", "type": "cash", "balance": 5000}}
@@ -207,11 +207,11 @@ def test_output_table_and_query(ynab, server, monkeypatch: pytest.MonkeyPatch) -
     assert row.split()[:3] == ["t1", "2026-11-01", "-12500"]
     assert "SUBTRANSACTIONS" not in header
     code, out, _ = run_cli(
-        cli, ["transactions", "list", "--query", "data.transactions[].amount"], monkeypatch
+        cli, ["transactions", "list", "--extract", "data.transactions[].amount"], monkeypatch
     )
     assert (code, json.loads(out)) == (0, [-12500])
     code, out, _ = run_cli(
-        cli, ["transactions", "list", "--query", "data.transactions[0].id"], monkeypatch
+        cli, ["transactions", "list", "--extract", "data.transactions[0].id"], monkeypatch
     )
     assert (code, json.loads(out)) == (0, "t1")
 
@@ -251,7 +251,7 @@ def test_errors_name_options_credentials_and_auth_status(
 def test_root_help_lists_credentials(ynab, monkeypatch: pytest.MonkeyPatch) -> None:
     _, _, cli = ynab
     code, out, _ = run_cli(cli, ["--help"], monkeypatch)
-    assert code == 0 and "bearer: set YNAB_BEARER" in out and "--query PATH" in out
+    assert code == 0 and "bearer: set YNAB_BEARER" in out and "--extract PATH" in out
 
 
 def test_no_internal_part_types(ynab) -> None:

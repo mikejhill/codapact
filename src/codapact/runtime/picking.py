@@ -448,12 +448,12 @@ def picker(
     operation: str,
     *,
     items: bool = False,
-    query: str | None = None,
+    extract: str | None = None,
 ) -> Picker | None:
     """Return what picks ``fields`` from the results of ``operation``, or nothing to pick.
 
-    ``items`` picks from the items across pages, ``query`` from the part of the result
-    that ``--query`` selected.
+    ``items`` picks from the items across pages, ``extract`` from the part of the result
+    that ``--extract`` selected.
     """
     paths = parse(fields or "")
     if not paths:
@@ -462,11 +462,11 @@ def picker(
     shape = Shape(None)
     if api is not None and any(op.name == operation for op in api.operations):
         shape = Shape.of_result(api, operation, items=items)
-        if query:
+        if extract:
             shape = _listed(shape) if items else shape
             items = False
-            shape = shape.at(next(iter(parse(query).values()), ()))
-            if "[]" in query:  # the matches come as a list of their own
+            shape = shape.at(next(iter(parse(extract).values()), ()))
+            if "[]" in extract:  # the matches come as a list of their own
                 return Picker(paths, _listed(shape))
     return Picker(paths, shape, items)
 

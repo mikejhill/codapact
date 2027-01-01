@@ -43,7 +43,7 @@ from codapact.surface.model import Method, Namespace, Surface
 GLOBAL_FLAGS = frozenset(
     {
         "output",
-        "query",
+        "extract",
         "pick",
         "dry-run",
         "verbose",

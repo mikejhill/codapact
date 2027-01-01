@@ -116,7 +116,10 @@ def cli(tmp_path_factory: pytest.TempPathFactory) -> Any:
 def _run(cli: Any, *argv: str) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
-        code = cli.main(list(argv))
+        try:
+            code = cli.main(list(argv))
+        except SystemExit as stop:  # argparse reports usage errors this way
+            code = int(stop.code or 0)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -320,3 +323,29 @@ def test_a_sample_skips_a_field_it_cannot_fill() -> None:
         api = _add({**_object(a=hard, b=other), "anyOf": need})
         found = sample(api, api.operation("add_task").params[0].type)
         assert found is _NONE if expected is None else list(found) == expected
+
+
+# ---------------------------------------------------------------- --query is now --extract
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--query", "data", "notes", "list"],
+        ["--query=data", "notes", "list"],
+        ["notes", "list", "--query", "data"],
+        ["--query=data", "tasks", "list", "--query", "x"],  # the second is the API's own
+    ],
+)
+def test_the_old_name_of_extract_says_the_new_one(cli: Any, argv: list[str]) -> None:
+    code, _, err = _run(cli, *argv)
+    assert code == 2 and "--query is now --extract" in err
+
+
+def test_an_api_parameter_named_query_is_only_that(cli: Any) -> None:
+    _, out, _ = _run(cli, "describe", "tasks", "list")
+    assert "shadowed_globals" not in json.loads(out)
+    code, out, _ = _run(cli, "tasks", "list", "--query", "x", "--extract", "a", "--dry-run")
+    assert code == 0 and json.loads(out)["url"].endswith("/tasks?query=x")
+    code, _, err = _run(cli, "tasks", "lst", "--query", "x")
+    assert code == 2 and "did you mean 'list'" in err

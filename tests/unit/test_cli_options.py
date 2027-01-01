@@ -49,8 +49,8 @@ GLOBALS = {
         None,
         "_StoreAction",
     ),
-    ("--query",): (
-        "query",
+    ("--extract",): (
+        "extract",
         "print only this part of the result, e.g. items[].name ([].name with --all)",
         "PATH",
         None,
@@ -204,33 +204,33 @@ def test_global_options_shape() -> None:
 
 
 def shadowing_parser() -> argparse.ArgumentParser:
-    """Root parser with one command whose API parameters take ``--query`` and ``--config``."""
+    """Root parser with one command whose API parameters take ``--extract`` and ``--config``."""
     rt = runtime()
     parser = rt.parser()
     common = argparse.ArgumentParser(add_help=False)
-    rt.add_global_options(common, hidden=True, shadow=("config", "query"))
+    rt.add_global_options(common, hidden=True, shadow=("config", "extract"))
     commands: Any = parser.add_subparsers(dest="command")
     find = commands.add_parser("find", parents=[common])
-    find.add_argument("--query", dest="p_query")
+    find.add_argument("--extract", dest="p_extract")
     find.add_argument("--config", dest="p_config")
-    find.set_defaults(handler=print, meta={"shadows": ["config", "query"]})
+    find.set_defaults(handler=print, meta={"shadows": ["config", "extract"]})
     return parser
 
 
 def test_api_parameter_shadows_global_option_on_its_command() -> None:
     parser = shadowing_parser()
-    parsed = vars(parser.parse_args(["find", "--query", "bob"]))
+    parsed = vars(parser.parse_args(["find", "--extract", "bob"]))
     assert parsed == {
         "command": "find",
-        "p_query": "bob",
+        "p_extract": "bob",
         "p_config": None,
         "handler": print,
-        "meta": {"shadows": ["config", "query"]},
+        "meta": {"shadows": ["config", "extract"]},
     }
-    before = vars(parser.parse_args(["--query", "a.b", "find", "--query", "bob"]))
-    assert before["query"] == "a.b" and before["p_query"] == "bob"
-    short = vars(parser.parse_args(["find", "--query", "bob", "-o", "table"]))
-    assert short["output"] == "table" and "query" not in short
+    before = vars(parser.parse_args(["--extract", "a.b", "find", "--extract", "bob"]))
+    assert before["extract"] == "a.b" and before["p_extract"] == "bob"
+    short = vars(parser.parse_args(["find", "--extract", "bob", "-o", "table"]))
+    assert short["output"] == "table" and "extract" not in short
     assert vars(parser.parse_args(["--timeout", "3", "find"]))["timeout"] == 3
 
 
@@ -257,10 +257,11 @@ def test_pre_scan_ignores_a_shadowed_config_flag() -> None:
 
 
 def test_command_epilog_names_shadowed_globals() -> None:
-    text = runtime().command_epilog(["acme find --query bob"], ("query",))
-    assert "--query is an API parameter of this command" in text
-    assert "give the global option before the" in text and "command name." in text
-    assert "are API parameters" in runtime().command_epilog([], ("config", "query"))
+    text = runtime().command_epilog(["acme find --extract bob"], ("extract",))
+    text = " ".join(text.split())  # where a line breaks does not matter here
+    assert "--extract is an API parameter of this command" in " ".join(text.split())
+    assert "give the global option before the" in text and "command name." in " ".join(text.split())
+    assert "are API parameters" in runtime().command_epilog([], ("config", "extract"))
 
 
 def test_builtin_commands_shape() -> None:
@@ -396,7 +397,7 @@ def test_confirm_and_paging_options() -> None:
 
 GLOBAL_HELP = (
     "global options (details: acme --help):\n"
-    "  -o/--output {json,jsonl,yaml,table,raw}, --query PATH, --pick KEYS,\n"
+    "  -o/--output {json,jsonl,yaml,table,raw}, --extract PATH, --pick KEYS,\n"
     "  --dry-run, -v/--verbose, --error-format {text,json}, --base-url URL,\n"
     "  --timeout SECONDS, --profile NAME, --config FILE, --allow-private,\n"
     "  --insecure, --response-validation {strict,warn,off}"
@@ -418,8 +419,8 @@ def test_shadowed_globals_in_describe() -> None:
     parser = shadowing_parser()
     found = cli_tools.describe(parser, ["find"], {})
     assert isinstance(found, dict)
-    assert found["shadowed_globals"] == ["--config", "--query"]
-    assert cli_tools.complete(parser, ["find", "--q"]) == ["--query"]
+    assert found["shadowed_globals"] == ["--config", "--extract"]
+    assert cli_tools.complete(parser, ["find", "--ext"]) == ["--extract"]
 
 
 def test_generated_cli_lets_api_parameters_shadow_globals(
@@ -427,7 +428,7 @@ def test_generated_cli_lets_api_parameters_shadow_globals(
 ) -> None:
     from tests.support import EXAMPLES, generate_contract, import_generated
 
-    rename = {"rename": {"params": {"list_pets.limit": "query", "list_pets.status": "config"}}}
+    rename = {"rename": {"params": {"list_pets.limit": "extract", "list_pets.status": "config"}}}
     generate_contract(
         EXAMPLES / "petstore" / "openapi.yaml",
         tmp_path,
@@ -436,12 +437,12 @@ def test_generated_cli_lets_api_parameters_shadow_globals(
         targets=("python", "python-cli"),
     )
     source = (tmp_path / "python/src/shadow_pets/cli.py").read_text(encoding="utf-8")
-    assert "shadow=('config', 'query')" in source and "'shadows': ['config', 'query']" in source
+    assert "shadow=('config', 'extract')" in source and "'shadows': ['config', 'extract']" in source
     _, cli = import_generated(tmp_path / "python" / "src", "shadow_pets")
     parser = cli.build_parser()
-    words = ["--query", "[0]", "list-pets", "--query", "5", "--config", "sold"]
+    words = ["--extract", "[0]", "list-pets", "--extract", "5", "--config", "sold"]
     args = cli.RUNTIME.parse(parser, words)
-    assert (args.query, args.p_query, args.p_config) == ("[0]", 5, ["sold"])
+    assert (args.extract, args.p_extract, args.p_config) == ("[0]", 5, ["sold"])
 
 
 def test_preview_example_puts_a_shadowed_dry_run_before_the_command() -> None:

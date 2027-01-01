@@ -167,7 +167,7 @@ class Tool:
         args.max_items = _count(arguments.get("max_items")) if "max_items" in extras else None
         args.all = args.max_items is not None
         args.pick = _keys(arguments.get("pick")) if "pick" in extras else None
-        args.query = None
+        args.extract = None
         return args
 
 
@@ -398,7 +398,7 @@ def add_mcp_commands(
 
 def refuse_output_options(args: argparse.Namespace) -> None:
     """Refuse options that shape a command's printed output: a tool call has its own."""
-    for name in ("output", "query", "pick"):
+    for name in ("output", "extract", "pick"):
         if getattr(args, name, None) is not None:
             raise CodapactError(f"--{name} does not apply to mcp; a tool call takes pick instead")
 
