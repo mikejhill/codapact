@@ -116,7 +116,9 @@ Request bodies are sent as JSON when the contract offers it, else as
 fields; binary fields become file parts; a bare binary body, or a list of files, is sent as
 parts named `file`),
 else as text or raw bytes. `*/*` sends raw bytes for a binary or schema-less body and JSON
-otherwise; a `*/*` response is read the same way. Binary values are `bytes`, a `str`, or a path (`os.PathLike`) in libraries, and
+otherwise; a `*/*` response is read the same way. A response declared only as another
+media type (`image/png`, `application/pdf`, XML) is a file: `bytes` in Python, `Uint8Array` in
+TypeScript, and [`--save FILE`](#saving-files) on the command line. In a request, binary values are `bytes`, a `str`, or a path (`os.PathLike`) in libraries, and
 `TEXT`, `@FILE` or `@-` (stdin) on the command line; a file is sent under its own name.
 
 ### Pinned contracts and `codapact sync`

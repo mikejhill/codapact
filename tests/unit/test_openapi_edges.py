@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from codapact.model import types as t
-from codapact.model.api import ParamLocation
+from codapact.model.api import HttpBinding, ParamLocation
 from tests.unit.test_sources import get, openapi, spec
 
 
@@ -174,9 +174,30 @@ def test_lenient_unsupported_schemas_become_any() -> None:
 
 
 def test_unsupported_response_media() -> None:
-    doc = spec(get(responses={"200": {"content": {"application/xml": {}}}}))
+    doc = spec(get(responses={"200": {"content": {"xml": {}}}}))
     api, _ = ok(doc, strict=False)
     assert api.operations == ()
+
+
+@pytest.mark.parametrize(
+    "media", ["image/png", "image/*", "application/pdf", "application/xml; charset=utf-8"]
+)
+def test_any_other_media_type_is_a_file(media: str) -> None:
+    content = {"content": {media: {"schema": {"type": "string"}}}}
+    api, _ = ok(spec(get(responses={"200": content, "404": content})))
+    operation = api.operations[0]
+    assert operation.result == t.Primitive(t.ScalarKind.BYTES, "binary")
+    binding = operation.binding(HttpBinding)
+    assert binding is not None
+    assert [(r.status, r.media_type) for r in binding.responses] == [("200", media), ("404", None)]
+    assert operation.errors[0].type is None
+
+
+def test_declared_json_and_text_win_over_a_file() -> None:
+    for other in ("application/json", "text/plain"):
+        content = {"application/pdf": {}, other: {"schema": {"type": "string"}}}
+        api, _ = ok(spec(get(responses={"200": {"content": content}})))
+        assert api.operations[0].result == t.Primitive(t.ScalarKind.STRING)
 
 
 def test_nullable_components_are_nullable_at_every_reference() -> None:

@@ -229,7 +229,7 @@ def test_merge_rules() -> None:
 
 def test_a_source_that_fails_stops_the_merge(tmp_path: Path) -> None:
     _write(tmp_path)
-    unsupported = {"get": {"responses": {"200": {"content": {"x/y": {}}}}}}
+    unsupported = {"get": {"responses": {"200": {"content": {"none": {}}}}}}
     (tmp_path / "wiki.json").write_text(
         json.dumps({**WIKI, "paths": {"/x": unsupported}}), encoding="utf-8"
     )

@@ -80,6 +80,8 @@ SCHEMA_KEYS_SUPPORTED = {
 MAX_DEFINITIONS = 20_000
 FORM_MEDIA = ("multipart/form-data", "application/x-www-form-urlencoded")
 JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
+FILE_MEDIA = re.compile(r"[\w.+-]+/(?:\*|[\w.+-]+)\s*(?:;.*)?\Z")
+"""Any media type or range (``image/*``) that names its main type."""
 
 
 class Unsupported(Exception):
@@ -617,8 +619,13 @@ class _Translator:
             rwhere = f"{where}.responses.{status}"
             content = response.get("content") if isinstance(response, dict) else None
             media, schema = self.pick_content(content or {}, rwhere)
-            if content and media is None:
-                self.unsupported("response media type is not supported", rwhere)
+            if content and media is None and str(status).startswith("2"):
+                # A file: an image, PDF, archive, or XML. An error body like this stays
+                # undeclared instead, and the runtime then shows it as the server's reason.
+                media = next((m for m in content if FILE_MEDIA.match(str(m))), None)
+                if media is None:
+                    self.unsupported("response media type is not supported", rwhere)
+                schema = {"type": "string", "format": "binary"}
             if str(status).startswith("2"):
                 if media is not None:
                     expr = self.expr(schema, type_base + "Response", rwhere)

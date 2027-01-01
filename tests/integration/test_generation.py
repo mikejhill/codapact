@@ -10,9 +10,11 @@ import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from codapact.core.net import HttpResponse
 from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.defaults import default_registry
 from codapact.pipeline.pipeline import Pipeline
@@ -22,9 +24,12 @@ from tests.support import (
     FakeTransport,
     Library,
     Petstore,
+    find_tsc,
+    generate_contract,
     node_with_strip_types,
     run_node,
     serve,
+    typecheck_typescript,
 )
 
 
@@ -216,6 +221,33 @@ def test_typescript_graphql_client(tmp_path: Path) -> None:
         "titles": ["The Dispossessed", "Earthsea"],
         "kinds": ["Book", "Book", "Author"],
     }
+
+
+@pytest.mark.skipif(NODE is None, reason="node >= 22.6 is not installed")
+def test_typescript_returns_a_file_byte_for_byte(tmp_path: Path) -> None:
+    def response(media: str) -> dict[str, Any]:
+        return {"200": {"description": "ok", "content": {media: {}}}}
+
+    contract = tmp_path / "openapi.json"
+    paths = {
+        "/photo": {"get": {"operationId": "getPhoto", "responses": response("image/png")}},
+        "/note": {"get": {"operationId": "getNote", "responses": response("text/plain")}},
+    }
+    contract.write_text(
+        json.dumps(
+            {"openapi": "3.0.3", "info": {"title": "Files", "version": "1"}, "paths": paths}
+        ),
+        encoding="utf-8",
+    )
+    generate_contract(contract, tmp_path / "out", package="files_api", targets=("typescript",))
+    source = next((tmp_path / "out").rglob("src/index.ts"))
+    if find_tsc() is not None:
+        typecheck_typescript(source.parents[1])
+    assert "Promise<Uint8Array>" in source.with_name("client.ts").read_text(encoding="utf-8")
+    body = b"\x89PNG\x00\xff"
+    with serve(lambda _: HttpResponse(200, {"Content-Type": "image/png"}, body)) as url:
+        result = run_node("files_smoke.ts", source, url)
+    assert result["photo"] == list(body) and isinstance(result["note"], str)
 
 
 TY = shutil.which("ty")

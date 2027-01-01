@@ -102,7 +102,7 @@ class HttpAdapter:
         media = (bound.media_type or "").lower()
         if bound.media_type is None or not response.body:
             return None
-        if "json" in media:
+        if is_json_media(media) or (media.startswith("text/") and "json" in media):
             return self._exchange.decode(parse_json(response, operation.name), expr, path)
         if media.startswith("text/"):
             header = response.header("content-type") or ""
