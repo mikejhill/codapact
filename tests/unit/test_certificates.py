@@ -589,7 +589,7 @@ def test_first_use_is_accepted_once(cli: Cli, site: Site) -> None:
     assert (code, json.loads(out), err) == (0, {"name": "me"}, "")
     assert f"The certificate of {site.origin} is not trusted" in cli.prompts
     assert f"  SHA-256: {site.shown}\n" in cli.prompts
-    assert "acme will trust exactly this certificate" in cli.prompts
+    assert "ask again only if it changes" in " ".join(cli.prompts.split())
     assert "public address" not in cli.prompts
     assert json.loads(cli.known.read_text())["servers"][site.origin]["sha256"] == site.sha256
     assert cli("me", answers="")[0] == 0 and cli.prompts == ""

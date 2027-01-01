@@ -1294,15 +1294,15 @@ class CliRuntime:
     def _ask_private(self, problem: PrivateAddressError) -> bool:
         """Ask whether to connect to a private server; anything but yes is No."""
         lines = [
-            f"{problem.server} has a private address ({', '.join(problem.addresses)}), and "
-            f"{self.program} connects to those only with your permission."
+            f"{problem.server} has a private address ({', '.join(problem.addresses)}). "
+            f"{self.program} asks before it first connects to a server like that."
         ]
         if problem.plaintext:
             lines.append(
                 "It uses plain HTTP: anyone on the network between can read what is sent, "
                 "credentials included."
             )
-        lines.append(f"If you accept, {self.program} will allow {problem.server}, no other server.")
+        lines.append("If you say yes, it will not ask about this server again.")
         return self._ask_server(lines, "Connect to this server? [y/N]")
 
     def _private_hint(self, args: argparse.Namespace, error: PrivateAddressError) -> str:
@@ -1408,8 +1408,11 @@ class CliRuntime:
                 "may be intercepting the connection."
             )
         lines.append(
-            f"If you accept, {self.program} will trust exactly this certificate for "
-            f"{problem.origin}" + (", in place of the old one." if changed else ".")
+            f"If you accept it, {self.program} will trust the new certificate for "
+            f"{problem.origin} in place of the old one."
+            if changed
+            else f"If you say yes, {self.program} will trust this certificate for "
+            f"{problem.origin} and ask again only if it changes."
         )
         if changed:
             return self._ask_server(

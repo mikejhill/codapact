@@ -58,7 +58,7 @@ def test_lines_break_between_words_only(monkeypatch: pytest.MonkeyPatch) -> None
     )
 
 
-@pytest.mark.parametrize(("width", "lines"), [(250, 3), (80, 5)])
+@pytest.mark.parametrize(("width", "lines"), [(250, 3), (80, 4)])
 def test_server_questions_fill_the_terminal(
     monkeypatch: pytest.MonkeyPatch, width: int, lines: int
 ) -> None:
