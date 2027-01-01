@@ -88,6 +88,7 @@ from codapact.runtime.oauth import TokenStore, default_store
 from codapact.runtime.picking import STEP, Picker, PickError, drop_keys, picker
 from codapact.runtime.picking import parse as parse_picks
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
+from codapact.runtime.terminal import wrap
 from codapact.runtime.trust import KnownServers, PrivateServers, parse_origin, parse_server
 
 EXIT_OK = 0
@@ -1293,15 +1294,15 @@ class CliRuntime:
     def _ask_private(self, problem: PrivateAddressError) -> bool:
         """Ask whether to connect to a private server; anything but yes is No."""
         lines = [
-            f"{problem.server} has a private address ({', '.join(problem.addresses)}), and "
-            f"{self.program} connects to those only with your permission."
+            f"{problem.server} has a private address ({', '.join(problem.addresses)}). "
+            f"{self.program} asks before it first connects to a server like that."
         ]
         if problem.plaintext:
             lines.append(
                 "It uses plain HTTP: anyone on the network between can read what is sent, "
                 "credentials included."
             )
-        lines.append(f"If you accept, {self.program} will allow {problem.server}, no other server.")
+        lines.append("If you say yes, it will not ask about this server again.")
         return self._ask_server(lines, "Connect to this server? [y/N]")
 
     def _private_hint(self, args: argparse.Namespace, error: PrivateAddressError) -> str:
@@ -1407,8 +1408,11 @@ class CliRuntime:
                 "may be intercepting the connection."
             )
         lines.append(
-            f"If you accept, {self.program} will trust exactly this certificate for "
-            f"{problem.origin}" + (", in place of the old one." if changed else ".")
+            f"If you accept it, {self.program} will trust the new certificate for "
+            f"{problem.origin} in place of the old one."
+            if changed
+            else f"If you say yes, {self.program} will trust this certificate for "
+            f"{problem.origin} and ask again only if it changes."
         )
         if changed:
             return self._ask_server(
@@ -1423,13 +1427,8 @@ class CliRuntime:
         lines: Sequence[str], question: str, accepting: frozenset[str] = frozenset({"y", "yes"})
     ) -> bool:
         """Show ``lines`` and ask ``question`` on the terminal; only ``accepting`` counts."""
-        text = "\n".join(
-            textwrap.fill(line, width=100, break_long_words=False, break_on_hyphens=False)
-            if not line.startswith(" ")
-            else line
-            for line in lines
-        )
-        sys.stderr.write(f"{text}\n{question} ")
+        text = wrap("\n".join([*lines, question]), sys.stderr)
+        sys.stderr.write(f"{text} ")
         sys.stderr.flush()
         # End of input is No.
         return sys.stdin.readline().strip().lower() in accepting
