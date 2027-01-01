@@ -37,6 +37,15 @@ CONTRACT = {
     "servers": [{"url": "http://127.0.0.1"}],
     "paths": {
         "/image": {"get": {"operationId": "getImage", "responses": FILE}},
+        "/photo": {
+            "get": {
+                "operationId": "getPhoto",
+                "responses": {
+                    **_returns("image/png", {"type": "string", "format": "binary"}),
+                    "404": {"description": "no", "content": {"application/xml": {}}},
+                },
+            }
+        },
         "/note": {"get": {"operationId": "getNote", "responses": FILE}},
         "/empty": {"get": {"operationId": "getEmpty", "responses": FILE}},
         "/exports": {"post": {"operationId": "createExport", "responses": FILE}},
@@ -124,6 +133,19 @@ def test_save_keeps_every_byte_and_says_where(cli: Cli, tmp_path: Path) -> None:
     code, out, _ = cli("get-image", "--save", str(target))
     assert code == 0 and target.read_bytes() == PNG
     assert json.loads(out) == {"saved": str(target), "bytes": len(PNG)}
+
+
+def test_a_response_declared_only_as_an_image_downloads(
+    cli: Cli, tmp_path: Path, generated: Any
+) -> None:
+    target = tmp_path / "photo.png"
+    assert cli("get-photo", "--save", str(target))[0] == 0
+    assert target.read_bytes() == PNG
+    assert json.loads(cli("describe", "get-photo")[1])["returns_file"] is True
+    reply = HttpResponse(404, {"Content-Type": "application/xml"}, b"<Code>NoSuchKey</Code>")
+    with serve(lambda _: reply) as url:
+        code, _, err = Cli(generated, url, [])("get-photo", "--save", str(tmp_path / "other"))
+    assert code == 1 and "NoSuchKey" in err and not (tmp_path / "other").exists()
 
 
 @pytest.mark.parametrize(
@@ -347,7 +369,7 @@ def test_the_generated_suite_reads_a_file_raw(generated: Any, tmp_path: Path) ->
         next(Path(generated.__file__).parents[2].rglob("e2e.json")).read_text(encoding="utf-8")
     )
     files = {case["name"] for case in suite["smoke"] if case.get("file")}
-    assert files == {"get-image", "get-note", "get-empty"}
+    assert files == {"get-image", "get-photo", "get-note", "get-empty"}
     fake = Fake({"get-image": (0, "\ufffdPNG", "")}, {"ZOO_E2E_LIVE": "1"})
     fake.run(Case("smoke", "get-image", {"run": ["get-image"], "file": True}), tmp_path)
     assert fake.calls[0][0][:2] == ["--output", "raw"]

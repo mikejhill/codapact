@@ -80,6 +80,8 @@ SCHEMA_KEYS_SUPPORTED = {
 MAX_DEFINITIONS = 20_000
 FORM_MEDIA = ("multipart/form-data", "application/x-www-form-urlencoded")
 JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
+FILE_MEDIA = re.compile(r"[\w.+-]+/(?:\*|[\w.+-]+)\s*(?:;.*)?\Z")
+"""Any media type or range (``image/*``) that names its main type."""
 
 
 class Unsupported(Exception):
@@ -541,13 +543,15 @@ class _Translator:
     def pick_content(self, content: Any, where: str) -> tuple[str | None, Any]:
         if not isinstance(content, dict) or not content:
             return None, None
+        # Compared without parameters, spaces, or case, as the runtimes do.
+        plain = {media: str(media).split(";")[0].strip().lower() for media in content}
         for media, entry in content.items():
-            if JSON_MEDIA.match(media):
+            if JSON_MEDIA.match(plain[media]):
                 return media, (entry or {}).get("schema", {})
         for media in content:
-            if media.startswith("text/"):
+            if plain[media].startswith("text/"):
                 return media, {"type": "string"}
-            if media == "application/octet-stream":
+            if plain[media] == "application/octet-stream":
                 return media, {"type": "string", "format": "binary"}
         if "*/*" in content:
             # Any media type: a schema with structure is JSON, anything else raw bytes.
@@ -617,8 +621,13 @@ class _Translator:
             rwhere = f"{where}.responses.{status}"
             content = response.get("content") if isinstance(response, dict) else None
             media, schema = self.pick_content(content or {}, rwhere)
-            if content and media is None:
-                self.unsupported("response media type is not supported", rwhere)
+            if content and media is None and str(status).startswith("2"):
+                # A file: an image, PDF, archive, or XML. An error body like this stays
+                # undeclared instead, and the runtime then shows it as the server's reason.
+                media = next((m for m in content if FILE_MEDIA.match(str(m))), None)
+                if media is None:
+                    self.unsupported("response media type is not supported", rwhere)
+                schema = {"type": "string", "format": "binary"}
             if str(status).startswith("2"):
                 if media is not None:
                     expr = self.expr(schema, type_base + "Response", rwhere)

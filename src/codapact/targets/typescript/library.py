@@ -24,6 +24,7 @@ from codapact.model.api import (
     Operation,
     PagePagination,
 )
+from codapact.model.rewrite import returns_bytes
 from codapact.model.types import (
     Enum,
     ListOf,
@@ -309,7 +310,10 @@ def _method(api: Api, method: Method) -> str:
     has_required = any(p.required for p in method.params)
     params_type = "{ " + "; ".join(fields) + " }" if fields else "Record<string, never>"
     default = "" if has_required else " = {}"
-    returns = _qualified(method.returns) if method.returns is not None else "void"
+    if returns_bytes(api, api.operation(method.operation)):
+        returns = "Uint8Array"  # the runtime hands a file over as it arrived
+    else:
+        returns = _qualified(method.returns) if method.returns is not None else "void"
     flat = []
     nested: dict[str, list[str]] = {}
     wrapped: dict[tuple[str, str], list[str]] = {}

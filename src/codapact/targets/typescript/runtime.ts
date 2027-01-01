@@ -323,7 +323,7 @@ export class Runtime {
   ): Promise<unknown> {
     let path = op.path;
     const query = new URLSearchParams();
-    const headers: Record<string, string> = { Accept: "application/json", ...this.options.headers, ...auth.headers };
+    const headers: Record<string, string> = { Accept: "application/json, text/plain;q=0.9, */*;q=0.8", ...this.options.headers, ...auth.headers };
     const cookies = [...auth.cookies];
     let body: string | undefined;
     for (const [param, location, wire, explode] of op.params) {
@@ -349,7 +349,7 @@ export class Runtime {
     const response = await this.send(op, this.baseUrl + path + (qs ? `?${qs}` : ""), { method: op.method, headers, body }, auth);
     const bound = match(op.responses, response.status);
     const ok = response.status >= 200 && response.status < 300;
-    const payload = await decode(response, bound?.[2] ?? "application/json");
+    const payload = await decode(response, bound?.[2] ?? "application/json", ok);
     if (ok && (!bound || bound[1] === "result")) return payload;
     throw new ApiError(op.name, response.status, bound && bound[1] !== "result" ? bound[1] : null, payload);
   }
@@ -435,10 +435,16 @@ function match(responses: HttpOperation["responses"], status: number) {
   return responses.find((r) => r[0] === "default");
 }
 
-async function decode(response: Response, media: string | null): Promise<unknown> {
+const JSON_MEDIA = /^application\/(?:[\w.+-]+\+)?json\s*(?:;|$)|^text\/.*json/i;
+
+async function decode(response: Response, media: string | null, ok = true): Promise<unknown> {
+  // A file, such as an image: reading it as text would ruin it.
+  if (ok && media && !JSON_MEDIA.test(media) && !/^text\//i.test(media)) {
+    return new Uint8Array(await response.arrayBuffer());
+  }
   const raw = await response.text();
   if (!raw) return undefined;
-  if (media && media.includes("json")) {
+  if (media && JSON_MEDIA.test(media)) {
     try {
       return JSON.parse(raw);
     } catch {
