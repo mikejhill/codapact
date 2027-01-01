@@ -31,14 +31,19 @@ def check_destination(name: str) -> Path:
         raise CodapactError(f"--save: {name} names a folder, not a file")
     # Windows only: a device, or "a.txt:b", which hides the data inside the file a.txt.
     reserved = getattr(os.path, "isreserved", None)
-    if reserved is not None and reserved(path.name):
+    if reserved is not None and reserved(name):
         raise CodapactError(f"--save: {name} is not a valid file name")
     if os.path.lexists(path):
         raise CodapactError(f"--save: {name} already exists; choose a new file name")
     if not path.parent.is_dir():
         raise CodapactError(f"--save: there is no folder {path.parent}")
     write_new(path, b"")
-    path.unlink()
+    try:
+        path.unlink()
+    except OSError as error:
+        raise CodapactError(
+            f"--save: {path} was created as a test and cannot be removed: {error.strerror}"
+        ) from None
     return path
 
 

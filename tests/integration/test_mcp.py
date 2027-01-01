@@ -345,6 +345,10 @@ def test_a_bug_or_a_file_result_does_not_end_the_server(
     assert "uvx petstore --save FILE pets get" in server.call("pets_get", {"pet_id": 1}).text
     assert server.call("pets_get", {"pet_id": 1}).text == "plain"
     assert "a file of 4 bytes" in server.call("pets_get", {"pet_id": 1}).text
+    monkeypatch.setattr(type(server.session.runtime), "saves_files", lambda _: False)
+    results.append(bytearray(b"\xff\x00"))
+    shown = server.call("pets_get", {"pet_id": 1}).text
+    assert shown.endswith("uvx petstore -o raw pets get ... > FILE")
 
 
 def test_failures_say_what_a_person_can_do(

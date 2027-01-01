@@ -2708,11 +2708,11 @@ class CliRuntime:
         if isinstance(result, bytes):
             data = result
         elif isinstance(result, str):
-            data = result.encode("utf-8")
+            data = result.encode("utf-8", JSON_ESCAPE)
         else:
             text = io.StringIO()
             render(result, fmt, text, compact=self.compact_json(args, text))
-            data = text.getvalue().encode("utf-8")
+            data = text.getvalue().encode("utf-8", JSON_ESCAPE)
         try:
             write_new(target, data)
         except CodapactError as error:

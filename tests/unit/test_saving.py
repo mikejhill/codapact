@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import sys
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -194,15 +195,16 @@ def test_text_in_another_encoding_prints_right_and_saves_as_sent(
         assert target.read_bytes() == body
 
 
-@pytest.mark.parametrize("kind", ["text/csv", "text/csv; charset=nonsense"])
+@pytest.mark.parametrize("kind", ["text/csv", "text/csv; charset=nonsense", "application/json"])
 def test_text_in_an_unknown_encoding_is_treated_as_a_file(
     generated: Any, tmp_path: Path, kind: str
 ) -> None:
-    code, out, err = _answers(generated, kind, LATIN, "get-report")
+    body = b'"caf\xe9"' if "json" in kind else LATIN
+    code, out, err = _answers(generated, kind, body, "get-report")
     assert code == 2 and out == "" and "--save FILE get-report" in err
     target = tmp_path / "r.csv"
-    assert _answers(generated, kind, LATIN, "get-report", "--save", str(target))[0] == 0
-    assert target.read_bytes() == LATIN
+    assert _answers(generated, kind, body, "get-report", "--save", str(target))[0] == 0
+    assert target.read_bytes() == body
 
 
 def test_utf8_text_wins_over_a_wrong_charset(generated: Any) -> None:
@@ -218,6 +220,30 @@ def test_a_windows_reserved_name_is_refused(
     with pytest.raises(CodapactError, match="not a valid file name"):
         saving.check_destination(str(tmp_path / "a.txt:b"))
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS alternate data streams")
+def test_a_stream_of_a_one_letter_file_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(CodapactError, match="not a valid file name"):
+        saving.check_destination(str(tmp_path / "x") + ":hidden")
+
+
+def test_a_folder_that_denies_deletion_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def deny(self: Path) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "unlink", deny)
+    with pytest.raises(CodapactError, match="cannot be removed: Permission denied"):
+        saving.check_destination(str(tmp_path / "x"))
+
+
+def test_a_lone_surrogate_is_saved_as_a_json_escape(generated: Any, tmp_path: Path) -> None:
+    target = tmp_path / "x"
+    body = b'[{"name":"\\ud800"}]'
+    code, _, _ = _answers(generated, "application/json", body, "list-items", "--save", str(target))
+    assert code == 0 and target.read_bytes() == body + b"\n"
 
 
 def test_built_in_commands_refuse_save(cli: Cli, tmp_path: Path) -> None:

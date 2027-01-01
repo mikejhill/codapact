@@ -107,6 +107,8 @@ class HttpAdapter:
         if media.startswith("text/"):
             header = response.header("content-type") or ""
             text = decode_text(response.body, header)
+            if isinstance(text, WireText) and text.lossy:
+                return text
             sent = header.split(";")[0].strip().lower()
             if sent == "application/json" or sent.endswith("+json"):
                 # A string the server sent as JSON ("ready"): the value, not its quotes.
