@@ -2,6 +2,17 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.30.0](https://github.com/mikejhill/codapact/compare/v0.29.0...v0.30.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* generated TypeScript clients return Uint8Array instead of string for application/octet-stream responses, which decoding as text ruined.
+
+### Features
+
+* generate commands for image, PDF and other file responses ([#170](https://github.com/mikejhill/codapact/issues/170)) ([f72220e](https://github.com/mikejhill/codapact/commit/f72220e06b93b39ff12c7963de4d1152c256762d))
+
 ## [0.29.0](https://github.com/mikejhill/codapact/compare/v0.28.0...v0.29.0) (2027-01-01)
 
 
