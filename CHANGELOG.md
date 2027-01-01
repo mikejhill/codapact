@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.28.0](https://github.com/mikejhill/codapact/compare/v0.27.1...v0.28.0) (2027-01-01)
+
+
+### Features
+
+* download files with --save and stop ruining them in printed output ([#167](https://github.com/mikejhill/codapact/issues/167)) ([2111da8](https://github.com/mikejhill/codapact/commit/2111da8b66373e2364cd89b35d56f63d18b731a6))
+
 ## [0.27.1](https://github.com/mikejhill/codapact/compare/v0.27.0...v0.27.1) (2027-01-01)
 
 
