@@ -28,7 +28,7 @@ from codapact.model.types import (
     TypeExpr,
     Union,
 )
-from codapact.runtime.errors import NEEDS_ONE_OF, ValidationError
+from codapact.runtime.errors import ValidationError
 
 
 class Codec:
@@ -200,7 +200,8 @@ class Codec:
         if encode:
             for group in record.requires_one_of:
                 if not any(f.name in group and f.wire in result for f in record.fields):
-                    raise ValidationError(path, f"{NEEDS_ONE_OF}{', '.join(group)}")
+                    message = f"needs at least one of {', '.join(group)}"
+                    raise ValidationError(path, message, group)
         extra = {k: v for k, v in value.items() if k not in consumed}
         if extra:
             if record.additional is not None:

@@ -75,7 +75,6 @@ from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES, RuntimeClient
 from codapact.runtime.credentials import cli_auth as build_cli_auth
 from codapact.runtime.credentials import field_specs, field_variable, scheme_settings
 from codapact.runtime.errors import (
-    NEEDS_ONE_OF,
     ApiError,
     AuthError,
     GraphQLResponseError,
@@ -2953,9 +2952,8 @@ def describe_invalid(
     if options and detail == "is required":
         needed = [group for group in groups if set(group) <= set(options)] or [options]
         return f"requires {', and '.join(' or '.join(group) for group in needed)}"
-    if detail.startswith(NEEDS_ONE_OF):
-        names = detail.removeprefix(NEEDS_ONE_OF).split(", ")
-        found = [flags.get(f"{key}.{name}") for name in names]
+    if error.needs_one_of:
+        found = [flags.get(f"{key}.{name}") for name in error.needs_one_of]
         if all(found):
             return f"requires {' or '.join(map(str, found))}"
     return str(error)
