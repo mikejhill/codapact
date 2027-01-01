@@ -60,6 +60,7 @@ from codapact.model.api import (
     AuthRequirement,
     AuthScheme,
 )
+from codapact.model.rewrite import returns_bytes
 from codapact.runtime import cli_auth, cli_tools, mcp_tools
 from codapact.runtime import skill as skills
 from codapact.runtime.abstractions import CallContext, Credential, Next, Secret
@@ -88,6 +89,8 @@ from codapact.runtime.oauth import TokenStore, default_store
 from codapact.runtime.picking import STEP, Picker, PickError, drop_keys, picker
 from codapact.runtime.picking import parse as parse_picks
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
+from codapact.runtime.protocols.http import WireText
+from codapact.runtime.saving import SAVE_DEST, check_destination, is_text, write_new
 from codapact.runtime.terminal import wrap
 from codapact.runtime.trust import KnownServers, PrivateServers, parse_origin, parse_server
 
@@ -732,6 +735,26 @@ class CliRuntime:
             add_options = extension_method(extension, "add_options")
             if add_options is not None:
                 add_options(group, hidden)
+        # Last, and with its own ``dest``: an extension that already has --save keeps it.
+        if "save" not in shadowed and "--save" not in parser._option_string_actions:
+            group.add_argument(
+                "--save",
+                dest=SAVE_DEST,
+                default=keep,
+                metavar="FILE",
+                help=text(
+                    "write the result to this new file instead of printing it; the way to "
+                    "download a file (an existing file is never replaced)"
+                ),
+            )
+
+    def saves_files(self) -> bool:
+        """Whether ``--save`` is the built-in option, not one an extension defines."""
+        if not self.extensions:
+            return True
+        parser = argparse.ArgumentParser(add_help=False)
+        self.add_global_options(parser)
+        return any(action.dest == SAVE_DEST for action in parser._actions)
 
     def global_help(self) -> str:
         """Return the reminder of global options shown on every command's help."""
@@ -740,7 +763,7 @@ class CliRuntime:
             "--dry-run, -v/--verbose, "
             "--error-format {text,json}, --base-url URL, --timeout SECONDS, --profile NAME, "
             "--config FILE, "
-            "--allow-private, --insecure, --response-validation {strict,warn,off}"
+            "--allow-private, --insecure, --response-validation {strict,warn,off}, --save FILE"
         )
         body = textwrap.fill(
             options,
@@ -752,12 +775,23 @@ class CliRuntime:
         )
         return f"global options (details: {self.program} --help):\n{body}"
 
-    def command_epilog(self, examples: Sequence[str], shadows: Sequence[str] = ()) -> str:
+    def command_epilog(
+        self,
+        examples: Sequence[str],
+        shadows: Sequence[str] = (),
+        *,
+        returns_file: bool = False,
+    ) -> str:
         """Return a command's help epilog: examples, then the global options reminder.
 
-        ``shadows`` names global options whose plain flag is an API parameter here.
+        ``shadows`` names global options whose plain flag is an API parameter here;
+        ``returns_file`` says that the result is bytes, which may not be printable.
         """
         lines = ["examples:", *(f"  {example}" for example in examples), ""] if examples else []
+        if returns_file:
+            how = "--save FILE COMMAND ..." if self.saves_files() else "-o raw COMMAND ... > FILE"
+            note = f"Returns a file: download it with {self.program} {how}"
+            lines += [textwrap.fill(note, width=78, break_on_hyphens=False), ""]
         if shadows:
             mine = ", ".join(f"--{name}" for name in shadows)
             one = len(shadows) == 1
@@ -1909,6 +1943,8 @@ class CliRuntime:
         try:
             try:
                 self._guard_saved_state(name, args)
+                if getattr(args, SAVE_DEST, None) is not None:
+                    raise CodapactError(f"--save does not apply to {name}")
             except CodapactError as error:
                 return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
             if name == "completion":
@@ -1958,6 +1994,19 @@ class CliRuntime:
                         "Errors print to stderr; --error-format json makes them one JSON object.",
                         "JSON arguments accept inline JSON, @file, or @- for stdin.",
                         "--dry-run prints the HTTP request without sending it.",
+                        *(
+                            [
+                                "Commands with returns_file return bytes, such as an image: "
+                                + (
+                                    "--save FILE downloads them to a new file. Without it, "
+                                    if self.saves_files()
+                                    else "-o raw prints them as they are. Without it, "
+                                )
+                                + "bytes that are not text are an error."
+                            ]
+                            if any(returns_bytes(api, op) for op in api.operations)
+                            else []
+                        ),
                         (
                             "A command's shadowed_globals lists global options whose flag "
                             "is one of its API parameters; give those before the command name."
@@ -2548,6 +2597,9 @@ class CliRuntime:
             self.apply_defaults(args)
             fmt = self.output_format(args)
             self._guard_read_only(args)
+            save = getattr(args, SAVE_DEST, None)
+            target = check_destination(save) if save is not None else None
+            self.compact_json(args, out)  # a bad setting fails before the request
             slim = self.slim if self.slim and self._switch(args, "slim") else ()
             client = make_client(self._client_options(args, err))
             query = getattr(args, "query", None)
@@ -2562,10 +2614,12 @@ class CliRuntime:
                     warnings.simplefilter("always", ResponseValidationWarning)
                     try:
                         result = handler(client, args)
+                        if isinstance(result, bytearray):
+                            result = bytes(result)
                         if isinstance(result, Iterable) and not isinstance(
                             result, dict | list | str | bytes
                         ):
-                            if fmt == "jsonl" and not query:
+                            if fmt == "jsonl" and not query and target is None:
                                 streamed = True
                                 keep = self._picker(args, items=True)
                                 for item in result:
@@ -2619,8 +2673,61 @@ class CliRuntime:
             if isinstance(error, UntrustedCertificateError):
                 return self._certificate_error(args, error, err)
             return self.failure(error, args).emit(p, err)
+        if isinstance(result, WireText):
+            exact = result.lossy or target is not None or fmt == "raw"
+            result = result.raw if exact else str(result)
+        if target is not None:
+            return self._save(args, result, fmt, target, out, err)
+        if isinstance(result, bytes) and fmt != "raw" and not is_text(result):
+            words = getattr(args, "command_words", "") or "COMMAND"
+            return Failure(
+                "usage",
+                f"the result is a file of {len(result)} bytes, which cannot be printed as text"
+                + self._already_sent(args),
+                EXIT_USAGE,
+                hint=f"save it with {p} --save FILE {words} ..."
+                if self.saves_files()
+                else f"{p} -o raw {words} ... writes it to stdout as it is",
+            ).emit(p, err)
         render(result, fmt, out, compact=self.compact_json(args, out))
         return EXIT_OK
+
+    def _save(
+        self,
+        args: argparse.Namespace,
+        result: Any,
+        fmt: str,
+        target: Path,
+        out: TextIO,
+        err: TextIO,
+    ) -> int:
+        """Write the result to ``target`` and print where it went.
+
+        Bytes and text are written as they are, anything else in the output format.
+        """
+        if isinstance(result, bytes):
+            data = result
+        elif isinstance(result, str):
+            data = result.encode("utf-8", JSON_ESCAPE)
+        else:
+            text = io.StringIO()
+            render(result, fmt, text, compact=self.compact_json(args, text))
+            data = text.getvalue().encode("utf-8", JSON_ESCAPE)
+        try:
+            write_new(target, data)
+        except CodapactError as error:
+            message = f"{error}{self._already_sent(args)}"
+            return Failure("usage", message, EXIT_USAGE).emit(self.program, err)
+        saved = {"saved": str(target.absolute()), "bytes": len(data)}
+        render(saved, fmt, out, compact=self.compact_json(args, out))
+        return EXIT_OK
+
+    @staticmethod
+    def _already_sent(args: argparse.Namespace) -> str:
+        """Warn that a command whose result was lost has already changed data."""
+        if (getattr(args, "meta", None) or {}).get("read_only", True):
+            return ""
+        return "; the request was already sent, so running it again repeats the change"
 
     def _picked(
         self,
@@ -3017,7 +3124,7 @@ def render(value: Any, fmt: str, out: TextIO, *, compact: bool = False) -> None:
             out.write(value if value.endswith("\n") else value + "\n")
         return
     if isinstance(value, bytes):
-        value = value.decode("utf-8", errors="replace")
+        value = value.decode("utf-8")  # never replace characters: that ruins a file
     if fmt == "jsonl":
         items = value if isinstance(value, list) else (_rows(value) or [value])
         for item in items:

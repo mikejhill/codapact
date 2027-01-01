@@ -47,7 +47,7 @@ from codapact.runtime.mcp_tools import (
 )
 from codapact.runtime.picking import Picker, PickError, drop_keys, parse, picker
 from codapact.runtime.protocols.base import MISMATCHES
-from codapact.runtime.protocols.http import redact_secrets
+from codapact.runtime.protocols.http import WireText, redact_secrets
 
 MAX_PARALLEL = 8
 MAX_FOUND = 20
@@ -189,6 +189,8 @@ class Session:
         hooks = (*self.runtime._call_hooks(args), OnlyOperation(str(tool.meta.get("operation"))))
         client = self.make_client({**options, "hooks": hooks})
         result = tool.leaf.parser.get_default("handler")(client, args)
+        if isinstance(result, bytearray):
+            result = bytes(result)
         if isinstance(result, Iterable) and not isinstance(result, dict | list | str | bytes):
             return self._first_items(result, tool, args.pick)
         keep = self._picker(tool, args.pick)
@@ -238,13 +240,18 @@ class Session:
     def _text(self, result: Any, tool: Tool) -> str:
         if result is None:
             return "done; the API returned no content"
+        if isinstance(result, WireText) and result.lossy:
+            result = result.raw
         if isinstance(result, bytes):
             try:
                 return result.decode("utf-8")
             except UnicodeDecodeError:
+                built_in = self.runtime.saves_files()
+                line = self.command(("--save FILE " if built_in else "-o raw ") + tool.command)
+                line += " ..." if built_in else " ... > FILE"
                 return (
                     f"the result is a file of {len(result)} bytes, which cannot be shown here; "
-                    f"in a terminal: {self.command(tool.command)} ... -o raw > FILE"
+                    f"in a terminal: {line}"
                 )
         return result if isinstance(result, str) else _json(result)
 

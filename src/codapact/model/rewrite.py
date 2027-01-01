@@ -30,6 +30,14 @@ from codapact.model.types import (
 )
 
 
+def returns_bytes(api: Api, operation: Operation | None) -> bool:
+    """Whether the operation's result is raw bytes, such as a file download."""
+    if operation is None or operation.result is None:
+        return False
+    found = unwrap(api, operation.result)
+    return isinstance(found, Primitive) and found.scalar is ScalarKind.BYTES
+
+
 def unwrap(api: Api, expr: TypeExpr) -> TypeExpr:
     """Strip ``Nullable`` and follow references to aliases until something else remains."""
     seen: set[str] = set()

@@ -41,6 +41,7 @@ from codapact.model.api import (
     Param,
     login_check_problem,
 )
+from codapact.model.rewrite import returns_bytes
 from codapact.model.types import (
     Enum,
     Field,
@@ -372,6 +373,8 @@ def describe_command(
     }
     if meta.get("deprecated"):
         entry["deprecated"] = True
+    if api is not None and returns_bytes(api, _operation(api, str(meta.get("operation")))):
+        entry["returns_file"] = True
     if leaf.parser.description and leaf.parser.description != leaf.help:
         paragraphs = leaf.parser.description.split("\n\n")
         entry["description"] = "\n\n".join(" ".join(p.split()) for p in paragraphs)
