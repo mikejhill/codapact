@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.27.1](https://github.com/mikejhill/codapact/compare/v0.27.0...v0.27.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* make sign-in questions wrap and read well ([#164](https://github.com/mikejhill/codapact/issues/164)) ([5887dfe](https://github.com/mikejhill/codapact/commit/5887dfecfe1ac1133fcd6a09854c6152cd83a906))
+
 ## [0.27.0](https://github.com/mikejhill/codapact/compare/v0.26.0...v0.27.0) (2026-12-31)
 
 
