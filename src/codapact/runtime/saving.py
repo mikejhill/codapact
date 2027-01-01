@@ -12,18 +12,33 @@ from pathlib import Path
 
 from codapact.core.errors import CodapactError
 
-__all__ = ["check_destination", "is_text", "write_new"]
+__all__ = ["SAVE_DEST", "check_destination", "is_text", "write_new"]
+
+SAVE_DEST = "codapact_save_file"
+"""Where argparse keeps ``--save``: a name no extension's own option ends up with."""
 
 
 def check_destination(name: str) -> Path:
-    """Return the path to save to; refuse, before any request, one that cannot be created."""
+    """Return the path to save to; refuse, before any request, one that cannot be created.
+
+    The file is created and removed again, which finds what only the file system knows: a
+    name it does not take, or a folder that may not be written to.
+    """
     path = Path(name)
     if name in ("", "-"):
         raise CodapactError("--save needs a file name; -o raw writes to stdout")
+    if name.endswith(tuple(s for s in (os.sep, os.altsep) if s)):
+        raise CodapactError(f"--save: {name} names a folder, not a file")
+    # Windows only: a device, or "a.txt:b", which hides the data inside the file a.txt.
+    reserved = getattr(os.path, "isreserved", None)
+    if reserved is not None and reserved(path.name):
+        raise CodapactError(f"--save: {name} is not a valid file name")
     if os.path.lexists(path):
         raise CodapactError(f"--save: {name} already exists; choose a new file name")
     if not path.parent.is_dir():
         raise CodapactError(f"--save: there is no folder {path.parent}")
+    write_new(path, b"")
+    path.unlink()
     return path
 
 

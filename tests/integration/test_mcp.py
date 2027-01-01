@@ -32,6 +32,7 @@ from codapact.pipeline.pipeline import Pipeline
 from codapact.runtime import mcp_server, mcp_tools
 from codapact.runtime.errors import ApiError, GraphQLResponseError, UntrustedCertificateError
 from codapact.runtime.mcp_server import Catalog
+from codapact.runtime.protocols.http import decode_text
 from tests.integration.test_cli_conformance import EXAMPLES, Example, sample
 from tests.support import Petstore, generate_contract, import_generated, json_response, serve
 
@@ -328,6 +329,7 @@ def test_a_bug_or_a_file_result_does_not_end_the_server(
     server = catalog(petstore[1], err=err)
     tool = server.tools["pets_get"]
     results: list[Any] = [RuntimeError("secret detail"), b"text", b"\xff\x00", "plain"]
+    results.append(decode_text(b"caf\xe9", "text/csv"))
 
     def handler(_client: Any, _args: Any) -> Any:
         result = results.pop(0)
@@ -342,6 +344,7 @@ def test_a_bug_or_a_file_result_does_not_end_the_server(
     assert server.call("pets_get", {"pet_id": 1}).text == "text"
     assert "uvx petstore --save FILE pets get" in server.call("pets_get", {"pet_id": 1}).text
     assert server.call("pets_get", {"pet_id": 1}).text == "plain"
+    assert "a file of 4 bytes" in server.call("pets_get", {"pet_id": 1}).text
 
 
 def test_failures_say_what_a_person_can_do(

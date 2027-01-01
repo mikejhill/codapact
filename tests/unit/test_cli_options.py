@@ -181,7 +181,7 @@ GLOBALS = {
         "_StoreAction",
     ),
     ("--save",): (
-        "save_to",
+        "codapact_save_file",
         "write the result to this new file instead of printing it; the way to "
         "download a file (an existing file is never replaced)",
         "FILE",

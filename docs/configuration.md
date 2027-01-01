@@ -390,11 +390,13 @@ codapact-acme attachments get 42 --save photo.png
   after `--query` and `--pick`.
 - An existing file is never replaced, and a missing folder is not created. Both are errors
   before the request is sent.
+- Built-in commands (`describe`, `auth`, ...) refuse it.
 - It works in read-only mode, which protects the API's data, not local files.
 - Use it instead of `-o raw > FILE`: Windows PowerShell 5.1 re-encodes redirected output.
 
 Without `--save` or `-o raw`, a result that is not valid UTF-8 text is an error (exit `2`),
-because printing it would ruin it. `describe` marks commands that return bytes
+because printing it would ruin it. Text in the charset its `Content-Type` names is printed
+as UTF-8 and saved as it was sent. `describe` marks commands that return bytes
 `"returns_file": true`, and their `--help` names `--save`.
 
 An extension in `cli.extensions` that defines its own `--save` replaces this one.

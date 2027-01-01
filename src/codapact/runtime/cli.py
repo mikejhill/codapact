@@ -89,7 +89,8 @@ from codapact.runtime.oauth import TokenStore, default_store
 from codapact.runtime.picking import STEP, Picker, PickError, drop_keys, picker
 from codapact.runtime.picking import parse as parse_picks
 from codapact.runtime.profiles import ProfileIndex, ProfileStore, check_profile_name
-from codapact.runtime.saving import check_destination, is_text, write_new
+from codapact.runtime.protocols.http import WireText
+from codapact.runtime.saving import SAVE_DEST, check_destination, is_text, write_new
 from codapact.runtime.terminal import wrap
 from codapact.runtime.trust import KnownServers, PrivateServers, parse_origin, parse_server
 
@@ -738,7 +739,7 @@ class CliRuntime:
         if "save" not in shadowed and "--save" not in parser._option_string_actions:
             group.add_argument(
                 "--save",
-                dest="save_to",
+                dest=SAVE_DEST,
                 default=keep,
                 metavar="FILE",
                 help=text(
@@ -746,6 +747,14 @@ class CliRuntime:
                     "download a file (an existing file is never replaced)"
                 ),
             )
+
+    def saves_files(self) -> bool:
+        """Whether ``--save`` is the built-in option, not one an extension defines."""
+        if not self.extensions:
+            return True
+        parser = argparse.ArgumentParser(add_help=False)
+        self.add_global_options(parser)
+        return any(action.dest == SAVE_DEST for action in parser._actions)
 
     def global_help(self) -> str:
         """Return the reminder of global options shown on every command's help."""
@@ -780,7 +789,8 @@ class CliRuntime:
         """
         lines = ["examples:", *(f"  {example}" for example in examples), ""] if examples else []
         if returns_file:
-            note = f"Returns a file: download it with {self.program} --save FILE COMMAND ..."
+            how = "--save FILE COMMAND ..." if self.saves_files() else "-o raw COMMAND ... > FILE"
+            note = f"Returns a file: download it with {self.program} {how}"
             lines += [textwrap.fill(note, width=78, break_on_hyphens=False), ""]
         if shadows:
             mine = ", ".join(f"--{name}" for name in shadows)
@@ -1933,6 +1943,8 @@ class CliRuntime:
         try:
             try:
                 self._guard_saved_state(name, args)
+                if getattr(args, SAVE_DEST, None) is not None:
+                    raise CodapactError(f"--save does not apply to {name}")
             except CodapactError as error:
                 return emit_error(self.program, "usage", str(error), EXIT_USAGE, err)
             if name == "completion":
@@ -1985,8 +1997,12 @@ class CliRuntime:
                         *(
                             [
                                 "Commands with returns_file return bytes, such as an image: "
-                                "--save FILE downloads them to a new file. Without it, bytes "
-                                "that are not text are an error."
+                                + (
+                                    "--save FILE downloads them to a new file. Without it, "
+                                    if self.saves_files()
+                                    else "-o raw prints them as they are. Without it, "
+                                )
+                                + "bytes that are not text are an error."
                             ]
                             if any(returns_bytes(api, op) for op in api.operations)
                             else []
@@ -2581,8 +2597,9 @@ class CliRuntime:
             self.apply_defaults(args)
             fmt = self.output_format(args)
             self._guard_read_only(args)
-            save = getattr(args, "save_to", None)
+            save = getattr(args, SAVE_DEST, None)
             target = check_destination(save) if save is not None else None
+            self.compact_json(args, out)  # a bad setting fails before the request
             slim = self.slim if self.slim and self._switch(args, "slim") else ()
             client = make_client(self._client_options(args, err))
             query = getattr(args, "query", None)
@@ -2597,6 +2614,8 @@ class CliRuntime:
                     warnings.simplefilter("always", ResponseValidationWarning)
                     try:
                         result = handler(client, args)
+                        if isinstance(result, bytearray):
+                            result = bytes(result)
                         if isinstance(result, Iterable) and not isinstance(
                             result, dict | list | str | bytes
                         ):
@@ -2654,6 +2673,9 @@ class CliRuntime:
             if isinstance(error, UntrustedCertificateError):
                 return self._certificate_error(args, error, err)
             return self.failure(error, args).emit(p, err)
+        if isinstance(result, WireText):
+            exact = result.lossy or target is not None or fmt == "raw"
+            result = result.raw if exact else str(result)
         if target is not None:
             return self._save(args, result, fmt, target, out, err)
         if isinstance(result, bytes) and fmt != "raw" and not is_text(result):
@@ -2663,7 +2685,9 @@ class CliRuntime:
                 f"the result is a file of {len(result)} bytes, which cannot be printed as text"
                 + self._already_sent(args),
                 EXIT_USAGE,
-                hint=f"save it with {p} --save FILE {words} ...",
+                hint=f"save it with {p} --save FILE {words} ..."
+                if self.saves_files()
+                else f"{p} -o raw {words} ... writes it to stdout as it is",
             ).emit(p, err)
         render(result, fmt, out, compact=self.compact_json(args, out))
         return EXIT_OK

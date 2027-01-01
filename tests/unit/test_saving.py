@@ -152,6 +152,8 @@ def test_a_bad_destination_fails_before_the_request(cli: Cli, tmp_path: Path) ->
         (str(tmp_path / "no" / "x"), "there is no folder"),
         ("-", "-o raw writes to stdout"),
         ("", "needs a file name"),
+        (str(tmp_path / "new") + "/", "names a folder"),
+        (str(tmp_path / ("n" * 300)), "cannot create"),
     ):
         code, _, err = cli("--save", name, "create-export")
         assert code == 2 and problem in err
@@ -167,6 +169,74 @@ def test_a_failed_write_is_reported(
     monkeypatch.setattr("codapact.runtime.cli.write_new", fail)
     code, out, err = cli("--save", str(tmp_path / "x"), "create-export")
     assert code == 2 and out == "" and "disk full; the request was already sent" in err
+
+
+LATIN = b"caf\xe9,\r\n"
+
+
+def _answers(module: Any, kind: str, body: bytes, *argv: str) -> tuple[int, str, str]:
+    with serve(lambda _: HttpResponse(200, {"Content-Type": kind}, body)) as url:
+        return Cli(module, url, [])(*argv)
+
+
+def test_text_in_another_encoding_prints_right_and_saves_as_sent(
+    generated: Any, tmp_path: Path
+) -> None:
+    for number, (charset, body) in enumerate(
+        (("ISO-8859-1", LATIN), ('"utf-16"', "café,\r\n".encode("utf-16")))
+    ):
+        kind = f"text/csv; charset={charset}"
+        for fmt in ("json", "yaml"):
+            code, out, _ = _answers(generated, kind, body, "-o", fmt, "get-report")
+            assert code == 0 and "café," in out
+        target = tmp_path / str(number)
+        assert _answers(generated, kind, body, "get-report", "--save", str(target))[0] == 0
+        assert target.read_bytes() == body
+
+
+@pytest.mark.parametrize("kind", ["text/csv", "text/csv; charset=nonsense"])
+def test_text_in_an_unknown_encoding_is_treated_as_a_file(
+    generated: Any, tmp_path: Path, kind: str
+) -> None:
+    code, out, err = _answers(generated, kind, LATIN, "get-report")
+    assert code == 2 and out == "" and "--save FILE get-report" in err
+    target = tmp_path / "r.csv"
+    assert _answers(generated, kind, LATIN, "get-report", "--save", str(target))[0] == 0
+    assert target.read_bytes() == LATIN
+
+
+def test_utf8_text_wins_over_a_wrong_charset(generated: Any) -> None:
+    body = "café".encode()
+    out = _answers(generated, "text/csv; charset=iso-8859-1", body, "get-report")[1]
+    assert json.loads(out) == "café"
+
+
+def test_a_windows_reserved_name_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("os.path.isreserved", lambda name: ":" in name, raising=False)
+    with pytest.raises(CodapactError, match="not a valid file name"):
+        saving.check_destination(str(tmp_path / "a.txt:b"))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_built_in_commands_refuse_save(cli: Cli, tmp_path: Path) -> None:
+    code, out, err = cli("describe", "get-image", "--save", str(tmp_path / "x"))
+    assert code == 2 and out == "" and "--save does not apply to describe" in err
+
+
+def test_a_bad_json_style_fails_before_the_request(cli: Cli, tmp_path: Path) -> None:
+    argv = ("--allow-private", "--base-url", cli.url, "create-export")
+    env = {f"{cli.module.RUNTIME.env_prefix}_JSON_STYLE": "odd"}
+    code, _, err = _run(cli.module, *argv, "--save", str(tmp_path / "x"), env=env)
+    assert code == 2 and "json style must be" in err and cli.paths == []
+
+
+def test_a_bytearray_is_bytes(generated: Any, tmp_path: Path) -> None:
+    runtime = dataclasses.replace(generated.RUNTIME, environ={"XDG_CONFIG_HOME": "/nonexistent"})
+    args = argparse.Namespace(**{saving.SAVE_DEST: str(tmp_path / "x")})
+    code = runtime.run(args, lambda options: None, lambda client, args: bytearray(PNG))
+    assert code == 0 and (tmp_path / "x").read_bytes() == PNG
 
 
 def test_dry_run_saves_nothing(cli: Cli, tmp_path: Path) -> None:
@@ -200,7 +270,9 @@ def test_an_extension_with_its_own_save_keeps_it(
     monkeypatch.setattr("codapact.runtime.cli.load_extension", lambda spec, runtime: Saves())
     runtime = dataclasses.replace(generated.RUNTIME, extensions=("own:factory",))
     args = runtime.parse(runtime.parser(), ["--save", "x"])
-    assert args.save == "x" and not hasattr(args, "save_to")
+    assert args.save == "x" and not hasattr(args, saving.SAVE_DEST)
+    assert not runtime.saves_files() and generated.RUNTIME.saves_files()
+    assert "-o raw COMMAND ... > FILE" in runtime.command_epilog([], returns_file=True)
 
 
 def test_write_new_never_replaces_and_cleans_up(

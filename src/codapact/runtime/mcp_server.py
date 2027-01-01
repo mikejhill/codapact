@@ -47,7 +47,7 @@ from codapact.runtime.mcp_tools import (
 )
 from codapact.runtime.picking import Picker, PickError, drop_keys, parse, picker
 from codapact.runtime.protocols.base import MISMATCHES
-from codapact.runtime.protocols.http import redact_secrets
+from codapact.runtime.protocols.http import WireText, redact_secrets
 
 MAX_PARALLEL = 8
 MAX_FOUND = 20
@@ -238,13 +238,16 @@ class Session:
     def _text(self, result: Any, tool: Tool) -> str:
         if result is None:
             return "done; the API returned no content"
+        if isinstance(result, WireText) and result.lossy:
+            result = result.raw
         if isinstance(result, bytes):
             try:
                 return result.decode("utf-8")
             except UnicodeDecodeError:
+                save = "--save FILE " if self.runtime.saves_files() else "-o raw "
                 return (
                     f"the result is a file of {len(result)} bytes, which cannot be shown here; "
-                    f"in a terminal: {self.command('--save FILE ' + tool.command)} ..."
+                    f"in a terminal: {self.command(save + tool.command)} ..."
                 )
         return result if isinstance(result, str) else _json(result)
 
