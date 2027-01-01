@@ -340,7 +340,7 @@ def test_a_bug_or_a_file_result_does_not_end_the_server(
     assert failed.failed and "RuntimeError" in failed.text and "secret" not in failed.text
     assert "secret detail" in err.getvalue()
     assert server.call("pets_get", {"pet_id": 1}).text == "text"
-    assert "uvx petstore pets get" in server.call("pets_get", {"pet_id": 1}).text
+    assert "uvx petstore --save FILE pets get" in server.call("pets_get", {"pet_id": 1}).text
     assert server.call("pets_get", {"pet_id": 1}).text == "plain"
 
 
@@ -817,7 +817,7 @@ def test_config_keeps_the_safety_options(petstore: tuple[Path, Any]) -> None:
     words = json.loads(out)["mcpServers"]["petstore"]["args"]
     given = ["--dry-run", "--timeout", "5.0", "--read-only"]
     assert words[-8:] == [*given, "mcp", "serve", "--tools", "auto"]
-    for flags in (("--pick", "id"), ("--query", "items"), ("-o", "table")):
+    for flags in (("--pick", "id"), ("--query", "items"), ("-o", "table"), ("--save", "x")):
         assert "does not apply to mcp" in run_cli(cli, "mcp", "serve", *flags)[2]
 
 

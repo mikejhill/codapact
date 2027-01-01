@@ -401,6 +401,8 @@ def refuse_output_options(args: argparse.Namespace) -> None:
     for name in ("output", "query", "pick"):
         if getattr(args, name, None) is not None:
             raise CodapactError(f"--{name} does not apply to mcp; a tool call takes pick instead")
+    if getattr(args, "save_to", None) is not None:
+        raise CodapactError("--save does not apply to mcp; a tool call returns its result")
 
 
 def passed_on(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[str]:

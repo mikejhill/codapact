@@ -16,6 +16,7 @@ from codapact.commands.model import Arg, ArgKind, Command, CommandTree, Group
 from codapact.core.errors import PluginError, expect
 from codapact.core.naming import Name, env_variable
 from codapact.model.api import Api, AuthKind, login_check_problem
+from codapact.model.rewrite import returns_bytes
 from codapact.model.settings import check_setting_variables
 from codapact.model.types import ListOf, Nullable, Record, Ref, ScalarKind, TypeExpr
 from codapact.plugins.protocol import GeneratedFile, GenerationRequest, GenerationResponse
@@ -420,7 +421,12 @@ def render_cli(
     parser_lines: list[str] = []
     program = tree.program.kebab
     hint = (lambda arg: json_fields(api, arg.type)) if api is not None else (lambda arg: "")
-    _group(tree.root, "commands", (), handlers, parser_lines, program, hint)
+    files = (
+        frozenset(op.name for op in api.operations if returns_bytes(api, op))
+        if api is not None
+        else frozenset()
+    )
+    _group(tree.root, "commands", (), handlers, parser_lines, program, hint, files)
     credentials = f"credentials:\n{auth_help}" if auth_help else ""
     runtime = (
         f"CliRuntime(program={program!r}, env_prefix={tree.env_prefix!r}, "
@@ -584,11 +590,12 @@ def _group(
     lines: list[str],
     program: str = "",
     hint: Callable[[Arg], str] = lambda arg: "",
+    files: frozenset[str] = frozenset(),
 ) -> None:
     for command in group.commands:
         handlers.append(_handler(command))
         words = tuple(n.kebab for n in path)
-        lines.extend(_command_parser(command, container, program, words, hint))
+        lines.extend(_command_parser(command, container, program, words, hint, files))
     for child in group.groups:
         name = expect(child.name, "group name")
         here = path + (name,)
@@ -603,7 +610,7 @@ def _group(
         lines.append(
             f'    {sub} = {var}.add_subparsers(dest="{var}", metavar="COMMAND", required=True)'
         )
-        _group(child, sub, here, handlers, lines, program, hint)
+        _group(child, sub, here, handlers, lines, program, hint, files)
 
 
 def _title(group: Group) -> str:
@@ -653,6 +660,7 @@ def _command_parser(
     program: str,
     words: tuple[str, ...],
     hint: Callable[[Arg], str] = lambda arg: "",
+    files: frozenset[str] = frozenset(),
 ) -> list[str]:
     var = "c"
     help_text = command.summary or command.name.kebab
@@ -662,11 +670,12 @@ def _command_parser(
     usage = _usage(command)
     examples = command_examples(program, (*words, command.name.kebab), command)
     shadow_arg = f", {command.shadows!r}" if command.shadows else ""
+    file_arg = ", returns_file=True" if command.operation in files else ""
     lines = [
         f"    {var} = {container}.add_parser({command.name.kebab!r}, "
         f"parents=[{_parent_name(command.shadows)}], "
         f"help={help_text.replace('%', '%%')!r}, description={description!r}, "
-        f"usage={usage!r}, epilog=RUNTIME.command_epilog({examples!r}{shadow_arg}), "
+        f"usage={usage!r}, epilog=RUNTIME.command_epilog({examples!r}{shadow_arg}{file_arg}), "
         "formatter_class=RAW)"
     ]
     for arg in _positionals(command):

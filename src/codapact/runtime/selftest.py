@@ -140,9 +140,12 @@ class Suite:
                     raise Skip(f"needs credentials for {names}")
             mode = str(self.data.get("response_validation", "strict"))
             argv = ["--read-only", "--response-validation", mode, *case.data["run"]]
+            if case.data.get("file"):  # bytes have no JSON form
+                argv = ["--output", "raw", *argv]
             result = self.invoke(argv, self.environ)
             _check(result.code == 0, result, "smoke call failed")
-            result.json()
+            if not case.data.get("file"):
+                result.json()
             return result
         return self._scenario(case, workdir)
 

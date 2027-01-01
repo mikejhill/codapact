@@ -244,7 +244,7 @@ class Session:
             except UnicodeDecodeError:
                 return (
                     f"the result is a file of {len(result)} bytes, which cannot be shown here; "
-                    f"in a terminal: {self.command(tool.command)} ... -o raw > FILE"
+                    f"in a terminal: {self.command('--save FILE ' + tool.command)} ..."
                 )
         return result if isinstance(result, str) else _json(result)
 

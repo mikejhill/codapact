@@ -41,6 +41,7 @@ from codapact.model.api import (
     Param,
     login_check_problem,
 )
+from codapact.model.rewrite import returns_bytes
 from codapact.model.types import (
     Enum,
     Field,
@@ -382,6 +383,8 @@ def describe_command(
     if meta.get("requires_one_of"):
         entry["requires_one_of"] = [list(group) for group in meta["requires_one_of"]]
     operation = meta.get("operation")
+    if api is not None and operation and returns_bytes(api, _operation(api, str(operation))):
+        entry["returns_file"] = True
     if schema and api is not None and operation:
         sources = {
             flag: source for source, flag in (leaf.parser.get_default("flags") or {}).items()
