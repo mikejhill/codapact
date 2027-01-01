@@ -373,6 +373,8 @@ def describe_command(
     }
     if meta.get("deprecated"):
         entry["deprecated"] = True
+    if api is not None and returns_bytes(api, _operation(api, str(meta.get("operation")))):
+        entry["returns_file"] = True
     if leaf.parser.description and leaf.parser.description != leaf.help:
         paragraphs = leaf.parser.description.split("\n\n")
         entry["description"] = "\n\n".join(" ".join(p.split()) for p in paragraphs)
@@ -383,8 +385,6 @@ def describe_command(
     if meta.get("requires_one_of"):
         entry["requires_one_of"] = [list(group) for group in meta["requires_one_of"]]
     operation = meta.get("operation")
-    if api is not None and operation and returns_bytes(api, _operation(api, str(operation))):
-        entry["returns_file"] = True
     if schema and api is not None and operation:
         sources = {
             flag: source for source, flag in (leaf.parser.get_default("flags") or {}).items()
