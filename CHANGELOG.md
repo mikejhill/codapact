@@ -2,6 +2,17 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.29.0](https://github.com/mikejhill/codapact/compare/v0.28.0...v0.29.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* let agents call a command right after one describe ([#166](https://github.com/mikejhill/codapact/issues/166))
+
+### Features
+
+* let agents call a command right after one describe ([#166](https://github.com/mikejhill/codapact/issues/166)) ([59b1ee1](https://github.com/mikejhill/codapact/commit/59b1ee186c809d27b20a1cd6328e5f3dc249c958))
+
 ## [0.28.0](https://github.com/mikejhill/codapact/compare/v0.27.1...v0.28.0) (2027-01-01)
 
 
