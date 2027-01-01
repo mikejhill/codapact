@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import json
+import math
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping
@@ -1031,6 +1033,12 @@ class _Translator:
         if "allOf" in schema:
             return self.all_of(schema, hint, where, named=named)
         for key in ("oneOf", "anyOf"):
+            if key in schema and schema.get("properties") and _only_requires(schema[key]):
+                # ``anyOf: [{required: [line]}, {required: [title]}]`` is no choice between
+                # shapes: the object is one record that needs one of those fields.
+                rest = {k: v for k, v in schema.items() if k != key}
+                expr = self.shape(rest, concrete, hint, where, named=named)
+                return self.needing(expr, schema, schema[key])
             if key in schema:
                 return self.union(schema, key, hint, where, named=named)
         if "enum" in schema:
@@ -1068,6 +1076,33 @@ class _Translator:
                 fmt = PASSWORD if schema.get("format") == PASSWORD else None
                 return t.Primitive(t.ScalarKind.ANY, fmt)
         raise ContractError(f"{where}: unknown schema type {kind!r}")
+
+    def needing(
+        self, expr: t.TypeExpr, schema: dict[str, Any], alternatives: list[dict[str, Any]]
+    ) -> t.TypeExpr:
+        """Record on ``expr`` that one of ``alternatives`` (lists of fields) must be there.
+
+        "a and b, or c" becomes "a or c" and "b or c": groups that each need one member.
+        """
+        record = self.definitions.get(expr.name) if isinstance(expr, t.Ref) else None
+        sets = [part["required"] for part in alternatives]
+        if not isinstance(record, t.Record) or math.prod(map(len, sets)) > MAX_GROUPS:
+            return expr
+        names = {f.wire: f.name for f in record.fields}
+        required = {f.wire for f in record.fields if f.required}
+        groups = {frozenset(group) for group in itertools.product(*sets)}
+        groups = {g for g in groups if g <= set(names) and not g & required}
+        smallest = [g for g in groups if not any(other < g for other in groups)]
+        order = list(names)
+        found = sorted(tuple(sorted(g, key=order.index)) for g in smallest)
+        self.definitions[record.name] = dataclasses.replace(
+            record,
+            requires_one_of=(
+                *record.requires_one_of,
+                *(tuple(names[wire] for wire in group) for group in found),
+            ),
+        )
+        return expr
 
     def object(self, schema: dict[str, Any], hint: str, where: str, *, named: bool) -> t.TypeExpr:
         properties = schema.get("properties") or {}
@@ -1297,6 +1332,15 @@ def _is_required_overlay(part: Any) -> bool:
         return False
     keys = set(part) - SCHEMA_KEYS_IGNORED - {"required"}
     return not keys or (keys == {"type"} and part["type"] == "object")
+
+
+def _only_requires(members: Any) -> bool:
+    """Whether every alternative only says which fields must be there."""
+    return isinstance(members, list) and bool(members) and all(map(_is_required_overlay, members))
+
+
+MAX_GROUPS = 64
+"""Above this many combinations, alternatives of required fields are left to the API."""
 
 
 def _infer_type(schema: Mapping[str, Any]) -> str | None:

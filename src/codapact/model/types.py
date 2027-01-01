@@ -120,6 +120,8 @@ class Record:
     docs: str = ""
     additional: TypeExpr | None = None
     closed: bool = False
+    requires_one_of: tuple[tuple[str, ...], ...] = ()
+    """Groups of field names; a value needs at least one field of each group."""
 
 
 @dataclass(frozen=True, slots=True)

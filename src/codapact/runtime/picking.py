@@ -135,6 +135,10 @@ class Shape:
         """Return the keys declared here."""
         return list(dict.fromkeys(f.name for record in self.records for f in record.fields))
 
+    def holds_records(self) -> bool:
+        """Whether this is a record or a list of records."""
+        return bool(self.records or self.item().records)
+
     def key(self, name: str) -> Shape:
         """Return what is declared under ``name``."""
         known = find_key(self.names(), name)

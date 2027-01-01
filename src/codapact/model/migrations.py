@@ -47,8 +47,18 @@ def _v3_param_style(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _v4_requires_one_of(data: dict[str, Any]) -> dict[str, Any]:
+    """v4 -> v5: records gain ``requires_one_of`` (default none), so nothing changes."""
+    return data
+
+
 # MIGRATIONS[n] upgrades a version-n document to version n + 1.
-MIGRATIONS: dict[int, Migration] = {1: _v1_oauth_flows, 2: _v2_custom_bindings, 3: _v3_param_style}
+MIGRATIONS: dict[int, Migration] = {
+    1: _v1_oauth_flows,
+    2: _v2_custom_bindings,
+    3: _v3_param_style,
+    4: _v4_requires_one_of,
+}
 
 
 def migrate(data: dict[str, Any], *, target: int) -> dict[str, Any]:

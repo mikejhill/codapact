@@ -348,7 +348,12 @@ def test_start_steps_steer_agents_to_small_outputs(slim: tuple[str, ...], mentio
     from codapact.runtime.cli import CliRuntime
 
     steps = " ".join(CliRuntime("acme", "ACME", {}, slim=slim)._start_steps(Api("A", "1", ())))
-    assert "--pick KEYS" in steps and "--query PATH" in steps and "--read-only" in steps
+    assert (
+        "--pick KEYS" in steps
+        and "pick_keys" in steps
+        and "--query" not in steps
+        and "--read-only" in steps
+    )
     assert ("--slim" in steps) is mentioned
 
 

@@ -75,6 +75,7 @@ from codapact.runtime.client import DEFAULT_MAX_RESPONSE_BYTES, RuntimeClient
 from codapact.runtime.credentials import cli_auth as build_cli_auth
 from codapact.runtime.credentials import field_specs, field_variable, scheme_settings
 from codapact.runtime.errors import (
+    NEEDS_ONE_OF,
     ApiError,
     AuthError,
     GraphQLResponseError,
@@ -777,10 +778,13 @@ class CliRuntime:
                 "describe",
                 help="describe commands as JSON: arguments, types, flags (for agents and scripts)",
                 description="Print a machine-readable description of every command, or of "
-                "the commands under COMMAND.",
+                "the commands and groups named: tasks add projects list describes both.",
             )
             sub.add_argument(
-                "words", nargs="*", metavar="COMMAND", help="command path, e.g. pets list"
+                "words",
+                nargs="*",
+                metavar="COMMAND",
+                help="commands or groups, e.g. pets list, or several: pets list pets get",
             )
             sub.add_argument(
                 "--brief",
@@ -791,7 +795,7 @@ class CliRuntime:
                 "--schemas",
                 action="store_true",
                 help="include JSON argument and output JSON Schemas for every command "
-                "(COMMAND naming one command always has its argument schemas)",
+                "(a command named in full always has its argument schemas)",
             )
             self.add_global_options(sub, hidden=True)
             sub.set_defaults(builtin="describe")
@@ -1947,8 +1951,9 @@ class CliRuntime:
                     "start": self._start_steps(api, grouped=grouped),
                     "notes": [
                         (
-                            f"{self.program} describe COMMAND adds JSON argument schemas; "
-                            "--schemas adds the output JSON Schema."
+                            f"{self.program} describe COMMAND [COMMAND ...] adds JSON argument "
+                            "schemas and pick_keys, the keys --pick takes; --schemas adds the "
+                            "output JSON Schema."
                         ),
                         "Commands with the read_only trait only read; others change data.",
                         (
@@ -2283,11 +2288,13 @@ class CliRuntime:
                 if grouped
                 else f"Find a command with {p} describe --brief"
             )
-            + f", then read its arguments with {p} describe COMMAND (add --schemas for its "
-            f"output JSON Schema). {p} COMMAND --help shows the arguments with examples.",
-            "Ask only for what the task needs: --pick KEYS keeps those keys, --query PATH "
-            "selects one value, and the API's own filter arguments (fields, limits) shrink the "
-            "response at the source."
+            + ", then read the arguments of every command the task needs in one call: "
+            f"{p} describe COMMAND [COMMAND ...] (a group names all its commands; add --schemas "
+            f"for output JSON Schemas). {p} COMMAND --help shows the arguments with examples.",
+            "Ask only for what the task needs, from the first call: a whole list can be very "
+            "large. --pick KEYS keeps those keys (describe COMMAND lists them under pick_keys), "
+            "and the API's own filter arguments (fields, limits) shrink the response at the "
+            "source."
             + (" --slim drops boilerplate fields." if self.slim else "")
             + " JSON piped to a program is compact by default; on commands with the paginated "
             "trait, --all with -o jsonl streams every page one item per line.",
@@ -2658,7 +2665,8 @@ class CliRuntime:
             if error.path.startswith("$result"):
                 message = f"response does not match the contract: {error}"
                 return Failure("contract", message, EXIT_API)
-            message = describe_invalid(error, getattr(args, "flags", None) or {})
+            groups = (getattr(args, "meta", None) or {}).get("requires_one_of") or ()
+            message = describe_invalid(error, getattr(args, "flags", None) or {}, groups)
             return Failure("usage", f"invalid input: {message}", EXIT_USAGE)
         if isinstance(error, AuthError):
             return Failure("auth", str(error), EXIT_AUTH, hint=f"run {p} doctor")
@@ -2923,11 +2931,14 @@ def _mismatch_lines(program: str, caught: list[warnings.WarningMessage]) -> list
     return lines
 
 
-def describe_invalid(error: ValidationError, flags: dict[str, str]) -> str:
+def describe_invalid(
+    error: ValidationError, flags: dict[str, str], groups: Sequence[Sequence[str]] = ()
+) -> str:
     """Restate a validation error in terms of command-line options.
 
     ``flags`` maps argument source paths (``body.account.name``) to options
-    (``--name``). The operation name that leads every path is dropped.
+    (``--name``). The operation name that leads every path is dropped. ``groups`` are the
+    command's ``requires_one_of``: what a parameter that is missing altogether needs.
     """
     parts = error.path.split(".")
     path = parts[1:] if len(parts) > 1 else parts
@@ -2940,7 +2951,13 @@ def describe_invalid(error: ValidationError, flags: dict[str, str]) -> str:
     key = ".".join(path)
     options = sorted(flag for source, flag in flags.items() if source.startswith(key + "."))
     if options and detail == "is required":
-        return f"requires {' or '.join(options)}"
+        needed = [group for group in groups if set(group) <= set(options)] or [options]
+        return f"requires {', and '.join(' or '.join(group) for group in needed)}"
+    if detail.startswith(NEEDS_ONE_OF):
+        names = detail.removeprefix(NEEDS_ONE_OF).split(", ")
+        found = [flags.get(f"{key}.{name}") for name in names]
+        if all(found):
+            return f"requires {' or '.join(map(str, found))}"
     return str(error)
 
 

@@ -40,6 +40,10 @@ class ValidationError(ClientError):
         super().__init__(f"{path}: {message}")
 
 
+NEEDS_ONE_OF = "needs at least one of "
+"""How a ``ValidationError`` begins when a record lacks one of several fields."""
+
+
 class ResponseValidationError(ValidationError):
     """A server response does not match the contract.
 

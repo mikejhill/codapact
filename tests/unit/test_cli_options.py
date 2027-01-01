@@ -276,12 +276,13 @@ def test_builtin_commands_shape() -> None:
     }
     describe = commands.choices["describe"]
     assert describe.description == (
-        "Print a machine-readable description of every command, or of the commands under COMMAND."
+        "Print a machine-readable description of every command, or of the commands and groups "
+        "named: tasks add projects list describes both."
     )
     assert shape(describe) == {
         ("words",): (
             "words",
-            "command path, e.g. pets list",
+            "commands or groups, e.g. pets list, or several: pets list pets get",
             "COMMAND",
             None,
             None,
@@ -302,7 +303,7 @@ def test_builtin_commands_shape() -> None:
         ("--schemas",): (
             "schemas",
             "include JSON argument and output JSON Schemas for every command "
-            "(COMMAND naming one command always has its argument schemas)",
+            "(a command named in full always has its argument schemas)",
             None,
             None,
             False,

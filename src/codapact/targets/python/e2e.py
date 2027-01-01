@@ -259,7 +259,9 @@ def _dry_run(api: Api, operation: Operation, command: Command, words: list[str])
         else:
             argv += [f"--{arg.flag.kebab}", value]
     by_flag = {"--" + a.flag.kebab: a for a in command.args}
-    for group in command.requires_one_of:  # members are optional, so none is in argv yet
+    for group in command.requires_one_of:  # members are optional; groups may share one
+        if any(flag in argv for flag in group):
+            continue
         for flag in group:
             if by_flag[flag].kind is ArgKind.FLAG:
                 argv.append(flag)
@@ -361,8 +363,8 @@ def _definition(api: Api, name: str, depth: int) -> Any:
                 value = sample(api, field.type, depth + 1)
                 if value is _NONE:
                     return _NONE
-                found[field.wire_name or field.name] = value
-            return found
+                found[field.wire] = value
+            return _with_one_of(api, definition, found, depth)
         case Enum():
             return definition.values[0].value if definition.values else _NONE
         case Union():
@@ -374,6 +376,22 @@ def _definition(api: Api, name: str, depth: int) -> Any:
                     return value
             return _NONE
     return sample(api, definition.target, depth + 1)
+
+
+def _with_one_of(api: Api, record: Record, found: dict[str, Any], depth: int) -> Any:
+    """Add a field of each ``requires_one_of`` group that ``found`` does not meet yet."""
+    fields = {field.name: field for field in record.fields}
+    for group in record.requires_one_of:
+        if any(fields[name].wire in found for name in group):
+            continue
+        for name in group:
+            value = sample(api, fields[name].type, depth + 1)
+            if value is not _NONE:
+                found[fields[name].wire] = value
+                break
+        else:
+            return _NONE
+    return found
 
 
 def _primitive(expr: Primitive) -> Any:

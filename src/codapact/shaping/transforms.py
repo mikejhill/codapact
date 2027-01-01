@@ -216,7 +216,13 @@ class Rename:
                         found = True
                         f = dataclasses.replace(f, name=new, wire_name=f.wire)
                     fields.append(f)
-                definition = dataclasses.replace(definition, fields=tuple(fields))
+                groups = tuple(
+                    tuple(new if name == field_name else name for name in group)
+                    for group in definition.requires_one_of
+                )
+                definition = dataclasses.replace(
+                    definition, fields=tuple(fields), requires_one_of=groups
+                )
             types.append(definition)
         if not found:
             diagnostics.error("shape.rename.unknown", f"unknown field {type_name}.{field_name}")

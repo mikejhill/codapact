@@ -14,7 +14,7 @@ from enum import StrEnum
 from codapact.model.types import TypeDef, TypeExpr
 from codapact.model.values import JsonValue
 
-MODEL_VERSION = 4
+MODEL_VERSION = 5
 
 _JSON_MEDIA = re.compile(r"application/(?:[\w.+-]+\+)?json(?:;.*)?\Z", re.IGNORECASE)
 
