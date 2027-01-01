@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from codapact.commands.derive import derive_commands
 from codapact.core.diagnostics import Diagnostics
 from codapact.core.errors import CodapactError
 from codapact.model.api import Api
@@ -31,11 +32,13 @@ from codapact.runtime.cli_tools import (
 )
 from codapact.runtime.codec import Codec
 from codapact.runtime.errors import ValidationError
+from codapact.runtime.mcp_tools import build_tools
 from codapact.runtime.picking import Shape, picker
 from codapact.shaping.transforms import Rename
 from codapact.sources.base import SourceInput
 from codapact.sources.loader import SourceDocument
 from codapact.sources.openapi import OpenApiSource
+from codapact.surface.derive import derive_surface
 from codapact.targets.python.e2e import _NONE, sample
 from tests.support import generate_contract, import_generated, openapi
 
@@ -252,6 +255,10 @@ ROWS = {"type": "array", "items": TASK}
         ),
         (_object(**FLAGS, other=TASK), ["a", "b", "c", "other"]),
         (_object(x=TASK, y=TASK), ["x", "y"]),
+        (
+            _object(idCount=TEXT, items={"type": "array", "items": _object(id=TEXT, idcount=TEXT)}),
+            ["id"],  # --pick reads idcount as the envelope's idCount
+        ),
         (_object(tags={"type": "array", "items": TEXT}), ["tags"]),
     ],
 )
@@ -290,7 +297,38 @@ def test_descriptions_add_the_flag_of_an_argument_spelled_differently(cli: Any) 
     assert entry["description"] == "Sent to `projectId` (--project-id)."
 
 
+def test_an_ambiguous_name_gets_no_flag() -> None:
+    doc = copy.deepcopy(DOC)
+    text = {"schema": TEXT, "description": "Look up by `id`."}
+    doc["paths"] = {
+        "/tasks/{id}": {
+            "get": {
+                "operationId": "getTask",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": True, **text},
+                    {"name": "id", "in": "query", **text},
+                ],
+                "responses": _ok(TASK),
+            }
+        }
+    }
+    found: Any = openapi(doc)
+    tree = derive_commands(found.api, derive_surface(found.api))
+    ((_, command),) = tree.root.walk()
+    assert len(command.args) == 2
+    assert {arg.docs for arg in command.args} == {"Look up by `id`."}
+
+
 # ---------------------------------------------------------------- requires_one_of
+
+
+def test_a_tool_call_names_its_own_arguments(cli: Any) -> None:
+    parser = cli.build_parser()
+    tools = {tool.name: tool for tool in build_tools(parser, cli.RUNTIME.model())}
+    args = tools["tasks_add"].namespace({}, argparse.Namespace())
+    error = ValidationError("add_task.body", "is required")
+    failure = cli.RUNTIME.failure(error, args)
+    assert failure.message == "invalid input: requires line or title"
 
 
 def test_any_of_required_keeps_a_flag_per_field(cli: Any) -> None:
@@ -321,6 +359,13 @@ def test_alternatives_of_required_fields(
     wire = [[{"c_d": "cD"}.get(name, name) for name in names] for names in alternatives]
     schema = {**_object(a=TEXT, b=TEXT, cD=TEXT), key: [{"required": names} for names in wire]}
     assert _groups(schema) == groups
+
+
+def test_groups_stay_off_a_shared_schema() -> None:
+    need = [{"required": ["id"]}, {"required": ["title"]}]
+    api = _add({**_object(id=TEXT, title=TEXT), "oneOf": need, "anyOf": [TASK]})
+    task = api.type("Task")
+    assert isinstance(task, Record) and task.requires_one_of == ()
 
 
 def test_a_required_field_settles_its_group() -> None:
@@ -418,6 +463,14 @@ def test_groups_of_a_wrapped_record_and_examples(tmp_path: Path) -> None:
     }
     wrapper = {**_object(data=inner), "required": ["data"]}
     doc["paths"]["/tasks"]["post"]["requestBody"] = _body(wrapper)
+    doc["paths"]["/find"] = {
+        "get": {
+            "operationId": "findTasks",
+            "tags": ["tasks"],
+            "requestBody": _body(MARK),
+            "responses": _ok(TASK),
+        }
+    }
     contract = tmp_path / "openapi.json"
     contract.write_text(json.dumps(doc), encoding="utf-8")
     shape = [{"group": {"by": "tag"}}]
@@ -430,6 +483,9 @@ def test_groups_of_a_wrapped_record_and_examples(tmp_path: Path) -> None:
     assert code == 2 and "requires --enabled or --name" in err
     _, out, _ = _run(cli, "tasks", "add", "--help")
     assert "tasks add --enabled\n" in out  # a switch takes no value
+    # A smoke test runs commands bare, which this one refuses.
+    bundle = json.loads((tmp_path / "python/tests/e2e.json").read_text(encoding="utf-8"))
+    assert "tasks find" not in [case["name"] for case in bundle["smoke"]]
     _, out, _ = _run(cli, "marks", "add", "--help")
     assert "marks add --all ALL\n" in out  # one option meets both groups
 
@@ -510,5 +566,6 @@ def test_command_paths_survive_a_command_named_like_a_group() -> None:
     assert split("projects", "things", "search") == ["projects", "things search"]
     assert split("projects", "things") == ["projects things"]
     assert split("projects things", "things") == ["projects things", "things"]
-    with pytest.raises(CodapactError, match="'things nope'"):
+    assert split(*["projects", "list"] * 1500) == ["projects list"]
+    with pytest.raises(CodapactError, match="'projects things nope'"):
         split("projects", "things", "nope")

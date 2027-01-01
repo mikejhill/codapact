@@ -234,9 +234,13 @@ def _wire_flags(api: Api, operation: Operation, args: list[Arg]) -> dict[str, st
         else:
             names = _field_names(api, operation, arg.source)
         for name in names:
-            if "--" + name != flag:
-                found.setdefault(name, set()).add(flag)
-    return {name: flags.pop() for name, flags in found.items() if len(flags) == 1}
+            found.setdefault(name, set()).add(flag)
+    return {
+        name: flag
+        for name, flags in found.items()
+        for flag in flags
+        if len(flags) == 1 and flag != "--" + name
+    }
 
 
 def _field_names(api: Api, operation: Operation, source: tuple[str, ...]) -> set[str]:

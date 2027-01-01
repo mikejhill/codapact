@@ -160,7 +160,9 @@ class Tool:
                     raise CodapactError(f"{name} cannot be null; leave it out instead")
                 value = NULL
             setattr(args, "p_" + name, value)
-        args.meta = self.meta
+        names = {a["flag"]: name for name, a in known.items()}
+        groups = [[names[f] for f in group] for group in self.meta.get("requires_one_of") or ()]
+        args.meta = {**self.meta, "requires_one_of": groups}
         # Errors then name the tool's arguments, and settings-file defaults find them.
         args.flags = {source: name for name, source in self.sources().items()}
         args.command_words = self.name

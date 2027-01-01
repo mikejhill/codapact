@@ -60,7 +60,7 @@ from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth
 from codapact.runtime.credentials import describe_source
 from codapact.runtime.errors import ApiError, AuthError, GraphQLResponseError
-from codapact.runtime.picking import Shape
+from codapact.runtime.picking import Shape, plain
 from codapact.runtime.trust import RefusedServer
 
 SHELLS = ("bash", "zsh", "fish", "powershell")
@@ -466,32 +466,34 @@ def command_paths(
     known = {leaf.words[:size] for leaf in shown for size in range(1, len(leaf.words) + 1)}
     known |= {leaf.words for leaf in leaves(parser, hidden=True)}
     longest = max(map(len, known), default=0)
-    dead: set[int] = set()
-    furthest: tuple[int, tuple[str, ...]] = (0, ())
 
-    def split(at: int, before: tuple[str, ...]) -> list[tuple[str, ...]] | None:
-        nonlocal furthest
-        if at == len(words):
-            return []
-        furthest = max(furthest, (at, before))
-        if at in dead:
-            return None
+    def paths_at(at: int) -> Iterator[tuple[int, tuple[str, ...]]]:
+        """Yield each path that starts at ``at``, longest first, and where the next begins."""
         for size in range(min(longest, len(words) - at), 0, -1):
             part = words[at : at + size]
-            if size > 1 and any(" " in word for word in part):
-                continue
             path = tuple(" ".join(part).split())
-            rest = split(at + size, path) if path in known else None
-            if rest is not None:
-                return [path, *rest]
-        dead.add(at)
-        return None
+            if path in known and (size == 1 or not any(" " in word for word in part)):
+                yield at + size, path
 
-    found = split(0, ())
-    if found is None:
+    # From the end: the longest path at each word after which the rest can be split too.
+    best: dict[int, tuple[int, tuple[str, ...]] | None] = {len(words): None}
+    for at in range(len(words) - 1, -1, -1):
+        fits = next((step for step in paths_at(at) if step[0] in best), None)
+        if fits is not None:
+            best[at] = fits
+    if 0 not in best:
         # The word may belong to the group before it (``tasks lst``), so name both.
-        at, before = furthest
-        raise CodapactError(f"no command matches {' '.join((*before, *words[at:]))!r}")
+        reached: dict[int, tuple[str, ...]] = {0: ()}
+        for at in range(len(words)):
+            if at in reached:
+                reached |= {end: path for end, path in paths_at(at) if end not in reached}
+        at = max(reached)
+        raise CodapactError(f"no command matches {' '.join((*reached[at], *words[at:]))!r}")
+    found = []
+    step = best[0]
+    while step is not None:
+        found.append(step[1])
+        step = best[step[0]]
     return list(dict.fromkeys(found))
 
 
@@ -584,10 +586,13 @@ def pick_keys(api: Api, operation: str) -> list[str]:
         outer.update(names)
         shape, wrappers = inner, wrappers + 1 if only else 4
     shape = shape.item() if shape.lists else shape
-    names = [name for name in shape.names() if name not in outer]
+    taken = {plain(name) for name in outer}  # --pick ignores case and separators
+    names = [name for name in shape.names() if plain(name) not in taken]
+    if "id" in names:
+        return names
     held = [name for name in names if shape.key(name).holds_records()]
     inside = [name for name in held if name in _ENVELOPE_KEYS] or held
-    if "id" in names or len(inside) != 1 or (len(names) > 3 and inside[0] not in _ENVELOPE_KEYS):
+    if len(inside) != 1 or (len(names) > 3 and inside[0] not in _ENVELOPE_KEYS):
         return names
     (key,) = inside
     step = f"{key}[]" if shape.key(key).lists else key

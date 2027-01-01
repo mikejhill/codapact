@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +25,7 @@ from codapact.model.types import (
     Record,
     Ref,
     ScalarKind,
+    TypeDef,
     TypeExpr,
     Union,
 )
@@ -83,11 +84,21 @@ def parse(fields: str) -> dict[str, Path]:
 class Shape:
     """What the contract declares at one place in a result; empty when it says nothing."""
 
-    def __init__(self, api: Api | None, nodes: Sequence[TypeExpr] = ()) -> None:
-        """Resolve ``nodes`` to records and lists; a union stands for all its variants."""
+    def __init__(
+        self,
+        api: Api | None,
+        nodes: Sequence[TypeExpr] = (),
+        types: Mapping[str, TypeDef] | None = None,
+    ) -> None:
+        """Resolve ``nodes`` to records and lists; a union stands for all its variants.
+
+        ``types`` is the index of the API's types, when the caller has one.
+        """
         self.api = api
         self.nodes = tuple(nodes)
-        types = {definition.name: definition for definition in api.types} if api else {}
+        if types is None:
+            types = {definition.name: definition for definition in api.types} if api else {}
+        self.types = types
         self.records: list[Record] = []
         self.lists: list[ListOf] = []
         self.values: list[TypeExpr] = []
@@ -147,14 +158,16 @@ class Shape:
         """Return what is declared under ``name``."""
         known = find_key(self.names(), name)
         if known is None:
-            return Shape(self.api, self.values)
+            return Shape(self.api, self.values, self.types)
         return Shape(
-            self.api, [f.type for record in self.records for f in record.fields if f.name == known]
+            self.api,
+            [f.type for record in self.records for f in record.fields if f.name == known],
+            self.types,
         )
 
     def item(self) -> Shape:
         """Return what is declared for the elements of a list."""
-        return Shape(self.api, [node.item for node in self.lists])
+        return Shape(self.api, [node.item for node in self.lists], self.types)
 
     def items_of(self, rows: Any) -> Shape:
         """Return what is declared for the objects in ``rows``, a list or lists of lists."""

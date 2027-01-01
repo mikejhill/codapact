@@ -144,7 +144,7 @@ def render_suite(
         if operation is None:  # pragma: no cover - the command tree is derived from the surface
             continue
         dry_runs.append(_dry_run(api, operation, command, words))
-        needs_args = any(a.required for a in command.args)
+        needs_args = bool(command.requires_one_of) or any(a.required for a in command.args)
         label = " ".join(words)
         if (
             command.read_only

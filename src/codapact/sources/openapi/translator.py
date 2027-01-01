@@ -1038,6 +1038,9 @@ class _Translator:
                 # shapes: the object is one record that needs one of those fields.
                 rest = {k: v for k, v in schema.items() if k != key}
                 expr = self.shape(rest, concrete, hint, where, named=named)
+                other = rest.get("anyOf")
+                if other is not None and not _only_requires(other):
+                    return expr  # a choice of shapes, maybe a shared one: not ours to change
                 return self.needing(expr, schema, schema[key])
             if key in schema:
                 return self.union(schema, key, hint, where, named=named)
