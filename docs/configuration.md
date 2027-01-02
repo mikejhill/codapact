@@ -488,7 +488,12 @@ Wrappers are looked through: `--pick id` works on `{"data": {"account": {"id": .
 keys. Name keys inside others by path (`owner.name`, `items[].id`). `displayName` also finds
 `display_name`. A key the contract declares but the result leaves out is `null`; one that
 neither has is an error (exit `2`) listing the keys there are. When there is no data to look
-in, only a key that looks like a misspelled one is refused. An object with an `id` is a record:
+in, only a key that looks like a misspelled one is refused. Where the contract allows no other
+keys (GraphQL, or `additionalProperties: false`), an undeclared key is refused before the
+request, unless an extension's hook changes results. Elsewhere the API may send keys its
+contract does not declare, so the data decides: with `--all`, nothing is printed until such a
+key turns up, and paging stops when none of the first 100 results has it. For a key rarer than
+that, `--all --extract '[]' --pick KEY` looks at every result. An object with an `id` is a record:
 its own list needs a path (`comments[].name`). After a command that changes data, a key that
 `--pick` or `--extract` does not find is a warning, because the change is made.
 

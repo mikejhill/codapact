@@ -32,6 +32,10 @@ from codapact.model.types import (
 
 STEP = re.compile(r"(?P<key>[^.\[\]]*)(?P<index>\[(?:-?\d{1,9})?\])?")
 MAX_KEYS = 30
+EARLY = 100
+"""How many items may lack a key the contract does not declare before paging stops."""
+MAX_DEPTH = 10
+"""Lists and objects to go through for ``Shape.places``: more than ``levels`` ever does."""
 ON_REQUEST = (
     "The API may send a key only when asked: if there is an argument such as fields, expand "
     "or include, name the key there."
@@ -209,6 +213,99 @@ class Shape:
                 return bool(difflib.get_close_matches(key, names, n=1))
             shape = shape.at(((key, index),))
         return False
+
+    @property
+    def closed(self) -> bool:
+        """Whether an object here has the declared keys and, by contract, no others."""
+        return (
+            bool(self.records)
+            and self.known
+            and not self.values
+            and not self.lists
+            and all(record.closed for record in self.records)
+        )
+
+    def forbids(self, path: Path) -> bool:
+        """Whether the contract leaves no room for ``path``, declared or not."""
+        shape = self
+        for key, index in path:
+            if key and find_key(shape.names(), key) is None:
+                return shape.closed
+            shape = shape.at(((key, index),))
+        return False
+
+    def places(self) -> Iterator[Shape]:
+        """Yield each object in here that ``levels`` might pick from, whatever the data."""
+        todo: list[tuple[Shape, int]] = [(self, 0)]
+        seen: set[tuple[TypeExpr, ...]] = set()
+        while todo:
+            shape, depth = todo.pop(0)
+            if shape.nodes in seen or depth > MAX_DEPTH:
+                continue
+            seen.add(shape.nodes)
+            if shape.holds_object() or not shape.known:
+                yield shape
+            if shape.lists:
+                todo.append((shape.item(), depth + 1))
+            if shape.records and all(_is_entity(record) for record in shape.records):
+                continue
+            todo += [
+                (inner, depth + 1)
+                for inner in (shape.key(name) for name in shape.names())
+                if inner.holds_object() or inner.lists or not inner.known
+            ]
+
+
+def _is_entity(record: Record) -> bool:
+    """Whether every such object has an ``id`` and more, where ``levels`` stops."""
+    required = {f.name for f in record.fields if f.required}
+    return "id" in required and len(required) > 1
+
+
+_ENVELOPE_KEYS = frozenset({"data", "items", "results", "values"})
+
+
+def keys_to_pick(shape: Shape) -> list[str]:
+    """Return the keys of the record inside a result of this shape, as ``--pick`` takes them.
+
+    Goes through envelopes as ``levels`` goes through a response. Keys an envelope
+    also has are left out, because ``--pick`` would take the envelope's. Where ``--pick``
+    stays at an envelope (``{"status": ..., "data": {...}}``), the keys inside are paths.
+    """
+    outer: set[str] = set()
+    wrappers = 0
+    while not shape.lists:
+        names = shape.names()
+        only = len(names) == 1
+        if "id" in names or wrappers > 3 or (wrappers > 1 and not only):
+            break
+        lists = [name for name in names if shape.key(name).lists]
+        objects = [name for name in names if shape.key(name).holds_object()]
+        if len(lists) == 1:
+            key = lists[0]
+        elif not lists and len(objects) == 1 and (only or wrappers):
+            key = objects[0]
+        else:
+            break
+        inner = shape.key(key)
+        if not inner.holds_records():
+            break
+        outer.update(names)
+        shape, wrappers = inner, wrappers + 1 if only else 4
+    shape = shape.item() if shape.lists else shape
+    taken = {plain(name) for name in outer}  # --pick ignores case and separators
+    names = [name for name in shape.names() if plain(name) not in taken]
+    if "id" in names:
+        return names
+    held = [name for name in names if shape.key(name).holds_records()]
+    inside = [name for name in held if name in _ENVELOPE_KEYS] or held
+    if len(inside) != 1 or (len(names) > 3 and inside[0] not in _ENVELOPE_KEYS):
+        return names
+    (key,) = inside
+    step = f"{key}[]" if shape.key(key).lists else key
+    inner = shape.key(key)
+    inner = inner.item() if inner.lists else inner
+    return [f"{step}.{name}" for name in inner.names()] + [name for name in names if name != key]
 
 
 # ---------------------------------------------------------------- the data's side
@@ -388,14 +485,60 @@ class Picker:
     def _declares(level: Level, heads: Sequence[str]) -> bool:
         return any(level.shape.declares(((head, None),)) for head in heads)
 
-    def check(self) -> None:
+    def refuse_forbidden(self) -> None:
+        """Refuse, before the request, keys that by contract no result can have.
+
+        Most contracts let an API send more keys than they declare. Then only the data
+        can tell, so a key they do not declare is not refused here.
+        """
+        places = [self.shape] if self.items else list(self.shape.places())
+        wrong = [
+            name
+            for name, path in self.paths.items()
+            if places and all(place.forbids(path) for place in places)
+        ]
+        if not wrong:
+            return
+        keys = self.shape.names() if self.items else keys_to_pick(self.shape)
+        ends = {key.rpartition(".")[2]: key for key in reversed(keys)}
+        lasts = [self.paths[name][-1][0] for name in wrong]
+        close = [ends[end] for last in lasts for end in difflib.get_close_matches(last, ends, n=1)]
+        raise PickError(_message("the contract does not allow the key", wrong, close, keys))
+
+    def settled(self, rows: Iterable[Any]) -> Iterator[Any]:
+        """Yield picked ``rows``, none of them before every undeclared key is found.
+
+        A key that is neither declared nor in the first ``EARLY`` rows is refused there, so
+        a wrong name costs a few pages at most and prints nothing.
+        """
+        doubtful = [name for name, path in self.paths.items() if not self.shape.declares(path)]
+        held: list[Any] | None = []
+        for row in rows:
+            if held is None:
+                yield row
+                continue
+            held.append(row)
+            doubtful = [name for name in doubtful if FOUND not in self.seen.get(name, ())]
+            if doubtful:
+                if len(held) < EARLY:
+                    continue
+                self.check(doubtful, f"none of the first {EARLY} results has the key")
+            yield from held
+            held = None
+        self.check()
+        yield from held or ()
+
+    def check(
+        self, names: Iterable[str] | None = None, problem: str = "no result has the key"
+    ) -> None:
         """Refuse keys that no result had, unless the contract says they are optional.
 
         Without data to look in (no results, or ``null`` on the way), only a key that looks
         misspelled is refused: APIs also return keys their contract does not declare.
         """
         unknown = []
-        for name, path in self.paths.items():
+        for name in self.paths if names is None else names:
+            path = self.paths[name]
             states = self.seen.get(name, {UNKNOWN})
             head = path[0][0]
             extra = find_key(self.sample, head) and find_key(self.shape.names(), head) is None
@@ -408,7 +551,7 @@ class Picker:
             if refused:
                 unknown.append(name)
         if unknown:
-            raise PickError(self._explain(unknown))
+            raise PickError(self._explain(unknown, problem))
 
     def left_out(self) -> str:
         """Say which picked keys are ``null`` because no result had them, if any.
@@ -424,7 +567,7 @@ class Picker:
             return ""
         return f"No result has {', '.join(map(repr, names))}, which reads as null. {ON_REQUEST}"
 
-    def _explain(self, unknown: Sequence[str]) -> str:
+    def _explain(self, unknown: Sequence[str], problem: str) -> str:
         here = list(dict.fromkeys([*map(str, self.sample), *self.shape.names()]))
         nested = [
             f"{key}{'[]' if isinstance(value, list) else ''}.{inner}"
@@ -438,21 +581,25 @@ class Picker:
             *_, (last, _index) = self.paths[name]
             same = [path for path in nested if plain(path.rpartition(".")[2]) == plain(last)]
             close += same[:3] or difflib.get_close_matches(name, [*here, *nested], n=1)
-        message = f"pick: no result has the key {', '.join(map(repr, unknown))}"
-        if close:
-            message += f"; did you mean {', '.join(dict.fromkeys(close))}"
         lists = [
             here,
             *(list(level.value) for level in self.around if not _is_wrapper(level.value)),
         ]
         keys = list(dict.fromkeys(str(key) for names in lists for key in names))
-        more = f", ... ({len(keys)} keys)" if len(keys) > MAX_KEYS else ""
-        message += f"{'?' if close else '.'} Available keys: {', '.join(keys[:MAX_KEYS])}{more}"
+        message = _message(problem, unknown, close, keys)
         heads = [self.paths[name][0][0] for name in unknown]
         declared = [head for head in heads if find_key(self.shape.names(), head) is not None]
         if any(self.sample and find_key(self.sample, head) is None for head in declared):
             message += f". {ON_REQUEST}"
         return message
+
+
+def _message(problem: str, names: Sequence[str], close: Sequence[str], keys: Sequence[str]) -> str:
+    message = f"pick: {problem} {', '.join(map(repr, names))}"
+    if close:
+        message += f"; did you mean {', '.join(dict.fromkeys(close))}"
+    more = f", ... ({len(keys)} keys)" if len(keys) > MAX_KEYS else ""
+    return f"{message}{'?' if close else '.'} Available keys: {', '.join(keys[:MAX_KEYS])}{more}"
 
 
 def _is_wrapper(value: Any) -> bool:
@@ -517,4 +664,4 @@ def drop_keys(value: Any, keys: Sequence[str], keep: Picker | None = None) -> An
     return walk(value)
 
 
-__all__ = ["PickError", "Picker", "Shape", "drop_keys", "parse", "picker"]
+__all__ = ["PickError", "Picker", "Shape", "drop_keys", "keys_to_pick", "parse", "picker"]

@@ -188,6 +188,7 @@ class Session:
     def _call(self, tool: Tool, args: argparse.Namespace, options: dict[str, Any]) -> Outcome:
         hooks = (*self.runtime._call_hooks(args), OnlyOperation(str(tool.meta.get("operation"))))
         client = self.make_client({**options, "hooks": hooks})
+        self.runtime.refuse_picks(self._picker(tool, args.pick, items=bool(args.all)), hooks)
         result = tool.leaf.parser.get_default("handler")(client, args)
         if isinstance(result, bytearray):
             result = bytes(result)
@@ -216,9 +217,12 @@ class Session:
         size = 1
         partial = False
         keep = self._picker(tool, keys, items=True)
-        for item in items:
-            shown = drop_keys(item, self.slim, keep)
-            found.append(_json(keep.item(shown) if keep else shown))
+        rows = (drop_keys(item, self.slim, keep) for item in items)
+        if keep:
+            rows = (keep.item(row) for row in rows)
+            rows = keep.settled(rows) if tool.effect == "read" else rows
+        for row in rows:
+            found.append(_json(row))
             size += len(found[-1]) + 1
             if size > self.max_chars:
                 partial = True
