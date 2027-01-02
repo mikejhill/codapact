@@ -177,20 +177,17 @@ jobs:
         run: |
           new=$(awk -v s="$SCORE" -v m="$MARGIN" 'BEGIN { printf "%d", s - m }')
           awk -v n="$new" -v f="$FLOOR" 'BEGIN { exit !(n > f) }' || { echo "Floor $FLOOR stays"; exit 0; }
-          bot=mutation-ratchet@users.noreply.github.com
-          old=$(git ls-remote origin refs/heads/mutation-floor | cut -f1)
-          if [ -n "$old" ]; then
-            git fetch --depth=1 origin "$old"
-            [ "$(git log -1 --format=%ae "$old")" = "$bot" ] || {
-              echo "::warning::Someone else changed the mutation-floor branch, so it stays as it is"; exit 0; }
+          # Never overwrite a branch: someone may have added commits to an open floor PR.
+          if git ls-remote --exit-code origin refs/heads/mutation-floor > /dev/null; then
+            echo "::warning::The mutation-floor branch exists. Merge or close its PR and delete it; the next run raises the floor again"
+            exit 0
           fi
           git switch -C mutation-floor
           echo "$new" > .mutation-floor
           title="test: raise mutation floor to $new"
-          git -c user.name=mutation-ratchet -c user.email="$bot" \
+          git -c user.name=mutation-ratchet -c user.email=mutation-ratchet@users.noreply.github.com \
             commit -am "$title"
-          git push --force-with-lease="mutation-floor:$old" origin mutation-floor
+          git push origin mutation-floor
           body="Mutation score $SCORE; the floor rises from $FLOOR to $new, keeping $MARGIN points of margin."
-          gh pr create --head mutation-floor --title "$title" --body "$body" ||
-            gh pr edit mutation-floor --title "$title" --body "$body"
+          gh pr create --head mutation-floor --title "$title" --body "$body"
           gh pr merge mutation-floor --auto --squash || echo "::notice::Merge the floor PR when it is green"
