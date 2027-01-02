@@ -112,7 +112,9 @@ pytest_add_cli_args_test_selection = ["tests/unit/", "tests/integration/"]
 pytest_add_cli_args = ["-p", "no:cacheprovider", "-x", "-q"]
 # The copy holds only these: add every path outside src/ that a unit or integration test reads.
 also_copy = [".github/", ".mutation-floor", "docs/", "examples/", "extras/", "scripts/", "tests/"]
-mutate_only_covered_lines = true
+# Coverage can differ between runners, and mutants are numbered after filtering by it. CI's
+# shards select mutants by number, so they must all generate the same ones.
+mutate_only_covered_lines = false
 
 [tool.poe.tasks]
 format = "ruff format ."

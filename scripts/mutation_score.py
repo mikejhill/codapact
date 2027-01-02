@@ -33,7 +33,7 @@ PASS, BELOW_FLOOR, EXECUTION_FAILURE = "pass", "below-floor", "execution-failure
 def read_floor(path: Path) -> float:
     """Return the floor: exactly one number from 0 to 100."""
     text = path.read_text("utf-8").strip()
-    if not re.fullmatch(r"\d+(\.\d+)?", text) or float(text) > 100:
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", text) or float(text) > 100:
         raise ValueError(f"{path.name} must hold one number from 0 to 100, found {text!r}")
     return float(text)
 
@@ -105,7 +105,7 @@ def _merge(paths: Iterable[Path]) -> dict[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Write the report; exit 1 below the floor and 2 without a valid score."""
+    """Write the report; exit 3 below the floor and 1 without a valid score."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--results", type=Path, nargs="+", required=True)
     parser.add_argument("--floor-file", type=Path, default=ROOT / ".mutation-floor")
@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as error:
         print(f"cannot score the mutation run: {error}", file=sys.stderr)
         _append("GITHUB_OUTPUT", f"verdict={EXECUTION_FAILURE}\n")
-        return 2
+        return 1
     verdict, score = evaluate(statuses, floor)
     summary = report(statuses, floor)
     survivors = sorted(
@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     _append("GITHUB_STEP_SUMMARY", summary)
     shown = "" if score is None else f"{score:.2f}"
     _append("GITHUB_OUTPUT", f"verdict={verdict}\nscore={shown}\nfloor={floor:g}\n")
-    return {PASS: 0, BELOW_FLOOR: 1, EXECUTION_FAILURE: 2}[verdict]
+    return {PASS: 0, EXECUTION_FAILURE: 1, BELOW_FLOOR: 3}[verdict]
 
 
 if __name__ == "__main__":

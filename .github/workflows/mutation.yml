@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
+      max-parallel: 5 # Leave runners for CI: the account's repositories share them.
       matrix:
         # Each shard tests the mutants whose number ends in its digit. Together they cover
         # every module, new ones included, and each gets a like share of the slow ones.
@@ -81,9 +82,10 @@ jobs:
         id: score
         run: |
           code=0
-          python3 scripts/mutation_score.py --results shards/shard-*.txt || code=$?
-          # 1 is a valid score below the floor, which the alert job reports.
-          [ "$code" -le 1 ] || exit "$code"
+          # Each shard by name, so a missing one fails the run.
+          python3 scripts/mutation_score.py --results shards/shard-{0..9}.txt || code=$?
+          # 3 is a valid score below the floor, which the alert job reports.
+          [ "$code" = 0 ] || [ "$code" = 3 ] || exit "$code"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -175,12 +177,19 @@ jobs:
         run: |
           new=$(awk -v s="$SCORE" -v m="$MARGIN" 'BEGIN { printf "%d", s - m }')
           awk -v n="$new" -v f="$FLOOR" 'BEGIN { exit !(n > f) }' || { echo "Floor $FLOOR stays"; exit 0; }
+          bot=mutation-ratchet@users.noreply.github.com
+          old=$(git ls-remote origin refs/heads/mutation-floor | cut -f1)
+          if [ -n "$old" ]; then
+            git fetch --depth=1 origin "$old"
+            [ "$(git log -1 --format=%ae "$old")" = "$bot" ] || {
+              echo "::warning::Someone else changed the mutation-floor branch, so it stays as it is"; exit 0; }
+          fi
           git switch -C mutation-floor
           echo "$new" > .mutation-floor
           title="test: raise mutation floor to $new"
-          git -c user.name=mutation-ratchet -c user.email=mutation-ratchet@users.noreply.github.com \
+          git -c user.name=mutation-ratchet -c user.email="$bot" \
             commit -am "$title"
-          git push --force origin mutation-floor
+          git push --force-with-lease="mutation-floor:$old" origin mutation-floor
           body="Mutation score $SCORE; the floor rises from $FLOOR to $new, keeping $MARGIN points of margin."
           gh pr create --head mutation-floor --title "$title" --body "$body" ||
             gh pr edit mutation-floor --title "$title" --body "$body"

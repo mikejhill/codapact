@@ -56,7 +56,7 @@ def test_evaluate(counts: dict[str, int], floor: float, verdict: str) -> None:
     assert (score is None) == (verdict == "execution-failure")
 
 
-@pytest.mark.parametrize("text", ["", "abc", "70 80", "101", "-1"])
+@pytest.mark.parametrize("text", ["", "abc", "70 80", "101", "-1", "６０"])
 def test_floor_must_be_one_percentage(tmp_path: Path, text: str) -> None:
     (tmp_path / "floor").write_text(text)
     with pytest.raises(ValueError, match="one number from 0 to 100"):
@@ -96,11 +96,11 @@ def test_main_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     output = tmp_path / "output"
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    assert _main(tmp_path, "61", CORE, MODEL) == 1
-    assert _main(tmp_path, "60", CORE.replace("survived", "not checked"), MODEL) == 2
-    assert _main(tmp_path, "high", CORE) == 2
+    assert _main(tmp_path, "61", CORE, MODEL) == 3
+    assert _main(tmp_path, "60", CORE.replace("survived", "not checked"), MODEL) == 1
+    assert _main(tmp_path, "high", CORE) == 1
     missing = ["--results", str(tmp_path / "missing.txt"), "--output", str(tmp_path / "out")]
-    assert mutation_score.main(missing) == 2
+    assert mutation_score.main(missing) == 1
     assert output.read_text("utf-8").count("verdict=execution-failure") == 3
 
 
