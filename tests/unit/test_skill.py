@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,8 @@ def test_bundled_reads_the_package_skill(tmp_path: Path, monkeypatch: pytest.Mon
     (package / "skill" / ".hidden").write_text("x")
     (package / "skill" / "__pycache__" / "x.pyc").write_bytes(b"x")
     monkeypatch.syspath_prepend(str(tmp_path))
+    # An earlier run in this process (mutmut) leaves the package imported from its own folder.
+    monkeypatch.delitem(sys.modules, "acme_pkg", raising=False)
     skill = bundled("acme_pkg", "prog")
     assert skill.name == "acme" and list(skill.files) == ["SKILL.md"] and "# Acme" in skill.text
     with pytest.raises(SkillError, match="does not ship an agent skill"):

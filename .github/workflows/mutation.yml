@@ -1,10 +1,9 @@
 name: Mutation
 # Mutation testing measures whether the tests notice behavior changes. It is slow
-# (~18k mutants), so it runs in parallel shards after merges to main, weekly, and on
-# demand; it never gates a PR. Each shard must finish and meet the score floor.
+# (~40k mutants), so it runs weekly and on demand and never gates a PR or a release.
+# A failed run or a score below .mutation-floor opens an issue; a rising score opens a
+# PR that raises the floor. A dispatch from a branch only scores that branch.
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: '23 6 * * 1'
   workflow_dispatch:
@@ -12,38 +11,18 @@ permissions:
   contents: read
 concurrency:
   group: mutation-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
-  mutmut:
-    name: mutmut ${{ matrix.shard.name }}
+  mutate:
+    name: mutmut shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - {name: openapi, patterns: 'codapact.sources.openapi.*'}
-          - {name: sources, patterns: 'codapact.sources.graphql.* codapact.sources.loader.* codapact.sources.base.*'}
-          - {name: targets, patterns: 'codapact.targets.*'}
-          # runtime is split eight ways: as one shard it outgrew the 65-minute cap, and
-          # the CLI modules (~3.8k slow mutants) did too, cli.py alone included. cli.py is
-          # split by mutant name: module functions and small classes, CliRuntime's private
-          # methods, and its public ones.
-          # A new codapact.runtime module, or a cli.py class starting with C, must be added
-          # to one of these patterns.
-          - {name: runtime-cli, patterns: 'codapact.runtime.cli.x_* codapact.runtime.cli.xǁ[!C]* codapact.runtime.cli.xǁCliParserǁ*'}
-          - {name: runtime-cli-run, patterns: 'codapact.runtime.cli.xǁCliRuntimeǁ_*'}
-          - {name: runtime-cli-runtime, patterns: 'codapact.runtime.cli.xǁCliRuntimeǁ[!_]*'}
-          - {name: runtime-cli-auth, patterns: 'codapact.runtime.cli_auth.*'}
-          - {name: runtime-cli-tools, patterns: 'codapact.runtime.cli_tools.*'}
-          - {name: runtime-mcp, patterns: 'codapact.runtime.mcp_tools.* codapact.runtime.mcp_server.* codapact.runtime.picking.*'}
-          - {name: runtime-auth, patterns: 'codapact.runtime.oauth.* codapact.runtime.auth.* codapact.runtime.credentials.*'}
-          - {name: runtime-core, patterns: 'codapact.runtime.arguments.* codapact.runtime.middleware.* codapact.runtime.errors.* codapact.runtime.abstractions.* codapact.runtime.protocols.* codapact.runtime.client.* codapact.runtime.codec.* codapact.runtime.selftest.*'}
-          - {name: pipeline, patterns: 'codapact.pipeline.* codapact.plugins.* codapact.commands.*'}
-          - {name: model, patterns: 'codapact.model.* codapact.shaping.* codapact.surface.* codapact.core.*'}
-    env:
-      # Baseline 2026-11-11: ~74% overall. Raise as survivors are fixed; never lower.
-      MUTATION_FLOOR: '70'
+        # Each shard tests the mutants whose number ends in its digit. Together they cover
+        # every module, new ones included, and each gets a like share of the slow ones.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,27 +34,154 @@ jobs:
       - run: uv sync --locked --group mutation
       - name: Run mutmut
         env:
-          PATTERNS: ${{ matrix.shard.patterns }}
-        run: |
-          set +e
-          read -ra patterns <<< "$PATTERNS"
-          timeout --signal=TERM --kill-after=30s 65m uv run mutmut run --max-children 4 "${patterns[@]}"
-          echo "run_exit=$?" >> "$GITHUB_ENV"
-          mkdir -p mutation-report
-          uv run mutmut results --all true > mutation-report/results.txt
-      - name: Enforce mutation score floor
+          SHARD: ${{ matrix.shard }}
+        # mutmut exits 0 when mutants survive, and 1 when the unmutated suite fails.
+        run: uv run mutmut run --max-children 4 "*__mutmut_*$SHARD"
+      - name: Collect this shard's results
+        if: always()
         env:
-          PATTERNS: ${{ matrix.shard.patterns }}
+          SHARD: ${{ matrix.shard }}
         run: |
-          test "$run_exit" = 0 || { echo "mutmut did not finish (exit $run_exit)"; exit 1; }
-          read -ra patterns <<< "$PATTERNS"
-          args=()
-          for pattern in "${patterns[@]}"; do args+=(--pattern "$pattern"); done
-          uv run python scripts/mutation_score.py --results mutation-report/results.txt "${args[@]}"
+          mkdir -p mutation-report
+          uv run mutmut results --all true > all.txt
+          grep -E "__mutmut_[0-9]*$SHARD: " all.txt > "mutation-report/shard-$SHARD.txt"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutation-report-${{ matrix.shard.name }}
+          name: mutation-shard-${{ matrix.shard }}
           path: mutation-report/
           if-no-files-found: warn
           retention-days: 30
+
+  score:
+    name: Mutation score
+    needs: mutate
+    if: always() && needs.mutate.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      verdict: ${{ steps.score.outputs.verdict }}
+      score: ${{ steps.score.outputs.score }}
+      floor: ${{ steps.score.outputs.floor }}
+    steps:
+      - name: Every shard finished
+        env:
+          RESULT: ${{ needs.mutate.result }}
+        run: |
+          [ "$RESULT" = success ] || { echo "::error::A shard did not finish, so there is no score"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-shard-*
+          path: shards
+          merge-multiple: true
+      - name: Score
+        id: score
+        run: |
+          code=0
+          python3 scripts/mutation_score.py --results shards/shard-*.txt || code=$?
+          # 1 is a valid score below the floor, which the alert job reports.
+          [ "$code" -le 1 ] || exit "$code"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report
+          path: mutation-report/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  alert:
+    name: Open or close the alert issue
+    needs: score
+    if: always() && needs.score.result != 'skipped' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - if: needs.score.outputs.verdict == 'below-floor'
+        continue-on-error: true # The issue still opens without the table.
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutation-report
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # No verdict means a shard or the score job failed.
+          VERDICT: ${{ needs.score.outputs.verdict || 'execution-failure' }}
+          SCORE: ${{ needs.score.outputs.score }}
+          FLOOR: ${{ needs.score.outputs.floor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for label in mutation-score mutation-run-failure agent-ready; do
+            gh label create "$label" --color B60205 2> /dev/null || true
+          done
+          raise() { # label, title, body: refresh the open issue or create one
+            number=$(gh issue list --label "$1" --state open --json number --jq '.[0].number // empty')
+            if [ -z "$number" ]; then
+              gh issue create --label "$1" --label agent-ready --title "$2" --body "$3"
+            else
+              gh issue edit "$number" --body "$3"
+              gh issue comment "$number" --body "Still open on $GITHUB_SHA. Run: $RUN_URL"
+            fi
+          }
+          clear_alert() {
+            for number in $(gh issue list --label "$1" --state open --json number --jq '.[].number'); do
+              gh issue close "$number" --comment "Resolved by $RUN_URL"
+            done
+          }
+          case "$VERDICT" in
+            pass) clear_alert mutation-score; clear_alert mutation-run-failure ;;
+            below-floor)
+              clear_alert mutation-run-failure
+              raise mutation-score "Mutation score below the floor" "Score $SCORE is below the floor $FLOOR on $GITHUB_SHA. Run: $RUN_URL
+
+          Add assertions that kill survivors, weakest modules first. The run's \`mutation-report\` artifact lists every survivor; \`uv run mutmut show NAME\` prints one. The next run at or above the floor closes this issue.
+
+          $(head -c 50000 report.md 2> /dev/null || true)" ;;
+            *)
+              raise mutation-run-failure "Mutation testing did not complete" "No valid score on $GITHUB_SHA. Run: $RUN_URL
+
+          Read the log of the first failed shard. \`failed to collect stats\` or \`Failed to run clean test\` means that a test fails in mutmut's copy of the project: it reads a path missing from \`also_copy\`, or it fails when the suite runs again in the same process." ;;
+          esac
+
+  ratchet:
+    name: Raise the floor
+    needs: score
+    if: needs.score.outputs.verdict == 'pass' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: main # Holds the release App's key; main only.
+    env:
+      MARGIN: '3' # Points kept between a new score and the floor.
+    steps:
+      # A PR opened with GITHUB_TOKEN would get no checks.
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app.outputs.token }}
+      - env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SCORE: ${{ needs.score.outputs.score }}
+          FLOOR: ${{ needs.score.outputs.floor }}
+        run: |
+          new=$(awk -v s="$SCORE" -v m="$MARGIN" 'BEGIN { printf "%d", s - m }')
+          awk -v n="$new" -v f="$FLOOR" 'BEGIN { exit !(n > f) }' || { echo "Floor $FLOOR stays"; exit 0; }
+          git switch -C mutation-floor
+          echo "$new" > .mutation-floor
+          title="test: raise mutation floor to $new"
+          git -c user.name=mutation-ratchet -c user.email=mutation-ratchet@users.noreply.github.com \
+            commit -am "$title"
+          git push --force origin mutation-floor
+          body="Mutation score $SCORE; the floor rises from $FLOOR to $new, keeping $MARGIN points of margin."
+          gh pr create --head mutation-floor --title "$title" --body "$body" ||
+            gh pr edit mutation-floor --title "$title" --body "$body"
+          gh pr merge mutation-floor --auto --squash || echo "::notice::Merge the floor PR when it is green"

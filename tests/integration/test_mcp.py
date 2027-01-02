@@ -21,7 +21,7 @@ import jsonschema
 import mcp_types as types
 import pytest
 from mcp.client.client import Client
-from mcp.client.stdio import StdioServerParameters
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.exceptions import MCPError
 
 from codapact.core.errors import CodapactError
@@ -739,7 +739,10 @@ def test_stdio_server(petstore: tuple[Path, Any], api_url: str, mode: Any) -> No
     )
 
     async def main() -> None:
-        async with Client(parameters, mode=mode) as client:
+        # The default errlog is sys.stderr from when mcp was imported, which pytest closes
+        # after the first run in a process (mutmut runs the suite more than once).
+        transport = stdio_client(parameters, errlog=sys.stderr)
+        async with Client(transport, mode=mode) as client:
             tools = (await client.list_tools()).tools
             assert {t.name for t in tools} >= {"pets_list", "pets_get"}
             assert "pets_delete" not in {t.name for t in tools}
