@@ -16,7 +16,7 @@ jobs:
   mutate:
     name: mutmut shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300 # A shard takes about two hours.
     strategy:
       fail-fast: false
       max-parallel: 5 # Leave runners for CI: the account's repositories share them.

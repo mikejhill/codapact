@@ -70,7 +70,8 @@ reason; that is reviewed like any other change.
 
 The weekly run scores the unit and integration suites against `.mutation-floor`. A run that
 fails or scores below the floor opens an `agent-ready` issue, and the next good run closes
-it. A score more than 3 points above the floor opens a PR that raises it. A PR that lowers
+it. A score at least 4 points above the floor opens a PR
+that raises it, keeping 3 points of margin. A PR that lowers
 the floor fails CI unless it carries the `floor-decrease` label.
 
 mutmut runs those suites in a copy of the project, several times in one process. Two kinds
@@ -80,8 +81,8 @@ of test pass in CI and still stop the whole run:
 - A test that fails the second time: it changes a parametrized value or a module-level
   object, or leaves a module in `sys.modules`. Copy the value, or undo the change.
 
-To check a branch, run `gh workflow run mutation.yml --ref BRANCH`. It reports a score and
-opens no issue.
+To check a branch, run `gh workflow run mutation.yml --ref BRANCH`. It takes four to
+five hours, reports a score, and opens no issue.
 
 ## Running locally
 
