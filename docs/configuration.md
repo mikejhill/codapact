@@ -492,7 +492,8 @@ in, only a key that looks like a misspelled one is refused. Where the contract a
 keys (GraphQL, or `additionalProperties: false`), an undeclared key is refused before the
 request, unless an extension's hook changes results. Elsewhere the API may send keys its
 contract does not declare, so the data decides: with `--all`, nothing is printed until such a
-key turns up, and paging stops when none of the first 100 results has it. For a key rarer than
+key turns up, and paging stops when none of the first 100 results has it (results with `null` on the way to the key cannot
+tell, and are printed after 100). For a key rarer than
 that, `--all --extract '[]' --pick KEY` looks at every result. An object with an `id` is a record:
 its own list needs a path (`comments[].name`). After a command that changes data, a key that
 `--pick` or `--extract` does not find is a warning, because the change is made.

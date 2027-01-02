@@ -188,7 +188,8 @@ class Session:
     def _call(self, tool: Tool, args: argparse.Namespace, options: dict[str, Any]) -> Outcome:
         hooks = (*self.runtime._call_hooks(args), OnlyOperation(str(tool.meta.get("operation"))))
         client = self.make_client({**options, "hooks": hooks})
-        self.runtime.refuse_picks(self._picker(tool, args.pick, items=bool(args.all)), hooks)
+        asked = self._picker(tool, args.pick, items=bool(args.all))
+        self.runtime.refuse_picks(asked, hooks, self.slim)
         result = tool.leaf.parser.get_default("handler")(client, args)
         if isinstance(result, bytearray):
             result = bytes(result)

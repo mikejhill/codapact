@@ -18,6 +18,7 @@ from codapact.core.naming import Name
 from codapact.model.api import Api
 from codapact.model.types import (
     Alias,
+    Field,
     ListOf,
     MapOf,
     Nullable,
@@ -214,46 +215,60 @@ class Shape:
             shape = shape.at(((key, index),))
         return False
 
-    @property
-    def closed(self) -> bool:
-        """Whether an object here has the declared keys and, by contract, no others."""
-        return (
-            bool(self.records)
-            and self.known
-            and not self.values
-            and not self.lists
-            and all(record.closed for record in self.records)
-        )
-
     def forbids(self, path: Path) -> bool:
-        """Whether the contract leaves no room for ``path``, declared or not."""
+        """Whether the contract leaves no room for ``path`` in any variant, whatever the data."""
         shape = self
         for key, index in path:
-            if key and find_key(shape.names(), key) is None:
-                return shape.closed
-            shape = shape.at(((key, index),))
+            if key:
+                if not shape.known or shape.values or shape.lists:
+                    return False
+                found = [_spelled(record, key) for record in shape.records]
+                if any(
+                    not fields and not record.closed
+                    for record, fields in zip(shape.records, found, strict=True)
+                ):
+                    return False
+                if not any(found):
+                    return bool(shape.records)
+                types = [f.type for fields in found for f in fields]
+                shape = Shape(self.api, types, self.types)
+            shape = shape.item() if index else shape
         return False
 
-    def places(self) -> Iterator[Shape]:
-        """Yield each object in here that ``levels`` might pick from, whatever the data."""
-        todo: list[tuple[Shape, int]] = [(self, 0)]
-        seen: set[tuple[TypeExpr, ...]] = set()
+    def places(self, *, slimmed: bool = False) -> Iterator[Shape]:
+        """Yield each object in here that ``levels`` might pick from, whatever the data.
+
+        ``slimmed`` says that ``--slim`` takes away the ``id`` at which ``levels`` stops.
+        """
+        todo: list[tuple[Shape, int, bool]] = [(self, 0, False)]
+        seen: set[str] = set()  # not the nodes: a literal may hold an unhashable value
         while todo:
-            shape, depth = todo.pop(0)
-            if shape.nodes in seen or depth > MAX_DEPTH:
+            shape, depth, listed = todo.pop(0)
+            if (same := f"{listed}{shape.nodes!r}") in seen or depth > MAX_DEPTH:
                 continue
-            seen.add(shape.nodes)
+            seen.add(same)
             if shape.holds_object() or not shape.known:
                 yield shape
             if shape.lists:
-                todo.append((shape.item(), depth + 1))
-            if shape.records and all(_is_entity(record) for record in shape.records):
+                todo.append((shape.item(), depth + 1, True))
+            entity = shape.records and all(_is_entity(record) for record in shape.records)
+            if listed or (entity and not slimmed):  # ``levels`` goes no further
                 continue
             todo += [
-                (inner, depth + 1)
+                (inner, depth + 1, False)
                 for inner in (shape.key(name) for name in shape.names())
                 if inner.holds_object() or inner.lists or not inner.known
             ]
+
+
+def _spelled(record: Record, key: str) -> list[Field]:
+    """Return every field ``key`` might mean, also by the API's own name for it."""
+    wanted = plain(key)
+    return [
+        f
+        for f in record.fields
+        if key in (f.name, f.wire) or (wanted and wanted in (plain(f.name), plain(f.wire)))
+    ]
 
 
 def _is_entity(record: Record) -> bool:
@@ -485,13 +500,15 @@ class Picker:
     def _declares(level: Level, heads: Sequence[str]) -> bool:
         return any(level.shape.declares(((head, None),)) for head in heads)
 
-    def refuse_forbidden(self) -> None:
+    def refuse_forbidden(self, slim: Sequence[str] = ()) -> None:
         """Refuse, before the request, keys that by contract no result can have.
 
         Most contracts let an API send more keys than they declare. Then only the data
-        can tell, so a key they do not declare is not refused here.
+        can tell, so a key they do not declare is not refused here. ``slim`` are the keys
+        that are dropped from the result first.
         """
-        places = [self.shape] if self.items else list(self.shape.places())
+        slimmed = any(plain(key) == "id" for key in slim)
+        places = [self.shape] if self.items else list(self.shape.places(slimmed=slimmed))
         wrong = [
             name
             for name, path in self.paths.items()
@@ -509,7 +526,8 @@ class Picker:
         """Yield picked ``rows``, none of them before every undeclared key is found.
 
         A key that is neither declared nor in the first ``EARLY`` rows is refused there, so
-        a wrong name costs a few pages at most and prints nothing.
+        a wrong name costs a few pages at most and prints nothing. Rows that cannot tell (a
+        ``null`` on the way to the key) are shown after that many.
         """
         doubtful = [name for name, path in self.paths.items() if not self.shape.declares(path)]
         held: list[Any] | None = []

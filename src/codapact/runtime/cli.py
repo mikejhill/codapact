@@ -2636,7 +2636,7 @@ class CliRuntime:
             if extract:
                 select(None, extract)
             asked = self._picker(args, items=self._pages(args), extract=extract)
-            self.refuse_picks(asked, options.get("hooks") or ())
+            self.refuse_picks(asked, options.get("hooks") or (), slim)
             caught: list[warnings.WarningMessage] = []
             streamed = items = picked = False
             try:
@@ -2768,7 +2768,7 @@ class CliRuntime:
         return bool(paginated and getattr(args, "all", False))
 
     @staticmethod
-    def refuse_picks(keep: Picker | None, hooks: Sequence[Any]) -> None:
+    def refuse_picks(keep: Picker | None, hooks: Sequence[Any], slim: Sequence[str]) -> None:
         """Refuse, before the request, picked keys the contract does not allow.
 
         Not when one of the call's ``hooks`` runs on the result: it may add keys.
@@ -2779,7 +2779,7 @@ class CliRuntime:
             for hook in hooks
         )
         if keep and same:
-            keep.refuse_forbidden()
+            keep.refuse_forbidden(slim)
 
     def _rows(
         self, args: argparse.Namespace, items: Iterable[Any], slim: Sequence[str], err: TextIO

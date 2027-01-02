@@ -12,6 +12,7 @@ from codapact.model.types import (
     Alias,
     Field,
     ListOf,
+    Literal,
     MapOf,
     Nullable,
     Primitive,
@@ -413,6 +414,13 @@ STRICT = Api(
         closed("Mixed", task=Ref("Task"), extra=Primitive(ScalarKind.ANY)),
         Record("Envelope", (Field("items", ListOf(Ref("Task"))),)),
         Record("Open", (Field("id", TEXT),), additional=TEXT, closed=True),
+        closed("Row", title=TEXT, owner=Ref("User")),
+        Record("OpenVariant", (Field("name", TEXT),)),
+        closed("Other", title=TEXT, own_er=TEXT),
+        Union("RowOrOpen", (Variant(Ref("Row")), Variant(Ref("OpenVariant")))),
+        Union("RowOrOther", (Variant(Ref("Row")), Variant(Ref("Other")))),
+        Record("Sized", (Field("n16_x_16", TEXT, wire_name="16x16"),), closed=True),
+        closed("Small", id=TEXT, owner=Ref("User")),
     ),
     operations=tuple(
         Operation(name, OperationKind.QUERY, (), result, pagination=paging)
@@ -423,6 +431,12 @@ STRICT = Api(
             ("mixed", Ref("Mixed"), None),
             ("open", Ref("Open"), None),
             ("text", TEXT, None),
+            ("rows", ListOf(Ref("Row")), None),
+            ("either", Ref("RowOrOpen"), None),
+            ("spelled", Ref("RowOrOther"), None),
+            ("sized", Ref("Sized"), None),
+            ("small", Ref("Small"), None),
+            ("constant", ListOf(Literal({"id": 1})), None),
         )
     ),
 )
@@ -475,12 +489,30 @@ def test_a_refusal_without_data_lists_the_keys_to_pick() -> None:
         ("zzz", "text", {}),  # a text is printed whole
         ("zzz", "none", {}),
         ("title[0]", "get", {}),  # left to the data
+        ("owner.email", "either", {}),  # the other variant may send any owner
+        ("OwnEr", "spelled", {}),  # either variant's key, by the data
+        ("16x16", "sized", {}),  # the API's name, kept when responses are not decoded
+        ("id", "constant", {}),
     ],
 )
 def test_a_key_that_may_exist_is_left_to_the_data(
     fields: str, operation: str, more: dict[str, Any]
 ) -> None:
     refuse(fields, operation, **more)
+
+
+def test_keys_of_objects_inside_rows_are_refused_without_their_path() -> None:
+    with pytest.raises(PickError, match="'login'"):
+        refuse("login", "rows")
+    refuse("owner.login", "rows")
+
+
+def test_slimming_away_the_id_opens_what_the_record_wraps() -> None:
+    chosen = picker("login", lambda: STRICT, "small")
+    assert chosen is not None
+    chosen.refuse_forbidden(("id",))
+    with pytest.raises(PickError):
+        chosen.refuse_forbidden(("avatar",))
 
 
 def settle(rows: list[Any], fields: str, operation: str = "many") -> tuple[list[Any], int, str]:
