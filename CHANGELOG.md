@@ -2,6 +2,13 @@
 
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
+## [0.30.1](https://github.com/mikejhill/codapact/compare/v0.30.0...v0.30.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* reject a wrong --pick key before printing or paging on ([#172](https://github.com/mikejhill/codapact/issues/172)) ([a090d65](https://github.com/mikejhill/codapact/commit/a090d65ac32c42254f832ac7a3779066a7bd71c1))
+
 ## [0.30.0](https://github.com/mikejhill/codapact/compare/v0.29.0...v0.30.0) (2027-01-01)
 
 
