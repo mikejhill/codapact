@@ -489,8 +489,8 @@ keys. Name keys inside others by path (`owner.name`, `items[].id`). `displayName
 `display_name`. A key the contract declares but the result leaves out is `null`; one that
 neither has is an error (exit `2`) listing the keys there are. When there is no data to look
 in, only a key that looks like a misspelled one is refused. Where the contract allows no other
-keys (GraphQL, or `additionalProperties: false`), an undeclared key is refused before the
-request, unless an extension's hook changes results. Elsewhere the API may send keys its
+keys anywhere in the result (GraphQL, or `additionalProperties: false` throughout), a key it
+declares nowhere is refused before the request, unless an extension's hook changes results. Elsewhere the API may send keys its
 contract does not declare, so the data decides: with `--all`, nothing is printed until such a
 key turns up, and paging stops when none of the first 100 results has it (results with `null` on the way to the key cannot
 tell, and are printed after 100). For a key rarer than

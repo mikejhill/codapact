@@ -416,11 +416,11 @@ STRICT = Api(
         Record("Open", (Field("id", TEXT),), additional=TEXT, closed=True),
         closed("Row", title=TEXT, owner=Ref("User")),
         Record("OpenVariant", (Field("name", TEXT),)),
-        closed("Other", title=TEXT, own_er=TEXT),
+        closed("Other", title=TEXT, own_er=Ref("User")),
         Union("RowOrOpen", (Variant(Ref("Row")), Variant(Ref("OpenVariant")))),
         Union("RowOrOther", (Variant(Ref("Row")), Variant(Ref("Other")))),
+        closed("Spelled", rows=ListOf(Ref("RowOrOther"))),
         Record("Sized", (Field("n16_x_16", TEXT, wire_name="16x16"),), closed=True),
-        closed("Small", id=TEXT, owner=Ref("User")),
     ),
     operations=tuple(
         Operation(name, OperationKind.QUERY, (), result, pagination=paging)
@@ -435,8 +435,8 @@ STRICT = Api(
             ("either", Ref("RowOrOpen"), None),
             ("spelled", Ref("RowOrOther"), None),
             ("sized", Ref("Sized"), None),
-            ("small", Ref("Small"), None),
-            ("constant", ListOf(Literal({"id": 1})), None),
+            ("spellings", Ref("Spelled"), PagePagination("page", ("rows",))),
+            ("constant", ListOf(Nullable(Literal({"id": 1}))), None),
         )
     ),
 )
@@ -455,7 +455,6 @@ def refuse(fields: str, operation: str, **more: Any) -> None:
         ("assignee", "page", {}),
         ("items[].assignee", "page", {}),
         ("assignee", "page", {"items": True}),
-        ("assignee", "envelope", {"items": True}),
         ("assignee", "page", {"extract": "items[]"}),
         ("assignee", "page", {"extract": "items[0]"}),
     ],
@@ -465,6 +464,11 @@ def test_a_key_a_closed_contract_lacks_is_refused_without_data(
 ) -> None:
     with pytest.raises(PickError, match=r"does not allow the key .*did you mean assignee_id\?"):
         refuse(fields, operation, **more)
+
+
+def test_a_refusal_lists_every_key_when_extract_leads_nowhere() -> None:
+    with pytest.raises(PickError, match=r"Available keys: n16_x_16$"):
+        refuse("zzz", "sized", extract="nowhere")
 
 
 def test_a_refusal_without_data_lists_the_keys_to_pick() -> None:
@@ -493,6 +497,9 @@ def test_a_refusal_without_data_lists_the_keys_to_pick() -> None:
         ("OwnEr", "spelled", {}),  # either variant's key, by the data
         ("16x16", "sized", {}),  # the API's name, kept when responses are not decoded
         ("id", "constant", {}),
+        ("assignee", "envelope", {"items": True}),
+        ("login", "rows", {}),  # declared, but in the owner
+        ("email", "either", {"extract": "owner"}),
     ],
 )
 def test_a_key_that_may_exist_is_left_to_the_data(
@@ -501,18 +508,12 @@ def test_a_key_that_may_exist_is_left_to_the_data(
     refuse(fields, operation, **more)
 
 
-def test_keys_of_objects_inside_rows_are_refused_without_their_path() -> None:
-    with pytest.raises(PickError, match="'login'"):
-        refuse("login", "rows")
-    refuse("owner.login", "rows")
-
-
-def test_slimming_away_the_id_opens_what_the_record_wraps() -> None:
-    chosen = picker("login", lambda: STRICT, "small")
+@pytest.mark.parametrize(("key", "operation"), [("16x16", "sized"), ("OwnEr.login", "spellings")])
+def test_declared_keys_in_other_spellings_do_not_stop_paging(key: str, operation: str) -> None:
+    chosen = picker(key, lambda: STRICT, operation, items=True)
     assert chosen is not None
-    chosen.refuse_forbidden(("id",))
-    with pytest.raises(PickError):
-        chosen.refuse_forbidden(("avatar",))
+    rows = [{"title": "T"}] * (EARLY + 1)
+    assert len([next(chosen.settled(chosen.item(row) for row in rows))]) == 1
 
 
 def settle(rows: list[Any], fields: str, operation: str = "many") -> tuple[list[Any], int, str]:

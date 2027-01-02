@@ -189,7 +189,7 @@ class Session:
         hooks = (*self.runtime._call_hooks(args), OnlyOperation(str(tool.meta.get("operation"))))
         client = self.make_client({**options, "hooks": hooks})
         asked = self._picker(tool, args.pick, items=bool(args.all))
-        self.runtime.refuse_picks(asked, hooks, self.slim)
+        self.runtime.refuse_picks(asked, hooks)
         result = tool.leaf.parser.get_default("handler")(client, args)
         if isinstance(result, bytearray):
             result = bytes(result)
