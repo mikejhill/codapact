@@ -58,7 +58,7 @@ def test_evaluate(counts: dict[str, int], floor: float, verdict: str) -> None:
 
 @pytest.mark.parametrize("text", ["", "abc", "70 80", "101", "-1", "６０"])
 def test_floor_must_be_one_percentage(tmp_path: Path, text: str) -> None:
-    (tmp_path / "floor").write_text(text)
+    (tmp_path / "floor").write_text(text, "utf-8")
     with pytest.raises(ValueError, match="one number from 0 to 100"):
         mutation_score.read_floor(tmp_path / "floor")
 
@@ -99,9 +99,11 @@ def test_main_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert _main(tmp_path, "61", CORE, MODEL) == 3
     assert _main(tmp_path, "60", CORE.replace("survived", "not checked"), MODEL) == 1
     assert _main(tmp_path, "high", CORE) == 1
+    assert _main(tmp_path, "60", CORE, "") == 1  # an empty shard
+    assert _main(tmp_path, "60", CORE, CORE) == 1  # overlapping shards
     missing = ["--results", str(tmp_path / "missing.txt"), "--output", str(tmp_path / "out")]
     assert mutation_score.main(missing) == 1
-    assert output.read_text("utf-8").count("verdict=execution-failure") == 3
+    assert output.read_text("utf-8").count("verdict=execution-failure") == 5
 
 
 def test_the_committed_floor_is_valid() -> None:

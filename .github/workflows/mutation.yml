@@ -190,4 +190,5 @@ jobs:
           git push origin mutation-floor
           body="Mutation score $SCORE; the floor rises from $FLOOR to $new, keeping $MARGIN points of margin."
           gh pr create --head mutation-floor --title "$title" --body "$body"
-          gh pr merge mutation-floor --auto --squash || echo "::notice::Merge the floor PR when it is green"
+          gh pr merge mutation-floor --auto --squash --match-head-commit "$(git rev-parse HEAD)" ||
+            echo "::notice::Merge the floor PR when it is green"

@@ -100,7 +100,12 @@ def _append(variable: str, text: str) -> None:
 def _merge(paths: Iterable[Path]) -> dict[str, str]:
     statuses: dict[str, str] = {}
     for path in paths:
-        statuses.update(parse(path.read_text("utf-8")))
+        shard = parse(path.read_text("utf-8"))
+        if not shard:
+            raise ValueError(f"{path} has no mutants")
+        if repeated := statuses.keys() & shard.keys():
+            raise ValueError(f"{path} repeats {min(repeated)}")
+        statuses.update(shard)
     return statuses
 
 
