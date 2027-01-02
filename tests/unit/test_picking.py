@@ -12,6 +12,7 @@ from codapact.model.types import (
     Alias,
     Field,
     ListOf,
+    Literal,
     MapOf,
     Nullable,
     Primitive,
@@ -22,7 +23,7 @@ from codapact.model.types import (
     Union,
     Variant,
 )
-from codapact.runtime.picking import PickError, drop_keys, picker
+from codapact.runtime.picking import EARLY, PickError, drop_keys, picker
 
 TEXT = Primitive(ScalarKind.STRING)
 
@@ -397,3 +398,170 @@ def test_keys_the_api_left_out_are_explained() -> None:
     with pytest.raises(PickError) as error:
         pick({"accounts": [{"id": 1}]}, "nme", "many")
     assert "name the key there" not in str(error.value)
+
+
+def closed(title: str, /, **fields: TypeExpr) -> Record:
+    return Record(title, tuple(Field(key, kind) for key, kind in fields.items()), closed=True)
+
+
+STRICT = Api(
+    "strict",
+    "1",
+    types=(
+        closed("Task", id=TEXT, title=TEXT, assignee_id=TEXT, owner=Ref("User")),
+        closed("User", login=TEXT, avatar=TEXT, boss=Ref("User")),
+        closed("Page", items=ListOf(Ref("Task")), total=TEXT),
+        closed("Mixed", task=Ref("Task"), extra=Primitive(ScalarKind.ANY)),
+        Record("Envelope", (Field("items", ListOf(Ref("Task"))),)),
+        Record("Open", (Field("id", TEXT),), additional=TEXT, closed=True),
+        closed("Row", title=TEXT, owner=Ref("User")),
+        Record("OpenVariant", (Field("name", TEXT),)),
+        closed("Other", title=TEXT, own_er=Ref("User")),
+        Union("RowOrOpen", (Variant(Ref("Row")), Variant(Ref("OpenVariant")))),
+        Union("RowOrOther", (Variant(Ref("Row")), Variant(Ref("Other")))),
+        closed("Spelled", rows=ListOf(Ref("RowOrOther"))),
+        Record("Sized", (Field("n16_x_16", TEXT, wire_name="16x16"),), closed=True),
+    ),
+    operations=tuple(
+        Operation(name, OperationKind.QUERY, (), result, pagination=paging)
+        for name, result, paging in (
+            ("get", Ref("Task"), None),
+            ("page", Ref("Page"), PagePagination("page", ("items",))),
+            ("envelope", Ref("Envelope"), PagePagination("page", ("items",))),
+            ("mixed", Ref("Mixed"), None),
+            ("open", Ref("Open"), None),
+            ("text", TEXT, None),
+            ("rows", ListOf(Ref("Row")), None),
+            ("either", Ref("RowOrOpen"), None),
+            ("spelled", Ref("RowOrOther"), None),
+            ("sized", Ref("Sized"), None),
+            ("spellings", Ref("Spelled"), PagePagination("page", ("rows",))),
+            ("constant", ListOf(Nullable(Literal({"id": 1}))), None),
+        )
+    ),
+)
+
+
+def refuse(fields: str, operation: str, **more: Any) -> None:
+    chosen = picker(fields, lambda: STRICT, operation, **more)
+    assert chosen is not None
+    chosen.refuse_forbidden()
+
+
+@pytest.mark.parametrize(
+    ("fields", "operation", "more"),
+    [
+        ("id,assignee", "get", {}),
+        ("assignee", "page", {}),
+        ("items[].assignee", "page", {}),
+        ("assignee", "page", {"items": True}),
+        ("assignee", "page", {"extract": "items[]"}),
+        ("assignee", "page", {"extract": "items[0]"}),
+    ],
+)
+def test_a_key_a_closed_contract_lacks_is_refused_without_data(
+    fields: str, operation: str, more: dict[str, Any]
+) -> None:
+    with pytest.raises(PickError, match=r"does not allow the key .*did you mean assignee_id\?"):
+        refuse(fields, operation, **more)
+
+
+def test_a_refusal_lists_every_key_when_extract_leads_nowhere() -> None:
+    with pytest.raises(PickError, match=r"Available keys: n16_x_16$"):
+        refuse("zzz", "sized", extract="nowhere")
+
+
+def test_a_refusal_without_data_lists_the_keys_to_pick() -> None:
+    with pytest.raises(PickError) as error:
+        refuse("zzz", "page")
+    assert str(error.value) == (
+        "pick: the contract does not allow the key 'zzz'. "
+        "Available keys: id, title, assignee_id, owner"
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "operation", "more"),
+    [
+        ("id,assigneeId,owner.login", "get", {}),
+        ("login", "page", {"extract": "items[].owner"}),
+        ("total", "page", {}),
+        ("title", "page", {}),
+        ("assignee", "envelope", {}),  # the envelope may send more keys
+        ("zzz", "mixed", {}),  # an untyped value may have any key
+        ("zzz", "open", {}),
+        ("zzz", "text", {}),  # a text is printed whole
+        ("zzz", "none", {}),
+        ("title[0]", "get", {}),  # left to the data
+        ("owner.email", "either", {}),  # the other variant may send any owner
+        ("OwnEr", "spelled", {}),  # either variant's key, by the data
+        ("16x16", "sized", {}),  # the API's name, kept when responses are not decoded
+        ("id", "constant", {}),
+        ("assignee", "envelope", {"items": True}),
+        ("login", "rows", {}),  # declared, but in the owner
+        ("email", "either", {"extract": "owner"}),
+    ],
+)
+def test_a_key_that_may_exist_is_left_to_the_data(
+    fields: str, operation: str, more: dict[str, Any]
+) -> None:
+    refuse(fields, operation, **more)
+
+
+@pytest.mark.parametrize(("key", "operation"), [("16x16", "sized"), ("OwnEr.login", "spellings")])
+def test_declared_keys_in_other_spellings_do_not_stop_paging(key: str, operation: str) -> None:
+    chosen = picker(key, lambda: STRICT, operation, items=True)
+    assert chosen is not None
+    rows = [{"title": "T"}] * (EARLY + 1)
+    assert len([next(chosen.settled(chosen.item(row) for row in rows))]) == 1
+
+
+def settle(rows: list[Any], fields: str, operation: str = "many") -> tuple[list[Any], int, str]:
+    """What is yielded, how many rows were read, and the error if any."""
+    chosen = picker(fields, lambda: API, operation, items=True)
+    assert chosen is not None
+    read = 0
+
+    def source() -> Any:
+        nonlocal read
+        for row in rows:
+            read += 1
+            yield chosen.item(row)
+
+    shown = []
+    try:
+        for row in chosen.settled(source()):
+            shown.append((row, read))
+    except PickError as error:
+        return shown, read, str(error)
+    return shown, read, ""
+
+
+def test_declared_keys_are_shown_as_they_come() -> None:
+    shown, _, error = settle([{"id": 1}, {"id": 2}], "id,note")
+    assert [read for _, read in shown] == [1, 2] and not error
+
+
+@pytest.mark.parametrize("operation", ["many", "none"])
+def test_a_key_neither_declared_nor_sent_stops_paging_early(operation: str) -> None:
+    shown, read, error = settle([{"id": n} for n in range(EARLY * 3)], "id,nme", operation)
+    assert shown == [] and read == EARLY
+    assert error.startswith(f"pick: none of the first {EARLY} results has the key 'nme'")
+    shown, read, error = settle([{"id": 1}, {"id": 2}], "id,nme", operation)
+    assert shown == [] and read == 2 and error.startswith("pick: no result has the key 'nme'")
+
+
+def test_an_undeclared_key_the_api_sends_releases_the_rows_held_back() -> None:
+    rows = [{"id": 1}, {"id": 2, "extra": 5}, {"id": 3}]
+    shown, _, error = settle(rows, "id,extra")
+    assert [row for row, _ in shown] == [
+        {"id": 1, "extra": None},
+        {"id": 2, "extra": 5},
+        {"id": 3, "extra": None},
+    ]
+    assert [read for _, read in shown] == [2, 2, 3] and not error
+
+
+def test_rows_that_cannot_tell_are_shown_after_a_while() -> None:
+    shown, read, error = settle([{"extra": None}] * (EARLY + 1), "extra.x")
+    assert len(shown) == read == EARLY + 1 and not error

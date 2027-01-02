@@ -366,7 +366,8 @@ def test_output_formats_and_pick(cli: Cli) -> None:
     for fmt in ("json", "jsonl", "yaml", "table", "raw"):
         code, out, err = cli(*argv, "-o", fmt)
         assert code == 0 and "method" in out, (fmt, err)
-    code, _, err = cli(*argv, "--pick", "id", "--extract", "id")  # accepted everywhere
+    key = cli.json("describe", *command["command"].split()).get("pick_keys", ["id"])[0]
+    code, _, err = cli(*argv, "--pick", key, "--extract", "id")  # accepted everywhere
     assert code == 0, err
 
 

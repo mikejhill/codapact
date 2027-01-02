@@ -29,7 +29,7 @@ from codapact.core.net import HttpRequest, HttpResponse
 from codapact.pipeline.config import ProjectConfig
 from codapact.pipeline.defaults import default_registry
 from codapact.pipeline.pipeline import Pipeline
-from codapact.runtime import mcp_server, mcp_tools
+from codapact.runtime import mcp_server, mcp_tools, picking
 from codapact.runtime.errors import ApiError, GraphQLResponseError, UntrustedCertificateError
 from codapact.runtime.mcp_server import Catalog
 from codapact.runtime.protocols.http import decode_text
@@ -244,6 +244,9 @@ def test_an_unknown_pick_fails_a_read_and_annotates_a_write(
     for more in (("--all",), ("--all", "-o", "jsonl"), ()):  # declared, but no pet has one
         code, out, err = run_cli(petstore[1], *options, "pets", "list", *more, "--pick", "owner")
         assert code == 0 and '"owner"' in out, err
+    for more in (("--all", "-o", "jsonl"), ("--all",)):
+        code, out, _ = run_cli(petstore[1], *options, "pets", "list", *more, "--pick", "id,nme")
+        assert code == 2 and not out, more
     code, _, err = run_cli(petstore[1], "pets", "list", "--extract", "a[*]", "--pick", "id")
     assert code == 2 and "invalid --extract step" in err
     code, _, err = run_cli(petstore[1], "pets", "list", "--pick", "a[*]")
@@ -251,14 +254,21 @@ def test_an_unknown_pick_fails_a_read_and_annotates_a_write(
 
 
 def test_paged_calls_with_an_unknown_pick_say_what_is_certain(
-    petstore: tuple[Path, Any], api_url: str, monkeypatch: pytest.MonkeyPatch
+    petstore: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cli = petstore[1]
-    options = ("--base-url", api_url, "--allow-private")
-    server = catalog(cli, *options)
+    pets = Petstore()
+    pets.pets[2]["tag"] = "cat"  # the first pet has no tag to look in, this one lacks the key
+    with serve(pets) as url:
+        _check_unknown_picks(cli, url + "/v1", monkeypatch)
+
+
+def _check_unknown_picks(cli: Any, url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = catalog(cli, "--base-url", url, "--allow-private")
     listing = server.tools["pets_list"]
-    server.session.max_chars = 10
-    cut = server.call("pets_list", {"max_items": 4, "pick": ["id", "late"]})
+    monkeypatch.setattr(picking, "EARLY", 1)
+    server.session.max_chars = 20
+    cut = server.call("pets_list", {"max_items": 4, "pick": ["tag.x"]})
     assert not cut.failed and cut.partial and "read so far" in cut.note
     writing = replace(listing, effect="write")
     monkeypatch.setitem(server.tools, "pets_list", writing)
@@ -270,6 +280,7 @@ def test_paged_calls_with_an_unknown_pick_say_what_is_certain(
     keep.item({"id": 1})
     err = io.StringIO()
     assert runtime._picked(args, keep.check, err, "whole") == "whole"
+    assert list(runtime._rows(args, [{"id": 1}], (), err)) == [{"nme": None}]
     assert "warning: pick: no result has the key 'nme'" in err.getvalue()
 
 
@@ -839,3 +850,30 @@ def test_without_cli_mcp_nothing_changes(tmp_path: Path) -> None:
     assert run_cli(cli, "mcp")[0] == 2
     assert "mcp" not in (src.parent / "pyproject.toml").read_text(encoding="utf-8")
     assert "mcp" not in (src / "petstore" / "cli.py").read_text(encoding="utf-8")
+
+
+def test_a_pick_a_closed_contract_rules_out_sends_nothing(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = generate(EXAMPLES[1], tmp_path_factory.mktemp("library-pick"))[1]
+    monkeypatch.setenv("LIBRARY_TOKEN", "secret")
+    sent: list[HttpRequest] = []
+
+    def answer(request: HttpRequest) -> HttpResponse:
+        sent.append(request)
+        return json_response(200, {"data": {"books": [{"id": "1", "titel": "x"}]}})
+
+    with serve(answer) as url:
+        options = ("--base-url", url, "--allow-private", "--response-validation", "off")
+        code, out, err = run_cli(cli, *options, "book-titles", "--pick", "titel")
+        assert code == 2 and not out and "does not allow the key 'titel'; did you mean title" in err
+        server = catalog(cli, *options)
+        tool = server.tools["book_titles"]
+        outcome = server.call(tool.name, {"pick": ["titel"]})
+        assert outcome.failed and "did you mean title" in outcome.text and not sent
+        # A hook that changes results may add the key.
+        hook = SimpleNamespace(after=lambda _operation, result: result)
+        extension = SimpleNamespace(hooks=lambda _args: [hook])
+        monkeypatch.setattr(type(cli.RUNTIME), "loaded_extensions", lambda _self: [extension])
+        code, out, err = run_cli(cli, *options, "book-titles", "--pick", "titel")
+        assert code == 0 and "x" in out and len(sent) == 1, err

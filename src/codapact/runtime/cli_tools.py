@@ -60,7 +60,7 @@ from codapact.runtime.arguments import NULL
 from codapact.runtime.auth import ChainAuth, EnvAuth
 from codapact.runtime.credentials import describe_source
 from codapact.runtime.errors import ApiError, AuthError, GraphQLResponseError
-from codapact.runtime.picking import Shape, plain
+from codapact.runtime.picking import Shape, keys_to_pick
 from codapact.runtime.trust import RefusedServer
 
 SHELLS = ("bash", "zsh", "fish", "powershell")
@@ -554,51 +554,11 @@ def describe(
 
 
 MAX_PICK_KEYS = 30
-_ENVELOPE_KEYS = frozenset({"data", "items", "results", "values"})
 
 
 def pick_keys(api: Api, operation: str) -> list[str]:
-    """Return the keys of the record a caller asked for, as ``--pick`` takes them.
-
-    Goes through envelopes as ``picking.levels`` goes through a response. Keys an envelope
-    also has are left out, because ``--pick`` would take the envelope's. Where ``--pick``
-    stays at an envelope (``{"status": ..., "data": {...}}``), the keys inside are paths.
-    """
-    shape = Shape.of_result(api, operation)
-    outer: set[str] = set()
-    wrappers = 0
-    while not shape.lists:
-        names = shape.names()
-        only = len(names) == 1
-        if "id" in names or wrappers > 3 or (wrappers > 1 and not only):
-            break
-        lists = [name for name in names if shape.key(name).lists]
-        objects = [name for name in names if shape.key(name).holds_object()]
-        if len(lists) == 1:
-            key = lists[0]
-        elif not lists and len(objects) == 1 and (only or wrappers):
-            key = objects[0]
-        else:
-            break
-        inner = shape.key(key)
-        if not inner.holds_records():
-            break
-        outer.update(names)
-        shape, wrappers = inner, wrappers + 1 if only else 4
-    shape = shape.item() if shape.lists else shape
-    taken = {plain(name) for name in outer}  # --pick ignores case and separators
-    names = [name for name in shape.names() if plain(name) not in taken]
-    if "id" in names:
-        return names
-    held = [name for name in names if shape.key(name).holds_records()]
-    inside = [name for name in held if name in _ENVELOPE_KEYS] or held
-    if len(inside) != 1 or (len(names) > 3 and inside[0] not in _ENVELOPE_KEYS):
-        return names
-    (key,) = inside
-    step = f"{key}[]" if shape.key(key).lists else key
-    inner = shape.key(key)
-    inner = inner.item() if inner.lists else inner
-    return [f"{step}.{name}" for name in inner.names()] + [name for name in names if name != key]
+    """Return the keys of the record a caller asked for, as ``--pick`` takes them."""
+    return keys_to_pick(Shape.of_result(api, operation))
 
 
 # ---------------------------------------------------------------- output schema

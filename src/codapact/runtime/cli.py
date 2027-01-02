@@ -2628,14 +2628,17 @@ class CliRuntime:
             target = check_destination(save) if save is not None else None
             self.compact_json(args, out)  # a bad setting fails before the request
             slim = self.slim if self.slim and self._switch(args, "slim") else ()
-            client = make_client(self._client_options(args, err))
+            options = self._client_options(args, err)
+            client = make_client(options)
             extract = getattr(args, "extract", None)
             fields = getattr(args, "pick", None)
             parse_picks(fields or "")  # a bad path fails before the request
             if extract:
                 select(None, extract)
+            asked = self._picker(args, items=self._pages(args), extract=extract)
+            self.refuse_picks(asked, options.get("hooks") or ())
             caught: list[warnings.WarningMessage] = []
-            streamed = items = False
+            streamed = items = picked = False
             try:
                 with warnings.catch_warnings(record=True) as recorder:
                     warnings.simplefilter("always", ResponseValidationWarning)
@@ -2648,15 +2651,13 @@ class CliRuntime:
                         ):
                             if fmt == "jsonl" and not extract and target is None:
                                 streamed = True
-                                keep = self._picker(args, items=True)
-                                for item in result:
-                                    value = drop_keys(item, slim, keep)
-                                    value = keep.item(value) if keep else value
-                                    out.write(_jsonl(value))
+                                for item in self._rows(args, result, slim, err):
+                                    out.write(_jsonl(item))
                                     out.write("\n")
                                     out.flush()
-                                if keep:
-                                    self._picked(args, keep.check, err)
+                            elif fields and not extract and self._reads(args):
+                                picked = True
+                                result = list(self._rows(args, result, slim, err))
                             else:
                                 items = True
                                 result = list(result)
@@ -2667,8 +2668,8 @@ class CliRuntime:
                 self._report_mismatches(caught, err)
             if streamed:
                 return EXIT_OK
-            keep = self._picker(args, items=items, extract=extract)
-            result = drop_keys(result, slim, keep)
+            keep = None if picked else self._picker(args, items=items, extract=extract)
+            result = result if picked else drop_keys(result, slim, keep)
             if extract:
                 found = self._picked(
                     args, partial(select, result, extract, strict=True), err, _MISSING
@@ -2752,9 +2753,48 @@ class CliRuntime:
     @staticmethod
     def _already_sent(args: argparse.Namespace) -> str:
         """Warn that a command whose result was lost has already changed data."""
-        if (getattr(args, "meta", None) or {}).get("read_only", True):
+        if CliRuntime._reads(args):
             return ""
         return "; the request was already sent, so running it again repeats the change"
+
+    @staticmethod
+    def _reads(args: argparse.Namespace) -> bool:
+        return bool((getattr(args, "meta", None) or {}).get("read_only", True))
+
+    @staticmethod
+    def _pages(args: argparse.Namespace) -> bool:
+        """Whether the command follows pages and returns their items."""
+        paginated = (getattr(args, "meta", None) or {}).get("paginated")
+        return bool(paginated and getattr(args, "all", False))
+
+    @staticmethod
+    def refuse_picks(keep: Picker | None, hooks: Sequence[Any]) -> None:
+        """Refuse, before the request, picked keys the contract does not allow.
+
+        Not when one of the call's ``hooks`` runs on the result: it may add keys.
+        """
+        # Without before(), it has after() or is yet to be made from a factory or a name.
+        same = all(
+            extension_method(hook, "before") and not extension_method(hook, "after")
+            for hook in hooks
+        )
+        if keep and same:
+            keep.refuse_forbidden()
+
+    def _rows(
+        self, args: argparse.Namespace, items: Iterable[Any], slim: Sequence[str], err: TextIO
+    ) -> Iterator[Any]:
+        """Yield items across pages as they are printed, without the keys not asked for."""
+        keep = self._picker(args, items=True)
+        if keep is None:
+            yield from (drop_keys(item, slim) for item in items)
+            return
+        rows = (keep.item(drop_keys(item, slim, keep)) for item in items)
+        if self._reads(args):
+            yield from keep.settled(rows)
+        else:
+            yield from rows
+            self._picked(args, keep.check, err)
 
     def _picked(
         self,
@@ -2767,7 +2807,7 @@ class CliRuntime:
         try:
             return pick()
         except PickError as error:
-            if (getattr(args, "meta", None) or {}).get("read_only", True):
+            if self._reads(args):
                 raise
             # The change is made: failing now would invite a second one.
             print(f"{self.program}: warning: {error}", file=err)
