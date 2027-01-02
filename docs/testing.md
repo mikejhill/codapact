@@ -28,7 +28,7 @@ make sure they keep running.
 | Auth | `e2e/test_auth_e2e.py` | Generated CLIs, bundle suites, and TypeScript clients authenticate against AuthLab (`tests/authlab.py`), a loopback server that answers 401 unless the scheme is satisfied: API keys (header, query, cookie), basic, bearer, OAuth 2.0 client credentials, device code, authorization code + PKCE, refresh, and an HMAC-signing plugin | every PR |
 | Live | marker `live`, `CODAPACT_LIVE=1` | PokeAPI and Countries GraphQL respond as the generated CLI expects; the GitHub corpus bundle runs its own live suite with `GITHUB_TOKEN` (authenticated quota, invalid token rejected) | nightly |
 | Performance | `tests/perf`, `perf` | Translation, generation, and decoding scale linearly; throughput floors | every PR |
-| Mutation | `mutmut`, 12 parallel shards | Tests notice behavior changes in `src/codapact` | after merge to main, weekly |
+| Mutation | `mutmut`, 10 parallel shards | Tests notice behavior changes in `src/codapact` | weekly, on demand |
 
 Suite markers come from the directory (`tests/conftest.py`); a new file needs no marker.
 
@@ -60,11 +60,28 @@ unit regression next to the fix.
 | Coverage of changed lines | 100% | `coverage` job (`diff-cover` vs. base branch) |
 | TypeScript tests run | must not skip | `CODAPACT_REQUIRE_NODE=1` in CI |
 | Scaling ratio (4x input) | < 8x time | `perf` job |
-| Mutation score, per shard | 70% (baseline ~74%; raise, never lower) | `mutation` workflow |
+| Mutation score, whole package | `.mutation-floor`; it only rises | `mutation` workflow; never blocks a PR |
 
 Subprocesses are measured too (`[tool.coverage.run] patch = ["subprocess"]`), so e2e
 runs count. Code that genuinely cannot run in tests takes `# pragma: no cover` with a
 reason; that is reviewed like any other change.
+
+## Mutation testing
+
+The weekly run scores the unit and integration suites against `.mutation-floor`. A run that
+fails or scores below the floor opens an `agent-ready` issue, and the next good run closes
+it. A score at least 4 points above the floor opens a PR that raises it, keeping 3 points of
+margin. A PR that lowers the floor fails CI unless it carries the `floor-decrease` label.
+
+mutmut runs those suites in a copy of the project, several times in one process. Two kinds
+of test pass in CI and still stop the whole run:
+
+- A test that reads a path missing from `also_copy` in `pyproject.toml`. Add the path.
+- A test that fails the second time: it changes a parametrized value or a module-level
+  object, or leaves a module in `sys.modules`. Copy the value, or undo the change.
+
+To check a branch, run `gh workflow run mutation.yml --ref BRANCH`. It takes three to
+four hours, reports a score, and opens no issue.
 
 ## Running locally
 

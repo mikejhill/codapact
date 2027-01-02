@@ -39,10 +39,11 @@ def _commands(
     store: MemoryTokenStore, answers: list[str], env: dict[str, str] | None = None
 ) -> tuple[AuthCommands, list[str]]:
     labels: list[str] = []
+    remaining = list(answers)  # a parametrized list is shared by every run in the process
 
     def ask(label: str) -> str:
         labels.append(label)
-        return answers.pop(0)
+        return remaining.pop(0)
 
     environ = env or {}
     chain = cli_auth(API, program="acme", prefix="ACME", environ=environ, store=store, http=_http())
@@ -58,7 +59,7 @@ def _commands(
         stdin=io.StringIO(),
         err=io.StringIO(),
         prompt=ask,
-        secret_prompt=lambda label: labels.append("secret:" + label) or answers.pop(0),
+        secret_prompt=lambda label: labels.append("secret:" + label) or remaining.pop(0),
     )
     return commands, labels
 

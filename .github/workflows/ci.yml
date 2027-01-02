@@ -24,6 +24,33 @@ jobs:
         run: |
           pattern='^(feat|fix|perf|docs|build|ci|refactor|test|chore|style|revert)(\([^)]+\))?!?: .+'
           [[ "$TITLE" =~ $pattern ]]
+  mutation-floor:
+    name: Mutation floor only rises
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # The merge commit and its base.
+      - name: Compare the floor with the base branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # A unit test checks that the floor is a valid number.
+          new=$(cat .mutation-floor)
+          old=$(git show HEAD^1:.mutation-floor 2> /dev/null) || { echo "No floor on the base"; exit 0; }
+          awk -v o="$old" -v n="$new" 'BEGIN { exit !(n < o) }' || exit 0
+          # The PR's current labels, so add the label and re-run this job.
+          labels=$(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name')
+          grep -qx floor-decrease <<< "$labels" || {
+            echo "::error::.mutation-floor dropped from $old to $new. Say why in the PR and add the floor-decrease label."
+            exit 1
+          }
   check:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -168,7 +195,7 @@ jobs:
   passed:
     name: CI passed
     if: always()
-    needs: [browser, check, coverage, prism, perf, title]
+    needs: [browser, check, coverage, mutation-floor, prism, perf, title]
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks

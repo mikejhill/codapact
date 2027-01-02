@@ -34,7 +34,7 @@ requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-source-include = ["tests/**", "docs/**", "examples/**", "extras/**", "scripts/**", "uv.lock", "CHANGELOG.md", "release-please-config.json", ".release-please-manifest.json", ".github/**"]
+source-include = ["tests/**", "docs/**", "examples/**", "extras/**", "scripts/**", "uv.lock", "CHANGELOG.md", "release-please-config.json", ".mutation-floor", ".release-please-manifest.json", ".github/**"]
 
 [dependency-groups]
 mutation = ["mutmut>=3.8.0,<4; sys_platform != 'win32'"]
@@ -107,10 +107,14 @@ exclude_also = ["^\\s*\\.\\.\\.$", "raise NotImplementedError"]
 [tool.mutmut]
 source_paths = ["src/codapact/"]
 # Mutants are judged by the fast suites; e2e and perf add minutes per mutant, not signal.
+# mutmut runs these suites several times in one process, so each test must leave no state behind.
 pytest_add_cli_args_test_selection = ["tests/unit/", "tests/integration/"]
 pytest_add_cli_args = ["-p", "no:cacheprovider", "-x", "-q"]
-also_copy = ["examples/", "scripts/", "tests/"]
-mutate_only_covered_lines = true
+# The copy holds only these: add every path outside src/ that a unit or integration test reads.
+also_copy = [".github/", ".mutation-floor", "docs/", "examples/", "extras/", "scripts/", "tests/"]
+# Coverage can differ between runners, and mutants are numbered after filtering by it. CI's
+# shards select mutants by number, so they must all generate the same ones.
+mutate_only_covered_lines = false
 
 [tool.poe.tasks]
 format = "ruff format ."
