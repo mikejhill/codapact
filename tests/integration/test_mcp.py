@@ -856,6 +856,7 @@ def test_a_pick_a_closed_contract_rules_out_sends_nothing(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cli = generate(EXAMPLES[1], tmp_path_factory.mktemp("library-pick"))[1]
+    monkeypatch.setenv("LIBRARY_TOKEN", "secret")
     sent: list[HttpRequest] = []
 
     def answer(request: HttpRequest) -> HttpResponse:
